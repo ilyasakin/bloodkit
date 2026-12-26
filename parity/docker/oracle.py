@@ -20,6 +20,8 @@ def walk_files(root: str) -> dict[str, str]:
     for dirpath, _dirnames, filenames in os.walk(root):
         for fn in filenames:
             full = os.path.join(dirpath, fn)
+            if os.path.islink(full):
+                continue
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             with open(full, "rb") as f:
                 out[rel] = f.read().decode("utf-8", errors="replace")
@@ -46,6 +48,16 @@ def prepare_sandbox() -> tuple[str, str, bool]:
         shutil.rmtree(home, ignore_errors=True)
         os.makedirs(work, exist_ok=True)
         os.makedirs(home, exist_ok=True)
+        if os.path.isdir("/tmp"):
+            for entry in os.listdir("/tmp"):
+                p = os.path.join("/tmp", entry)
+                try:
+                    if os.path.islink(p) or os.path.isfile(p):
+                        os.unlink(p)
+                    else:
+                        shutil.rmtree(p, ignore_errors=True)
+                except OSError:
+                    pass
         return work, home, False
     base = tempfile.mkdtemp(prefix="bloodkit-oracle-")
     work = os.path.join(base, "work")
@@ -69,6 +81,7 @@ def run_case(shared_files: dict[str, str], case: dict) -> dict:
             "PATH": "/usr/bin:/bin",
             "LC_ALL": "C.UTF-8",
             "TZ": "UTC",
+            "SOURCE_DATE_EPOCH": "1700000000",
             "HOME": home,
             "PWD": work,
         }
@@ -127,7 +140,7 @@ def tool_version(cmd: list[str]) -> str:
 
 
 def main() -> None:
-    payload = json.load(sys.stdin)
+    payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     shared = payload.get("files") or {}
     cases = payload.get("cases") or []
     results = [run_case(shared, c) for c in cases]
@@ -142,6 +155,7 @@ def main() -> None:
             "sed": tool_version(["sed", "--version"]),
             "awk": tool_version(["awk", "--version"]),
             "jq": tool_version(["jq", "--version"]),
+            "patch": tool_version(["patch", "--version"]),
         },
         "results": results,
     }

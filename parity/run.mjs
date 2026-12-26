@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -45,8 +45,21 @@ export function ensureOracleImage({ forceRebuild = false } = {}) {
   );
 }
 
-export function runDockerOracle(cases, { sharedFiles = {}, forceRebuild = false } = {}) {
+export function runDockerOracle(cases, { sharedFiles = {}, forceRebuild = false, batchSize = 0 } = {}) {
   ensureOracleImage({ forceRebuild });
+  if (batchSize > 0 && cases.length > batchSize) {
+    let oracle = 'gnu-bookworm';
+    let versions = {};
+    const results = [];
+    for (let i = 0; i < cases.length; i += batchSize) {
+      const chunk = cases.slice(i, i + batchSize);
+      const batchRes = runDockerOracle(chunk, { sharedFiles, forceRebuild: false, batchSize: 0 });
+      oracle = batchRes.oracle || oracle;
+      versions = batchRes.versions || versions;
+      results.push(...batchRes.results);
+    }
+    return { oracle, versions, results };
+  }
   const payload = {
     files: sharedFiles,
     cases: cases.map((c) => ({
@@ -65,6 +78,44 @@ export function runDockerOracle(cases, { sharedFiles = {}, forceRebuild = false 
     maxBuffer: 64 * 1024 * 1024,
   });
   return JSON.parse(out);
+}
+
+export function runDockerOracleAsync(cases, { sharedFiles = {} } = {}) {
+  const payload = JSON.stringify({
+    files: sharedFiles,
+    cases: cases.map((c) => ({
+      name: c.name,
+      suite: c.suite,
+      category: c.category,
+      script: c.script,
+      stdin: c.stdin || '',
+      env: c.env || {},
+      files: c.files || {},
+    })),
+  });
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn('docker', ['run', '--rm', '-i', dockerImage], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    child.stdout.on('data', (chunk) => stdoutChunks.push(chunk));
+    child.stderr.on('data', (chunk) => stderrChunks.push(chunk));
+    child.on('error', rejectPromise);
+    child.on('close', (code) => {
+      if (code !== 0) {
+        const errText = Buffer.concat(stderrChunks).toString('utf8');
+        rejectPromise(new Error(`docker oracle exited with code ${code}: ${errText}`));
+        return;
+      }
+      try {
+        resolvePromise(JSON.parse(Buffer.concat(stdoutChunks).toString('utf8')));
+      } catch (err) {
+        rejectPromise(new Error(`failed to parse docker oracle JSON: ${err.message}`));
+      }
+    });
+    child.stdin.end(payload, 'utf8');
+  });
 }
 
 export function loadSuites() {

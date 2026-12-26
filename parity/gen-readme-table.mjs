@@ -20,6 +20,9 @@ const SUITE_DESCRIPTIONS = {
   text: '`grep`, `sed`, `awk`, `jq`, `sort`, `uniq`, `cut`, `tr`, `rev`, `paste`, `nl`, `fold`, `comm`, `diff`',
   vfs: '`find`, `xargs`, `tee`, `seq`, `basename`/`dirname`/`realpath`, `stat`, `ls`, `cat`, `head`/`tail`, `wc`, `base64`, `printf`, `expr`, `tac`',
   'agent-loops': 'End-to-end AI coding-agent workflows (refactor, log analytics, JSON config, ETL, strict CI checks)',
+  'coding-agent': 'Real AI coding-agent edit loops: CRLF/BOM preservation, Turkish/UTF-8 text, `sed -i`, `grep`/`find`/`xargs`, `jq`/`awk`, `diff`/`patch` round-trips',
+  'v1-features': 'v1.0 additions: virtual symlinks (`ln -s`/`readlink`/`realpath`), `patch`, `declare -A`, `getopts`, `date`, `sha256sum`, `mktemp`',
+  'deep-edge': 'Deep GNU Bash & coreutils edge cases: quoting, heredocs, `awk`/`sed`/`jq` corner cases, `grep`/`sort`/`uniq`/`cut`/`tr`/`comm`/`paste`/`printf`',
 };
 
 function parseArgs(argv) {
@@ -72,7 +75,17 @@ function pct(pass, total) {
 }
 
 function formatTable(report) {
-  const preferredOrder = ['core', 'shell', 'expansions', 'text', 'vfs', 'agent-loops'];
+  const preferredOrder = [
+    'core',
+    'shell',
+    'expansions',
+    'text',
+    'vfs',
+    'agent-loops',
+    'coding-agent',
+    'v1-features',
+    'deep-edge',
+  ];
   const suites = [...(report.suites || [])].sort((a, b) => {
     const ia = preferredOrder.indexOf(a.name);
     const ib = preferredOrder.indexOf(b.name);
@@ -114,6 +127,7 @@ function formatTable(report) {
     v.awk ? `gawk (${v.awk.replace(/^GNU Awk /, '').split(',')[0]})` : null,
     v.jq ? `${v.jq}` : null,
     v.diff ? `diffutils (${v.diff.replace(/^diff \(GNU diffutils\) /, '')})` : null,
+    v.patch ? `patch (${v.patch.replace(/^GNU patch /, '')})` : null,
   ].filter(Boolean);
 
   if (versionParts.length > 0) {

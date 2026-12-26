@@ -1,0 +1,318 @@
+{
+  "suite": "coding-agent",
+  "files": {
+    "src/a.ts": "import { x } from \"./lib/x\";\nconst OrderTotal = 1;\nexport const Order = OrderTotal;\n// DELETE me\nexport const sipariş = 'Sipariş';\n",
+    "src/b.tsx": "import React from \"react\";\nexport const B = () => <div>Order</div>;\n",
+    "src/lib/x.ts": "export const x = 'Order';\n",
+    "Backend/Order.cs": "\ufeffusing System;\r\nnamespace App;\r\npublic class Order { }\r\n",
+    "Backend/Service.cs": "using System;\r\nnamespace App;\r\npublic class OrderService\r\n{\r\n    public string Name => \"Order\";\r\n}\r\n",
+    "package.json": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"^3.22.0\"\n  }\n}\n",
+    "tr.txt": "istanbul IŞIK ıi İi\n",
+    "unicode.txt": "İstanbul Türkiye şğüöçıİ 🚀 café naïve\n",
+    "notes.txt": "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+    "data.csv": "name,qty,price\napple,3,1.5\npear,10,0.5\napple,2,1.5\nfig,1,4\n",
+    "ui/home.tsx": "import { useState } from \"react\";\n\nexport function Home() {\n  const [a, setA] = useState(0);\n  return (\n    <div>\n      <button onClick={() => setA(a + 1)}>Add</button>\n    </div>\n  );\n}\n"
+  },
+  "cases": [
+    {
+      "name": "coding-agent: BOM and CRLF preserved by sed -i in C#",
+      "category": "encoding",
+      "script": "sed -i 's/Order/Sipariş/g' Backend/Order.cs"
+    },
+    {
+      "name": "coding-agent: CRLF preserved across multi-line sed -i edit",
+      "category": "encoding",
+      "script": "sed -i 's/OrderService/InvoiceService/g; s/\"Order\"/\"Invoice\"/g' Backend/Service.cs"
+    },
+    {
+      "name": "coding-agent: CRLF grep match and wc line count",
+      "category": "encoding",
+      "script": "grep -n 'namespace App' Backend/Order.cs Backend/Service.cs | sort\nwc -l Backend/Order.cs Backend/Service.cs"
+    },
+    {
+      "name": "coding-agent: sed -i with Turkish text Sipariş to Ödeme",
+      "category": "utf8",
+      "script": "sed -i 's/Sipariş/Ödeme/g' src/a.ts"
+    },
+    {
+      "name": "coding-agent: Turkish UTF-8 grep -rn and sed replacement",
+      "category": "utf8",
+      "script": "grep -rn 'sipariş' src\nsed -i 's/sipariş/odeme/g' src/a.ts\ngrep -rn 'odeme' src"
+    },
+    {
+      "name": "coding-agent: sort with Turkish UTF-8 letters under C.UTF-8",
+      "category": "utf8",
+      "script": "printf 'ışık\\nİzmir\\nistanbul\\nIğdır\\n' | sort"
+    },
+    {
+      "name": "coding-agent: tr upper on ASCII with Turkish letters",
+      "category": "utf8",
+      "script": "tr '[:lower:]' '[:upper:]' < tr.txt"
+    },
+    {
+      "name": "coding-agent: grep -ic with Turkish dotted I",
+      "category": "utf8",
+      "script": "grep -ic 'İSTANBUL' tr.txt; echo \"rc=$?\""
+    },
+    {
+      "name": "coding-agent: UTF-8 emoji and accented chars through grep sed wc",
+      "category": "utf8",
+      "script": "grep -o 'Türkiye' unicode.txt\nsed 's/café/kahve/; s/🚀/OK/' unicode.txt\nwc -l unicode.txt"
+    },
+    {
+      "name": "coding-agent: strip CRLF to LF with tr -d and verify cmp",
+      "category": "encoding",
+      "script": "tr -d '\\r' < Backend/Service.cs > Backend/Service.lf.cs\ncmp -s Backend/Service.cs Backend/Service.lf.cs; echo \"same=$?\"\nwc -l Backend/Service.lf.cs"
+    },
+    {
+      "name": "coding-agent: sed BRE capture group OrderTotal to OrderSum",
+      "category": "sed-edit",
+      "script": "sed -i 's/\\(Order\\)Total/\\1Sum/g' src/a.ts"
+    },
+    {
+      "name": "coding-agent: sed -E swap capture groups",
+      "category": "sed-edit",
+      "script": "sed -i -E 's/(Order)(Total)/\\2\\1/g' src/a.ts"
+    },
+    {
+      "name": "coding-agent: sed -i delete comment line /DELETE/d",
+      "category": "sed-edit",
+      "script": "sed -i '/DELETE/d' src/a.ts"
+    },
+    {
+      "name": "coding-agent: sed -i 1a\\ insert import line at top of file",
+      "category": "sed-edit",
+      "script": "sed -i '1a\\import { Card } from \"@/card\";' ui/home.tsx"
+    },
+    {
+      "name": "coding-agent: sed -i /useState/a\\ append two state lines",
+      "category": "sed-edit",
+      "script": "sed -i '/useState(0)/a\\  const [b, setB] = useState(1);\\n  const c = 2;' ui/home.tsx"
+    },
+    {
+      "name": "coding-agent: sed -i /export function/i\\ insert comment above",
+      "category": "sed-edit",
+      "script": "sed -i '/export function/i\\// above' ui/home.tsx"
+    },
+    {
+      "name": "coding-agent: sed -i range c\\ replace JSX block",
+      "category": "sed-edit",
+      "script": "sed -i '6,8c\\    <span>x</span>' ui/home.tsx"
+    },
+    {
+      "name": "coding-agent: sed -i $a\\ append line at EOF",
+      "category": "sed-edit",
+      "script": "sed -i '$a\\zeta' notes.txt"
+    },
+    {
+      "name": "coding-agent: sed -i multiple files in one invocation",
+      "category": "sed-edit",
+      "script": "sed -i 's/Order/Sale/g' src/a.ts src/b.tsx"
+    },
+    {
+      "name": "coding-agent: sed -n line range inspect and two -e picks",
+      "category": "sed-edit",
+      "script": "sed -n '3,4p' src/a.ts\necho '---'\nsed -n -e '2p' -e '4p' notes.txt"
+    },
+    {
+      "name": "coding-agent: sed s with \\n newline split in replacement",
+      "category": "sed-edit",
+      "script": "sed 's/beta/b1\\nb2/' notes.txt"
+    },
+    {
+      "name": "coding-agent: sed backslash-newline continuation between args",
+      "category": "sed-edit",
+      "script": "sed -i \\\n  's/alpha/ALPHA/' \\\n  notes.txt"
+    },
+    {
+      "name": "coding-agent: grep -rl | xargs -I{} sed -i Turkish rename",
+      "category": "refactor",
+      "script": "grep -rl Order src | sort | xargs -I{} sed -i 's/Order/Sipariş/g' {}"
+    },
+    {
+      "name": "coding-agent: grep -rl | xargs sed -i batch rename",
+      "category": "refactor",
+      "script": "grep -rl Order src | sort | xargs sed -i 's/Order/Order2/g'"
+    },
+    {
+      "name": "coding-agent: grep -rn --include='*.tsx' scoped search",
+      "category": "search",
+      "script": "grep -rn --include='*.tsx' Order src"
+    },
+    {
+      "name": "coding-agent: grep -rnE extended regex across codebase",
+      "category": "search",
+      "script": "grep -rnE 'Order(Total)?' src | sort"
+    },
+    {
+      "name": "coding-agent: grep -w whole-word match avoids OrderTotal",
+      "category": "search",
+      "script": "grep -w Order src/a.ts"
+    },
+    {
+      "name": "coding-agent: grep -rl without operand and on dot",
+      "category": "search",
+      "script": "grep -rl Order | sort\necho '---'\ngrep -rl Order . | sort"
+    },
+    {
+      "name": "coding-agent: find -name -not -path exclude lib",
+      "category": "find",
+      "script": "find src -name '*.ts' -not -path '*/lib/*' | sort"
+    },
+    {
+      "name": "coding-agent: find -exec sed -i {} + batch mutate",
+      "category": "refactor",
+      "script": "find src -name '*.ts' -exec sed -i 's/const/let/' {} +"
+    },
+    {
+      "name": "coding-agent: find -o and grouped parentheses with -type f",
+      "category": "find",
+      "script": "find src -name '*.tsx' -o -name 'x.ts' | sort\necho '---'\nfind src \\( -name '*.ts' -o -name '*.tsx' \\) -type f | sort"
+    },
+    {
+      "name": "coding-agent: find -iname case-insensitive match",
+      "category": "find",
+      "script": "find . -iname 'order.cs'"
+    },
+    {
+      "name": "coding-agent: find -prune -o -print skip subdirectory",
+      "category": "find",
+      "script": "find . -path ./src/lib -prune -o -name '*.ts' -print | sort"
+    },
+    {
+      "name": "coding-agent: find -print0 | xargs -0 grep -c",
+      "category": "find",
+      "script": "find src -name '*.ts' -print0 | xargs -0 grep -c Order | sort"
+    },
+    {
+      "name": "coding-agent: jq bump package.json version via /tmp atomic mv",
+      "category": "config",
+      "script": "jq '.version = \"1.1.0\"' package.json > /tmp/p.json && mv /tmp/p.json package.json"
+    },
+    {
+      "name": "coding-agent: jq add script and dependency to package.json",
+      "category": "config",
+      "script": "jq '.scripts.lint = \"eslint .\" | .dependencies.clsx = \"^2.1.0\"' package.json > /tmp/p.json && mv /tmp/p.json package.json"
+    },
+    {
+      "name": "coding-agent: jq delete key and emit compact JSON",
+      "category": "config",
+      "script": "jq -c 'del(.scripts.test) | {name, version, scripts}' package.json"
+    },
+    {
+      "name": "coding-agent: jq extract dependencies as name@ver sorted",
+      "category": "config",
+      "script": "jq -r '.dependencies | to_entries | sort_by(.key)[] | \"\\(.key)@\\(.value)\"' package.json"
+    },
+    {
+      "name": "coding-agent: jq recursive merge * overlay onto package.json",
+      "category": "config",
+      "script": "jq -c '. * {version: \"2.0.0\", scripts: {check: \"tsc --noEmit\"}}' package.json"
+    },
+    {
+      "name": "coding-agent: jq conditional update based on current version",
+      "category": "config",
+      "script": "if jq -e '.version == \"1.0.0\"' package.json >/dev/null; then\n  jq '.version = \"1.0.1\"' package.json > /tmp/p.json && mv /tmp/p.json package.json\n  echo bumped\nfi"
+    },
+    {
+      "name": "coding-agent: awk extract quoted imports | sort | uniq -c",
+      "category": "awk",
+      "script": "awk -F'\"' '/import/{print $2}' src/a.ts src/b.tsx | sort | uniq -c"
+    },
+    {
+      "name": "coding-agent: awk CSV revenue sum per item in END",
+      "category": "awk",
+      "script": "awk -F, 'NR>1{s[$1]+=$2*$3} END{for(k in s) print k, s[k]}' data.csv | sort"
+    },
+    {
+      "name": "coding-agent: awk insert line after regex match into temp + mv",
+      "category": "awk",
+      "script": "awk '{print} /useState\\(0\\)/{print \"  const z = 0;\"}' ui/home.tsx > /tmp/h && mv /tmp/h ui/home.tsx"
+    },
+    {
+      "name": "coding-agent: awk regex && flag one-shot insertion",
+      "category": "awk",
+      "script": "awk '/beta/ && !done { print \"X\"; done=1 } { print }' notes.txt"
+    },
+    {
+      "name": "coding-agent: awk printf aligned price table",
+      "category": "awk",
+      "script": "awk -F, 'NR>1{printf \"%-6s|%5.2f\\n\", $1, $3}' data.csv"
+    },
+    {
+      "name": "coding-agent: awk split substr index match extraction",
+      "category": "awk",
+      "script": "echo 'a:b:c123' | awk '{n=split($0,p,\":\"); match($0,/[0-9]+/); print n, substr($0,3,1), index($0,\"c\"), RSTART, RLENGTH}'"
+    },
+    {
+      "name": "coding-agent: diff -u and patch -p0 single-file round-trip",
+      "category": "patch",
+      "script": "cp notes.txt /tmp/notes.new\nsed -i 's/gamma/GAMMA/' /tmp/notes.new\ndiff -u notes.txt /tmp/notes.new > /tmp/edit.patch || true\npatch -s -p0 notes.txt < /tmp/edit.patch\ncat notes.txt"
+    },
+    {
+      "name": "coding-agent: multi-file diff -u and patch -p1 round-trip",
+      "category": "patch",
+      "script": "mkdir -p /tmp/a/src /tmp/b/src\ncp src/a.ts src/b.tsx /tmp/a/src/\ncp src/a.ts src/b.tsx /tmp/b/src/\nsed -i 's/Order/Cart/g' /tmp/b/src/a.ts /tmp/b/src/b.tsx\n(cd /tmp && diff -u a/src/a.ts b/src/a.ts; diff -u a/src/b.tsx b/src/b.tsx) > /tmp/multi.patch || true\npatch -s -p1 < /tmp/multi.patch\ngrep -rn Cart src | sort"
+    },
+    {
+      "name": "coding-agent: diff -u and patch -R revert edit cleanly",
+      "category": "patch",
+      "script": "cp src/lib/x.ts /tmp/x.orig\nsed -i 's/Order/Renamed/' src/lib/x.ts\ndiff -u /tmp/x.orig src/lib/x.ts > /tmp/rev.patch || true\npatch -s -R src/lib/x.ts < /tmp/rev.patch\ncmp -s /tmp/x.orig src/lib/x.ts && echo reverted"
+    },
+    {
+      "name": "coding-agent: sort -t, -k2,2n CSV numeric column sort",
+      "category": "pipeline",
+      "script": "tail -n +2 data.csv | sort -t, -k2,2n"
+    },
+    {
+      "name": "coding-agent: cut | sort | uniq -cd find duplicate keys",
+      "category": "pipeline",
+      "script": "cut -d, -f1 data.csv | sort | uniq -cd"
+    },
+    {
+      "name": "coding-agent: long CSV top-1 frequency pipeline",
+      "category": "pipeline",
+      "script": "tail -n +2 data.csv | cut -d, -f1 | sort | uniq -c | sort -rn | head -1"
+    },
+    {
+      "name": "coding-agent: head -n -1 | tail -n +2 strip first and last line",
+      "category": "pipeline",
+      "script": "head -n -1 notes.txt | tail -n +2"
+    },
+    {
+      "name": "coding-agent: heredoc <<'EOF' preserves JS template literals",
+      "category": "heredoc",
+      "script": "cat > src/new.ts <<'EOF'\nexport const n = `${1}`;\nEOF\ncat src/new.ts"
+    },
+    {
+      "name": "coding-agent: set -e aborts on failed grep in edit script",
+      "category": "options",
+      "script": "set -e\necho before\ngrep -q 'NONEXISTENT_SYMBOL' src/a.ts\necho after_should_not_run"
+    },
+    {
+      "name": "coding-agent: set -o pipefail catches failing grep before sort",
+      "category": "options",
+      "script": "set -o pipefail\ngrep 'NONEXISTENT_SYMBOL' src/a.ts | sort\necho \"rc=$?\""
+    },
+    {
+      "name": "coding-agent: set -e with || fallback continues cleanly",
+      "category": "options",
+      "script": "set -e\ncnt=$(grep -c 'NO_MATCH' src/a.ts || true)\necho \"cnt=$cnt\"\necho continued"
+    },
+    {
+      "name": "coding-agent: while IFS=, read -r CSV loop",
+      "category": "control-flow",
+      "script": "while IFS=, read -r n q p; do echo \"$n:$q\"; done < data.csv"
+    },
+    {
+      "name": "coding-agent: subshell cd isolation and brace group file write",
+      "category": "subshell",
+      "script": "(cd src && ls) | sort; { echo a; echo b; } > g.txt; pwd"
+    },
+    {
+      "name": "coding-agent: mkdir cp -r mv rm -rf directory refactor",
+      "category": "vfs",
+      "script": "mkdir -p d/e && cp -r src d/e/ && mv d/e/src d/e/s2 && rm -rf d/e/s2/lib && find d | sort"
+    }
+  ]
+}

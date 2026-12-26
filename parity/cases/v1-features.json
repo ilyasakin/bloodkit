@@ -1,0 +1,316 @@
+{
+  "suite": "v1-features",
+  "files": {
+    "target.txt": "alpha\nbeta\ngamma\ndelta\n",
+    "other.txt": "one\ntwo\nthree\n",
+    "dir/nested.txt": "nested line 1\nnested line 2\n",
+    "empty.txt": "",
+    "crlf.txt": "hello\r\nworld\r\n",
+    "utf8.txt": "İstanbul Türkiye\n",
+    "multi.txt": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+    "src/a.txt": "foo = 1\nbar = 2\n",
+    "src/b.txt": "baz = 3\nqux = 4\n"
+  },
+  "cases": [
+    {
+      "name": "v1-symlink: ln -s relative symlink and cat through it",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\nreadlink link.txt\ncat link.txt"
+    },
+    {
+      "name": "v1-symlink: ln -s absolute symlink and readlink",
+      "category": "symlink",
+      "script": "ln -s /work/target.txt abs_link.txt\nreadlink abs_link.txt\nhead -n 2 abs_link.txt"
+    },
+    {
+      "name": "v1-symlink: readlink -f resolves chained symlinks",
+      "category": "symlink",
+      "script": "ln -s target.txt l1.txt\nln -s l1.txt l2.txt\nreadlink l2.txt\nreadlink -f l2.txt"
+    },
+    {
+      "name": "v1-symlink: realpath resolves symlink to canonical target",
+      "category": "symlink",
+      "script": "ln -s dir/nested.txt nlink.txt\nrealpath nlink.txt\nrealpath dir/../nlink.txt"
+    },
+    {
+      "name": "v1-symlink: realpath -s preserves symlink without dereferencing",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\nrealpath -s link.txt\nrealpath link.txt"
+    },
+    {
+      "name": "v1-symlink: ln -sf overwrites existing symlink target",
+      "category": "symlink",
+      "script": "ln -s target.txt cur.txt\nreadlink cur.txt\nln -sf other.txt cur.txt\nreadlink cur.txt\ncat cur.txt"
+    },
+    {
+      "name": "v1-symlink: grep reads through symlinked file",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\ngrep -n gamma link.txt"
+    },
+    {
+      "name": "v1-symlink: write through symlink updates target file",
+      "category": "symlink",
+      "script": "ln -s other.txt link.txt\necho four >> link.txt\ncat other.txt"
+    },
+    {
+      "name": "v1-symlink: rm removes symlink but preserves target",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\nrm link.txt\n[ ! -L link.txt ] && echo link_gone\n[ -f target.txt ] && wc -l target.txt"
+    },
+    {
+      "name": "v1-symlink: test -L and -h distinguish symlink vs regular file",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\n[ -L link.txt ] && echo is_L\n[ -h link.txt ] && echo is_h\n[ -f link.txt ] && echo is_f\n[ ! -L target.txt ] && echo target_not_L"
+    },
+    {
+      "name": "v1-symlink: dangling symlink test -L true and test -e false",
+      "category": "symlink",
+      "script": "ln -s nonexistent.txt broken.txt\n[ -L broken.txt ] && echo is_L\n[ ! -e broken.txt ] && echo not_e\nreadlink broken.txt"
+    },
+    {
+      "name": "v1-symlink: find -type l lists only symlinks",
+      "category": "symlink",
+      "script": "ln -s target.txt l_a\nln -s other.txt dir/l_b\nfind . -type l | sort"
+    },
+    {
+      "name": "v1-symlink: stat -c %F identifies symbolic link",
+      "category": "symlink",
+      "script": "ln -s target.txt link.txt\nstat -c '%F' link.txt\nstat -c '%F' target.txt"
+    },
+    {
+      "name": "v1-symlink: symlink to directory traversal and cat",
+      "category": "symlink",
+      "script": "ln -s dir dirlink\ncat dirlink/nested.txt\nrealpath dirlink/nested.txt"
+    },
+    {
+      "name": "v1-symlink: readlink on regular file exits 1",
+      "category": "symlink",
+      "script": "readlink target.txt; echo \"rc=$?\""
+    },
+    {
+      "name": "v1-symlink: cyclic symlink loop fails cleanly with nonzero exit",
+      "category": "symlink",
+      "script": "ln -s cyc_b cyc_a\nln -s cyc_a cyc_b\ncat cyc_a 2>/dev/null; [ $? -ne 0 ] && echo loop_err"
+    },
+    {
+      "name": "v1-patch: apply basic unified diff from stdin",
+      "category": "patch",
+      "script": "patch -s target.txt <<'EOF'\n--- target.txt\n+++ target.txt\n@@ -1,4 +1,4 @@\n alpha\n-beta\n+BETA\n gamma\n delta\nEOF\ncat target.txt"
+    },
+    {
+      "name": "v1-patch: apply patch with -p1 stripping a/ and b/",
+      "category": "patch",
+      "script": "patch -s -p1 <<'EOF'\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,2 +1,2 @@\n-foo = 1\n+foo = 100\n bar = 2\nEOF\ncat src/a.txt"
+    },
+    {
+      "name": "v1-patch: apply patch with -i patchfile and -s silent",
+      "category": "patch",
+      "script": "cat <<'EOF' > /tmp/p.diff\n--- other.txt\n+++ other.txt\n@@ -1,3 +1,4 @@\n one\n two\n+two-and-half\n three\nEOF\npatch -s -i /tmp/p.diff other.txt\ncat other.txt"
+    },
+    {
+      "name": "v1-patch: reverse applied patch with -R",
+      "category": "patch",
+      "script": "cat <<'EOF' > /tmp/r.diff\n--- target.txt\n+++ target.txt\n@@ -1,4 +1,4 @@\n alpha\n beta\n-gamma\n+GAMMA\n delta\nEOF\npatch -s -i /tmp/r.diff target.txt\ngrep GAMMA target.txt\npatch -s -R -i /tmp/r.diff target.txt\ncat target.txt"
+    },
+    {
+      "name": "v1-patch: multi-file unified diff with -p1",
+      "category": "patch",
+      "script": "patch -s -p1 <<'EOF'\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,2 +1,2 @@\n-foo = 1\n+foo = 10\n bar = 2\n--- a/src/b.txt\n+++ b/src/b.txt\n@@ -1,2 +1,2 @@\n baz = 3\n-qux = 4\n+qux = 40\nEOF\ncat src/a.txt src/b.txt"
+    },
+    {
+      "name": "v1-patch: create new file from /dev/null",
+      "category": "patch",
+      "script": "patch -s -p1 <<'EOF'\n--- /dev/null\n+++ b/created.txt\n@@ -0,0 +1,2 @@\n+hello\n+new file\nEOF\ncat created.txt"
+    },
+    {
+      "name": "v1-patch: delete file to /dev/null",
+      "category": "patch",
+      "script": "patch -s -p1 <<'EOF'\n--- a/other.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-one\n-two\n-three\nEOF\n[ ! -e other.txt ] && echo deleted"
+    },
+    {
+      "name": "v1-patch: apply multi-hunk patch to one file",
+      "category": "patch",
+      "script": "patch -s multi.txt <<'EOF'\n--- multi.txt\n+++ multi.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+LINE2\n line3\n@@ -8,3 +8,3 @@\n line8\n-line9\n+LINE9\n line10\nEOF\ncat multi.txt"
+    },
+    {
+      "name": "v1-patch: --dry-run checks patch without modifying file",
+      "category": "patch",
+      "script": "patch -s --dry-run target.txt <<'EOF'\n--- target.txt\n+++ target.txt\n@@ -1,4 +1,4 @@\n-alpha\n+ALPHA\n beta\n gamma\n delta\nEOF\necho \"rc=$?\"\nhead -n 1 target.txt"
+    },
+    {
+      "name": "v1-patch: -o writes patched result to alternate output file",
+      "category": "patch",
+      "script": "patch -s -o patched_out.txt target.txt <<'EOF'\n--- target.txt\n+++ target.txt\n@@ -1,4 +1,4 @@\n alpha\n beta\n gamma\n-delta\n+DELTA\nEOF\ncat target.txt\necho '---'\ncat patched_out.txt"
+    },
+    {
+      "name": "v1-patch: reject mismatched hunk exits 1 and keeps target",
+      "category": "patch",
+      "script": "patch -s target.txt >/dev/null 2>&1 <<'EOF'\n--- target.txt\n+++ target.txt\n@@ -1,3 +1,3 @@\n wrong_context\n-missing_line\n+replacement\n still_wrong\nEOF\nrc=$?\nrm -f target.txt.orig target.txt.rej\necho \"rc=$rc\"\ncat target.txt"
+    },
+    {
+      "name": "v1-patch: diff -u piped directly into patch round-trip",
+      "category": "patch",
+      "script": "cp target.txt /tmp/t2\nsed -i 's/beta/BETA/; s/delta/DELTA/' /tmp/t2\n(diff -u target.txt /tmp/t2 || true) | patch -s target.txt\ncmp -s target.txt /tmp/t2 && echo matched"
+    },
+    {
+      "name": "v1-assoc: declare -A literal init and key lookup",
+      "category": "assoc-array",
+      "script": "declare -A m=([host]=localhost [port]=8080 [mode]=prod)\necho \"${m[host]}:${m[port]}:${m[mode]}\""
+    },
+    {
+      "name": "v1-assoc: insert, overwrite, and read multiple keys",
+      "category": "assoc-array",
+      "script": "declare -A cfg\ncfg[a]=1\ncfg[b]=2\ncfg[a]=99\necho \"a=${cfg[a]} b=${cfg[b]}\""
+    },
+    {
+      "name": "v1-assoc: length ${#m[@]} and sorted keys ${!m[@]}",
+      "category": "assoc-array",
+      "script": "declare -A m=([z]=3 [a]=1 [m]=2)\necho \"len=${#m[@]}\"\nprintf '%s\\n' \"${!m[@]}\" | sort"
+    },
+    {
+      "name": "v1-assoc: iterate keys and values deterministically",
+      "category": "assoc-array",
+      "script": "declare -A scores=([alice]=95 [bob]=80 [carol]=90)\nfor k in $(printf '%s\\n' \"${!scores[@]}\" | sort); do\n  echo \"$k=${scores[$k]}\"\ndone"
+    },
+    {
+      "name": "v1-assoc: unset single key updates length and remaining keys",
+      "category": "assoc-array",
+      "script": "declare -A m=([x]=10 [y]=20 [z]=30)\nunset 'm[y]'\necho \"len=${#m[@]}\"\nprintf '%s\\n' \"${!m[@]}\" | sort"
+    },
+    {
+      "name": "v1-assoc: keys with spaces and punctuation",
+      "category": "assoc-array",
+      "script": "declare -A m\nm[\"first key\"]=\"hello world\"\nm[\"a.b/c\"]=\"path_val\"\necho \"1=[${m[\"first key\"]}] 2=[${m[\"a.b/c\"]}] len=${#m[@]}\""
+    },
+    {
+      "name": "v1-assoc: missing key expands empty and supports :- default",
+      "category": "assoc-array",
+      "script": "declare -A m=([k]=v [empty]=\"\")\necho \"[${m[missing]}]|${m[missing]:-def1}|${m[empty]:-def2}|${m[k]:-def3}\""
+    },
+    {
+      "name": "v1-assoc: [[ -v m[key] ]] membership test",
+      "category": "assoc-array",
+      "script": "declare -A m=([present]=ok [empty]=\"\")\n[[ -v m[present] ]] && echo has_present\n[[ -v m[empty] ]] && echo has_empty\n[[ ! -v m[absent] ]] && echo no_absent"
+    },
+    {
+      "name": "v1-assoc: word frequency counter using declare -A",
+      "category": "assoc-array",
+      "script": "declare -A freq\nfor w in apple banana apple cherry banana apple; do\n  freq[$w]=$(( ${freq[$w]:-0} + 1 ))\ndone\nfor k in $(printf '%s\\n' \"${!freq[@]}\" | sort); do\n  echo \"$k:${freq[$k]}\"\ndone"
+    },
+    {
+      "name": "v1-assoc: local -A scoped inside function",
+      "category": "assoc-array",
+      "script": "declare -A m=([k]=outer)\nf() {\n  local -A m=([k]=inner)\n  echo \"in=${m[k]}\"\n}\nf\necho \"out=${m[k]}\""
+    },
+    {
+      "name": "v1-getopts: short boolean flags and OPTIND",
+      "category": "getopts",
+      "script": "set -- -a -b -c rest\nwhile getopts \"abc\" opt; do\n  echo \"opt=$opt ind=$OPTIND\"\ndone\necho \"final_ind=$OPTIND\""
+    },
+    {
+      "name": "v1-getopts: option arguments a:b: with OPTARG",
+      "category": "getopts",
+      "script": "set -- -a foo -b bar baz\nwhile getopts \"a:b:\" opt; do\n  echo \"$opt=$OPTARG\"\ndone\nshift $((OPTIND - 1))\necho \"rest=$*\""
+    },
+    {
+      "name": "v1-getopts: combined short flags -ab and attached arg -bval",
+      "category": "getopts",
+      "script": "set -- -ab -cval1 -d val2\nwhile getopts \"abc:d:\" opt; do\n  echo \"$opt:${OPTARG:-none}\"\ndone"
+    },
+    {
+      "name": "v1-getopts: silent mode leading colon unknown option and missing arg",
+      "category": "getopts",
+      "script": "set -- -x -a\nwhile getopts \":a:b\" opt; do\n  echo \"opt=$opt arg=$OPTARG\"\ndone"
+    },
+    {
+      "name": "v1-getopts: double-dash -- terminates option parsing",
+      "category": "getopts",
+      "script": "set -- -a -- -b foo\nwhile getopts \"ab\" opt; do\n  echo \"opt=$opt\"\ndone\nshift $((OPTIND - 1))\necho \"rest=$*\""
+    },
+    {
+      "name": "v1-getopts: custom argument list passed to getopts",
+      "category": "getopts",
+      "script": "OPTIND=1\nwhile getopts \"f:v\" opt -v -f config.toml extra; do\n  echo \"$opt=${OPTARG:-true}\"\ndone\necho \"ind=$OPTIND\""
+    },
+    {
+      "name": "v1-getopts: getopts inside function with local OPTIND",
+      "category": "getopts",
+      "script": "parse() {\n  local OPTIND=1 opt\n  while getopts \"n:v\" opt; do\n    echo \"fn:$opt=${OPTARG:-1}\"\n  done\n  shift $((OPTIND - 1))\n  echo \"args=$*\"\n}\nparse -v -n 5 file1 file2\nparse -n 9 file3"
+    },
+    {
+      "name": "v1-getopts: shift OPTIND-1 leaves remaining positional args",
+      "category": "getopts",
+      "script": "set -- -k val1 -f -k val2 pos1 'pos 2'\nwhile getopts \"fk:\" opt; do\n  echo \"$opt:${OPTARG:-flag}\"\ndone\nshift $((OPTIND - 1))\necho \"n=$# 1=[$1] 2=[$2]\""
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 +%Y-%m-%d and %FT%TZ",
+      "category": "date",
+      "script": "date -u -d @1700000000 +%Y-%m-%d\ndate -u -d @1700000000 +%FT%TZ"
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 +%s epoch round-trip",
+      "category": "date",
+      "script": "date -u -d @1700000000 +%s\ndate -u -d '2023-11-14 22:13:20' +%s"
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 -Iseconds and -Idate",
+      "category": "date",
+      "script": "date -u -d @1700000000 -Iseconds\ndate -u -d @1700000000 -Idate"
+    },
+    {
+      "name": "v1-date: date -u -d leap year 2024-02-29 12:30:00",
+      "category": "date",
+      "script": "date -u -d '2024-02-29 12:30:00' +'%Y-%m-%d %H:%M:%S %u %j'"
+    },
+    {
+      "name": "v1-date: date -u -d ISO-8601 weekday names and day-of-year",
+      "category": "date",
+      "script": "date -u -d '2023-11-14T22:13:20Z' +'%a %A %b %B %w %u %j %Z %z'"
+    },
+    {
+      "name": "v1-date: date -u -d @0 Unix epoch start",
+      "category": "date",
+      "script": "date -u -d @0 +'%FT%TZ %s %a %u'"
+    },
+    {
+      "name": "v1-date: date -u -d relative offsets +1 day and -2 hours",
+      "category": "date",
+      "script": "date -u -d '2023-11-14 22:13:20 UTC + 1 day' +'%FT%TZ'\ndate -u -d '2023-11-14 22:13:20 UTC - 2 hours' +'%FT%TZ'"
+    },
+    {
+      "name": "v1-date: date -u --rfc-3339=seconds and format escapes %% %n %t",
+      "category": "date",
+      "script": "date -u -d @1700000000 --rfc-3339=seconds\ndate -u -d @1700000000 +'%Y%%%t%m%n%d'"
+    },
+    {
+      "name": "v1-hash: sha256sum on regular file and empty file",
+      "category": "sha256sum",
+      "script": "sha256sum target.txt empty.txt"
+    },
+    {
+      "name": "v1-hash: sha256sum on stdin with dash",
+      "category": "sha256sum",
+      "script": "printf 'bloodkit v1.0\\n' | sha256sum\nprintf '' | sha256sum -"
+    },
+    {
+      "name": "v1-hash: sha256sum -c check mode valid and mismatch",
+      "category": "sha256sum",
+      "script": "sha256sum target.txt other.txt > /tmp/sums.txt\nsha256sum -c /tmp/sums.txt\necho \"ok_rc=$?\"\necho tampered >> other.txt\nsha256sum -c /tmp/sums.txt 2>/dev/null\necho \"bad_rc=$?\""
+    },
+    {
+      "name": "v1-hash: sha256sum on CRLF and UTF-8 files",
+      "category": "sha256sum",
+      "script": "sha256sum crlf.txt utf8.txt"
+    },
+    {
+      "name": "v1-mktemp: mktemp creates unique file writable and removable",
+      "category": "mktemp",
+      "script": "f1=$(mktemp)\nf2=$(mktemp)\n[ -f \"$f1\" ] && [ -f \"$f2\" ] && [ \"$f1\" != \"$f2\" ] && echo unique_ok\necho payload > \"$f1\"\ncat \"$f1\"\nrm -f \"$f1\" \"$f2\"\n[ ! -e \"$f1\" ] && echo cleaned"
+    },
+    {
+      "name": "v1-mktemp: mktemp -d creates directory and respects template prefix",
+      "category": "mktemp",
+      "script": "d=$(mktemp -d /tmp/bk_test.XXXXXX)\n[ -d \"$d\" ] && echo dir_ok\ncase \"$d\" in\n  /tmp/bk_test.*) echo prefix_ok ;;\n  *) echo bad_prefix ;;\nesac\necho hi > \"$d/item.txt\"\ncat \"$d/item.txt\"\nrm -rf \"$d\"\n[ ! -d \"$d\" ] && echo removed"
+    }
+  ]
+}

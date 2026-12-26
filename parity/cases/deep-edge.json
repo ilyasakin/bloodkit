@@ -1,0 +1,381 @@
+{
+  "suite": "deep-edge",
+  "files": {
+    "notes.txt": "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+    "a.txt": "line1\nline2\nline3\n",
+    "b.txt": "row1\nrow2\n",
+    "items.csv": "beta,20,eng\nalpha,10,ops\ngamma,10,eng\ndelta,5,ops\nepsilon,20,sales\n",
+    "mixed.txt": "  Beta\nalpha\n  ALPHA\ngamma\n",
+    "numbers.txt": "-10\n2.5\n-2.5\n0\n10\n2\n",
+    "dups2.txt": "Foo\nfoo\nFOO\nbar\nBar\nbaz\nfoo\n",
+    "doc.json": "{\"users\":[{\"name\":\"Ada\",\"role\":\"eng\",\"score\":90,\"active\":true},{\"name\":\"Bob\",\"role\":\"ops\",\"score\":70,\"active\":false},{\"name\":\"Cy\",\"role\":\"eng\",\"score\":85,\"active\":true}],\"meta\":{\"flag\":false,\"note\":null,\"ver\":3}}\n",
+    "matrix.json": "[[1,2],[3,[4,5]],[]]\n",
+    "set1.txt": "alpha\nbeta\ndelta\nzeta\n",
+    "set2.txt": "beta\ndelta\neta\ngamma\n",
+    "para.txt": "one two three four five six seven eight\nshort\n",
+    "blanks2.txt": "first\n\nsecond\n\n\nthird\n",
+    "grep_ctx.txt": "l1\nMATCH1\nl3\nMATCH2\nl5\nl6\nl7\nMATCH3\nl9\n"
+  },
+  "cases": [
+    {
+      "name": "deep-quote: ANSI-C $'...' escapes hex octal and quotes",
+      "category": "quoting",
+      "script": "printf '%s\\n' $'it\\'s\\ta\\x41\\102\\nline2'"
+    },
+    {
+      "name": "deep-quote: nested double-quoted command substitution",
+      "category": "quoting",
+      "script": "x=\"outer $(echo \"mid $(echo \"inner 1 2\")\")\"\nprintf '[%s]\\n' \"$x\""
+    },
+    {
+      "name": "deep-quote: empty args in \"$@\" vs \"$*\" with custom IFS",
+      "category": "quoting",
+      "script": "show() {\n  echo \"argc=$#\"\n  for a in \"$@\"; do printf '<%s>' \"$a\"; done; echo ''\n  local IFS=:\n  printf 'star=[%s]\\n' \"$*\"\n}\nshow '' 'a b' '' 'c'"
+    },
+    {
+      "name": "deep-quote: adjacent mixed quotes concatenation",
+      "category": "quoting",
+      "script": "v=VAL\necho 'single'\"_$v\"$'\\t'plain\"'inner'\""
+    },
+    {
+      "name": "deep-quote: variable brace disambiguation and literal dollar",
+      "category": "quoting",
+      "script": "a=foo; a_b=bar\necho \"${a}_b $a_b \\$a '$a'\""
+    },
+    {
+      "name": "deep-quote: param expansion default vs assign empty vs unset",
+      "category": "param-exp",
+      "script": "E=''\necho \"${U-u1}|${E-e1}|${U:-u2}|${E:-e2}\"\necho \"${X:=set1}|$X|${X:=set2}\"\nY=''\necho \"${Y=keep}|[$Y]|${Y:=fill}|[$Y]\""
+    },
+    {
+      "name": "deep-quote: substring negative offset and negative length",
+      "category": "param-exp",
+      "script": "s='0123456789'\necho \"${s: -4}|${s: -4:2}|${s:2:-3}|${s: -6:-2}\""
+    },
+    {
+      "name": "deep-quote: greedy vs lazy prefix and suffix strip",
+      "category": "param-exp",
+      "script": "p='a/b/c/d.tar.gz'\necho \"${p#*/}|${p##*/}|${p%/*}|${p%%/*}\"\necho \"${p%.*}|${p%%.*}\""
+    },
+    {
+      "name": "deep-quote: cmdsub preserves internal newlines strips trailing",
+      "category": "cmdsub",
+      "script": "v=$(printf 'a\\n\\nb\\n\\n\\n')\nprintf '[%s]\\n' \"$v\" | cat -n"
+    },
+    {
+      "name": "deep-quote: quoting inside parameter expansion replacement",
+      "category": "param-exp",
+      "script": "s='a/b/c'\necho \"${s//\\//-}\"\necho \"${s/b/B B}\""
+    },
+    {
+      "name": "deep-redir: ordering 2>&1 >file vs >file 2>&1",
+      "category": "redirect",
+      "script": "{ echo out1; echo err1 >&2; } > r1.txt 2>&1\n{ echo out2; echo err2 >&2; } 2>&1 > r2.txt\necho '===r1==='; cat r1.txt\necho '===r2==='; cat r2.txt"
+    },
+    {
+      "name": "deep-redir: multiple output redirects last wins and truncates earlier",
+      "category": "redirect",
+      "script": "echo hello > f1.txt > f2.txt\nstat -c '%s' f1.txt\ncat f2.txt"
+    },
+    {
+      "name": "deep-redir: /dev/null as stdin and stdout sink",
+      "category": "redirect",
+      "script": "wc -c < /dev/null\necho hidden > /dev/null\necho visible"
+    },
+    {
+      "name": "deep-redir: compound redirect on if and while blocks",
+      "category": "redirect",
+      "script": "if true; then echo yes1; echo yes2; fi > if_out.txt\ni=0\nwhile [ $i -lt 3 ]; do echo \"w$i\"; i=$((i+1)); done >> if_out.txt\ncat if_out.txt"
+    },
+    {
+      "name": "deep-redir: backslash-escaped heredoc delimiter suppresses expansion",
+      "category": "heredoc",
+      "script": "X=42\ncat <<\\END\n$X $((1+1))\nEND"
+    },
+    {
+      "name": "deep-redir: heredoc piped directly into grep and wc",
+      "category": "heredoc",
+      "script": "grep -c '^k' <<EOF\nk1=a\nv2=b\nk3=c\nEOF"
+    },
+    {
+      "name": "deep-redir: here-string <<< preserves quotes and spaces",
+      "category": "heredoc",
+      "script": "read -r line <<< '  a   b  '\nprintf '[%s]\\n' \"$line\"\nIFS= read -r raw <<< '  a   b  '\nprintf '[%s]\\n' \"$raw\""
+    },
+    {
+      "name": "deep-redir: append creates new file and truncates with >|",
+      "category": "redirect",
+      "script": "echo first >> created.txt\necho second >> created.txt\ncat created.txt\necho replaced >| created.txt\ncat created.txt"
+    },
+    {
+      "name": "deep-awk: multi-rule execution order on same record",
+      "category": "awk",
+      "script": "awk '/alpha/{print \"R1:\" $0} /a/{print \"R2:\" $0} NR==1{print \"R3:\" $0}' notes.txt"
+    },
+    {
+      "name": "deep-awk: FS regex and custom OFS output separator",
+      "category": "awk",
+      "script": "printf 'a::b;c:d\\n' | awk 'BEGIN{FS=\"[:;]+\"; OFS=\"|\"} {print NF, $1, $2, $3, $4}'"
+    },
+    {
+      "name": "deep-awk: sub vs gsub return count and & backreference",
+      "category": "awk",
+      "script": "printf 'cat bat hat\\n' | awk '{s=$0; n1=sub(/[cbh]at/, \"[&]\", s); n2=gsub(/[cbh]at/, \"(&)\"); print n1, s; print n2, $0}'"
+    },
+    {
+      "name": "deep-awk: associative array delete and in operator",
+      "category": "awk",
+      "script": "awk 'BEGIN{a[\"x\"]=1; a[\"y\"]=2; delete a[\"x\"]; print (\"x\" in a), (\"y\" in a), a[\"y\"]}'"
+    },
+    {
+      "name": "deep-awk: printf width precision hex and string truncation",
+      "category": "awk",
+      "script": "awk 'BEGIN{printf \"%-6.3s|%05d|%x|%6.2f\\n\", \"abcdef\", 42, 255, 3.14159}'"
+    },
+    {
+      "name": "deep-awk: NR vs FNR across two input files",
+      "category": "awk",
+      "script": "awk '{print FILENAME, NR, FNR, $0}' a.txt b.txt"
+    },
+    {
+      "name": "deep-awk: ternary operator and string concatenation",
+      "category": "awk",
+      "script": "awk -F, '{tag = ($2 >= 15 ? \"HI\" : \"LO\"); print $1 \"=\" tag \"(\" $2 \")\"}' items.csv"
+    },
+    {
+      "name": "deep-awk: next statement skips remaining rules",
+      "category": "awk",
+      "script": "awk '/beta/{print \"SKIP\"; next} {print \"KEEP:\" $0}' notes.txt"
+    },
+    {
+      "name": "deep-awk: user-defined recursive function",
+      "category": "awk",
+      "script": "awk 'function fib(n){return n<=1 ? n : fib(n-1)+fib(n-2)} BEGIN{for(i=0;i<=7;i++) printf \"%d \", fib(i); print \"\"}'"
+    },
+    {
+      "name": "deep-sed: hold space h/g/x swap and reverse",
+      "category": "sed",
+      "script": "sed -n '1!G;h;$p' notes.txt"
+    },
+    {
+      "name": "deep-sed: branch label :a and conditional t loop",
+      "category": "sed",
+      "script": "printf '1234567\\n' | sed ':a; s/\\([0-9]\\)\\([0-9]\\{3\\}\\)\\([^0-9]\\|$\\)/\\1,\\2\\3/; ta'"
+    },
+    {
+      "name": "deep-sed: unconditional branch b skips transformation",
+      "category": "sed",
+      "script": "sed '/gamma/b; s/^/> /' notes.txt"
+    },
+    {
+      "name": "deep-sed: negated address /pat/!d and range block negation",
+      "category": "sed",
+      "script": "sed '/a/!d' notes.txt\necho '---'\nsed -n '/beta/,/delta/{/gamma/!p}' notes.txt"
+    },
+    {
+      "name": "deep-sed: N command joins pairs of lines",
+      "category": "sed",
+      "script": "sed 'N;s/\\n/ /' notes.txt"
+    },
+    {
+      "name": "deep-sed: first~step address 1~2 and 2~2",
+      "category": "sed",
+      "script": "sed -n '1~2p' notes.txt\necho '---'\nsed -n '2~2p' notes.txt"
+    },
+    {
+      "name": "deep-sed: 0,/re/ first-match-only substitution",
+      "category": "sed",
+      "script": "sed '0,/a/s/a/A/' notes.txt"
+    },
+    {
+      "name": "deep-sed: regex,+N relative range delete",
+      "category": "sed",
+      "script": "sed '/beta/,+1d' notes.txt"
+    },
+    {
+      "name": "deep-sed: -z NUL-separated multiline substitution",
+      "category": "sed",
+      "script": "sed -z 's/beta\\ngamma/BG/' notes.txt"
+    },
+    {
+      "name": "deep-jq: reduce summing and object construction",
+      "category": "jq",
+      "script": "jq -c 'reduce .users[] as $u ({}; .[$u.name] = $u.score)' doc.json\njq 'reduce .users[] as $u (0; . + $u.score)' doc.json"
+    },
+    {
+      "name": "deep-jq: with_entries key and value transform",
+      "category": "jq",
+      "script": "printf '{\"a\":1,\"b\":2,\"c\":3}\\n' | jq -c 'with_entries(select(.value > 1) | .key |= ascii_upcase | .value *= 10)'"
+    },
+    {
+      "name": "deep-jq: group_by and unique_by",
+      "category": "jq",
+      "script": "jq -c '.users | group_by(.role) | map({role: .[0].role, names: map(.name)})' doc.json\njq -c '[.users | unique_by(.role)[] | .role]' doc.json"
+    },
+    {
+      "name": "deep-jq: @csv and @tsv formatting",
+      "category": "jq",
+      "script": "jq -r '.users[] | [.name, .role, .score] | @csv' doc.json\necho '---'\njq -r '.users[] | [.name, .score] | @tsv' doc.json"
+    },
+    {
+      "name": "deep-jq: string interpolation with computed expressions",
+      "category": "jq",
+      "script": "jq -r '.users[] | \"\\(.name) [\\(.role | ascii_upcase)] = \\(.score + 5)\"' doc.json"
+    },
+    {
+      "name": "deep-jq: alternative // with false and null semantics",
+      "category": "jq",
+      "script": "jq -c '[.meta.flag // \"fallback1\", .meta.note // \"fallback2\", .meta.missing // \"fallback3\", .meta.ver // 99]' doc.json"
+    },
+    {
+      "name": "deep-jq: flatten, add, min_by, max_by",
+      "category": "jq",
+      "script": "jq -c 'flatten | add' matrix.json\njq -c '{min: (.users | min_by(.score).name), max: (.users | max_by(.score).name)}' doc.json"
+    },
+    {
+      "name": "deep-jq: try/catch and optional ? operator",
+      "category": "jq",
+      "script": "printf '[1, \"x\", {\"a\": 5}]\\n' | jq -c '[.[] | try .a catch \"err\"]'\nprintf '[1, {\"a\": 5}]\\n' | jq -c '[.[] | .a?]'"
+    },
+    {
+      "name": "deep-jq: ascii_downcase, ascii_upcase, split, join, test",
+      "category": "jq",
+      "script": "printf '\"Hello-World-123\"\\n' | jq -c '{lo: ascii_downcase, hi: ascii_upcase, parts: split(\"-\"), rejoined: (split(\"-\") | join(\":\")), has_num: test(\"[0-9]+\")}'"
+    },
+    {
+      "name": "deep-grep: -o multiple matches per line",
+      "category": "grep",
+      "script": "printf 'id=12 id=345 id=6\\n' | grep -Eo '[0-9]+'"
+    },
+    {
+      "name": "deep-grep: overlapping -A1 -B1 context merges without separator",
+      "category": "grep",
+      "script": "grep -n -A1 -B1 'MATCH' grep_ctx.txt"
+    },
+    {
+      "name": "deep-grep: -x exact whole-line match",
+      "category": "grep",
+      "script": "grep -x 'beta' notes.txt\ngrep -x 'bet' notes.txt; echo \"rc=$?\""
+    },
+    {
+      "name": "deep-grep: -L files without match",
+      "category": "grep",
+      "script": "grep -L 'row1' a.txt b.txt notes.txt | sort"
+    },
+    {
+      "name": "deep-grep: -m max-count with -n line numbers",
+      "category": "grep",
+      "script": "grep -n -m 2 'MATCH' grep_ctx.txt"
+    },
+    {
+      "name": "deep-grep: -F fixed string with regex metacharacters",
+      "category": "grep",
+      "script": "printf 'a[0]+$b\\na0b\\n^a[0]+$b$\\n' | grep -F 'a[0]+$b'"
+    },
+    {
+      "name": "deep-sort: multi-key tie-breaker numeric asc then name desc",
+      "category": "sort",
+      "script": "sort -t, -k2,2n -k1,1r items.csv"
+    },
+    {
+      "name": "deep-sort: -f case-insensitive and -b ignore leading blanks",
+      "category": "sort",
+      "script": "sort -bf mixed.txt"
+    },
+    {
+      "name": "deep-sort: -n negative numbers and decimals",
+      "category": "sort",
+      "script": "sort -n numbers.txt"
+    },
+    {
+      "name": "deep-uniq: -c, -d, -u adjacent-only behavior",
+      "category": "uniq",
+      "script": "uniq -c dups2.txt\necho '---'\nuniq -d dups2.txt\necho '---'\nuniq -u dups2.txt"
+    },
+    {
+      "name": "deep-uniq: -ic case-insensitive preserves first occurrence",
+      "category": "uniq",
+      "script": "uniq -ic dups2.txt"
+    },
+    {
+      "name": "deep-cut: --complement drops selected fields",
+      "category": "cut",
+      "script": "cut -d, --complement -f2 items.csv"
+    },
+    {
+      "name": "deep-cut: open-ended ranges -f2- and -f-2",
+      "category": "cut",
+      "script": "cut -d, -f2- items.csv\necho '---'\ncut -d, -f-2 items.csv"
+    },
+    {
+      "name": "deep-tr: -cs complement squeeze tokenize words",
+      "category": "tr",
+      "script": "printf 'Hello, world!! 123 foo_bar\\n' | tr -cs '[:alpha:]' '\\n'"
+    },
+    {
+      "name": "deep-tr: delete digits and punctuation classes",
+      "category": "tr",
+      "script": "printf 'a1,b2!c3?\\n' | tr -d '[:digit:][:punct:]'"
+    },
+    {
+      "name": "deep-comm: full 3-column output and -13 column 2 only",
+      "category": "comm",
+      "script": "comm set1.txt set2.txt\necho '---'\ncomm -13 set1.txt set2.txt"
+    },
+    {
+      "name": "deep-paste: -s serial with cycling multi-char delimiters",
+      "category": "paste",
+      "script": "paste -s -d ',;' notes.txt"
+    },
+    {
+      "name": "deep-nl: -ba number all lines including blanks with -s separator",
+      "category": "nl",
+      "script": "nl -ba -s ': ' blanks2.txt"
+    },
+    {
+      "name": "deep-fold: -s word boundary wrap vs hard -w wrap",
+      "category": "fold",
+      "script": "fold -s -w 12 para.txt\necho '---'\nfold -w 12 para.txt"
+    },
+    {
+      "name": "deep-wc: multiple files default columns and total",
+      "category": "wc",
+      "script": "wc a.txt b.txt notes.txt"
+    },
+    {
+      "name": "deep-head-tail: head -n -2, tail -n +3, and -c bytes",
+      "category": "head-tail",
+      "script": "head -n -2 notes.txt\necho '---'\ntail -n +3 notes.txt\necho '---'\nhead -c 5 notes.txt; echo ''"
+    },
+    {
+      "name": "deep-xargs: -n 2, -r on empty, and -I multiple replacements",
+      "category": "xargs",
+      "script": "printf 'a b c d e\\n' | xargs -n 2 echo pair:\nprintf '   \\n' | xargs -r echo nope\nprintf 'x\\ny\\n' | xargs -I{} echo '{}={}'"
+    },
+    {
+      "name": "deep-printf: width, left-align, precision, hex, octal, reuse",
+      "category": "printf",
+      "script": "printf '[%-5s|%5.2s|%04d|%o|%X]\\n' hi world 7 64 255 a bc 12 8 15"
+    },
+    {
+      "name": "deep-printf: %b escape interpretation and %% literal",
+      "category": "printf",
+      "script": "printf '%b 100%%\\n' 'a\\tb\\nc'"
+    },
+    {
+      "name": "deep-arith: precedence, short-circuit &&/||, bitwise ~ ^ & |",
+      "category": "arithmetic",
+      "script": "a=0\necho $(( 0 && (a=1) )) $a\necho $(( 1 || (a=2) )) $a\necho $(( ~0 )) $(( (12 & 10) | (5 ^ 3) ))"
+    },
+    {
+      "name": "deep-arith: base#number and nested ternary",
+      "category": "arithmetic",
+      "script": "echo $(( 2#101010 )) $(( 16#ff )) $(( 36#z ))\nfor x in -1 0 1; do\n  echo $(( x < 0 ? -10 : x == 0 ? 0 : 10 ))\ndone"
+    },
+    {
+      "name": "deep-arith: comma operator and compound shift-assign",
+      "category": "arithmetic",
+      "script": "x=1\necho $(( x <<= 3, x += 2, x >>= 1 )) $x"
+    }
+  ]
+}
