@@ -283,11 +283,14 @@ priv fn Parser.parse_command(mut p: Parser) -> Command fails { ParseError } {
         if kw == "function" {
             return p.parse_function_keyword()?
         }
-        // Check `name() compound_cmd`
+        // Check `name() compound_cmd` (but not empty array assignments like `arr=()` / `arr+=()`)
         if p.pos + 2 < p.tokens.len() &&
             p.tokens[p.pos + 1] is Token.LParen &&
             p.tokens[p.pos + 2] is Token.RParen {
-            if !is_reserved_word(kw) {
+            let is_arr_assign = p.tokens[p.pos] is Token.Word { word, adjacent_lparen } &&
+                adjacent_lparen &&
+                extract_array_assign_prefix(word) is .Some(_)
+            if !is_reserved_word(kw) && !is_arr_assign {
                 p.pos += 3
                 p.skip_newlines()
                 let body = p.parse_command()?

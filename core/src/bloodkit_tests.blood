@@ -347,3 +347,11 @@ test "safety limits infinite loop recursion and regex budget" {
     assert r_re.exit_code == 0
     assert r_re.stdout == "no\n"
 }
+
+test "empty array assignment is not parsed as function" {
+    let r = run(RunRequest {
+        script: "arr=()\narr+=(one two)\necho \"$${#arr[@]}:$${arr[*]}\"\n"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "2:one two\n"
+}
