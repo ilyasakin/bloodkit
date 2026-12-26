@@ -1,0 +1,1578 @@
+namespace bloodkit
+
+// ============================================================================
+// Pure-Blood Regex Engine (BRE / ERE, captures, backrefs, bounded backtracking)
+// Reusable by grep, sed, awk, and jq.
+// ============================================================================
+
+@derive(Copy)
+priv struct CharRange {
+    lo: u8
+    hi: u8
+}
+
+priv struct CharClass {
+    negated: bool
+    ranges: Vec<CharRange>
+}
+
+priv enum ReOp {
+    Literal { ch: u8 }
+    Any
+    Class { idx: u64 }
+    Bol
+    Eol
+    WordBound { negated: bool }
+    WordStart
+    WordEnd
+    Save { slot: u64 }
+    Backref { group: u64 }
+    Split { first: u64, second: u64 }
+    Jump { target: u64 }
+    EmptyGuard { slot: u64 }
+    Match
+}
+
+pub struct CompiledRegex {
+    ops: Vec<ReOp>
+    classes: Vec<CharClass>
+    num_groups: u64
+    num_guards: u64
+    ignore_case: bool
+}
+
+pub struct RegexMatch {
+    start: u64
+    end: u64
+    groups: Vec<Option<(u64, u64)>>
+}
+
+priv struct ReParser {
+    pat: str
+    pos: u64
+    extended: bool
+    ignore_case: bool
+    ops: Vec<ReOp>
+    classes: Vec<CharClass>
+    num_groups: u64
+    num_guards: u64
+}
+
+priv fn CharClass.matches(cc: CharClass, ch: u8, ignore_case: bool) -> bool {
+    let matched = false
+    let c_low = if ignore_case { ascii_lower_byte(ch) } else { ch }
+    for r in cc.ranges {
+        if ignore_case {
+            let r_lo = ascii_lower_byte(r.lo)
+            let r_hi = ascii_lower_byte(r.hi)
+            if (ch >= r.lo && ch <= r.hi) || (c_low >= r_lo && c_low <= r_hi) {
+                matched = true
+                break
+            }
+        } else if ch >= r.lo && ch <= r.hi {
+            matched = true
+            break
+        }
+    }
+    if cc.negated { !matched } else { matched }
+}
+
+priv fn make_shorthand_class(kind: u8) -> CharClass {
+    let ranges: Vec<CharRange> = []
+    if kind == 'd' || kind == 'D' {
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        return CharClass { negated: kind == 'D', ranges }
+    }
+    if kind == 'w' || kind == 'W' {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        ranges.push(CharRange { lo: '_', hi: '_' })
+        return CharClass { negated: kind == 'W', ranges }
+    }
+    // 's' or 'S'
+    ranges.push(CharRange { lo: ' ', hi: ' ' })
+    ranges.push(CharRange { lo: '\t', hi: '\t' })
+    ranges.push(CharRange { lo: '\n', hi: '\n' })
+    ranges.push(CharRange { lo: '\r', hi: '\r' })
+    ranges.push(CharRange { lo: 11, hi: 12 })
+    CharClass { negated: kind == 'S', ranges }
+}
+
+priv fn push_posix_class_ranges(mut ranges: Vec<CharRange>, name: str) -> bool {
+    if name == "digit" {
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        return true
+    }
+    if name == "lower" {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        return true
+    }
+    if name == "upper" {
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        return true
+    }
+    if name == "alpha" {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        return true
+    }
+    if name == "alnum" {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        return true
+    }
+    if name == "xdigit" {
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        ranges.push(CharRange { lo: 'a', hi: 'f' })
+        ranges.push(CharRange { lo: 'A', hi: 'F' })
+        return true
+    }
+    if name == "blank" {
+        ranges.push(CharRange { lo: ' ', hi: ' ' })
+        ranges.push(CharRange { lo: '\t', hi: '\t' })
+        return true
+    }
+    if name == "space" {
+        ranges.push(CharRange { lo: ' ', hi: ' ' })
+        ranges.push(CharRange { lo: '\t', hi: '\t' })
+        ranges.push(CharRange { lo: '\n', hi: '\n' })
+        ranges.push(CharRange { lo: '\r', hi: '\r' })
+        ranges.push(CharRange { lo: 11, hi: 12 })
+        return true
+    }
+    if name == "print" {
+        ranges.push(CharRange { lo: 32, hi: 126 })
+        return true
+    }
+    if name == "graph" {
+        ranges.push(CharRange { lo: 33, hi: 126 })
+        return true
+    }
+    if name == "cntrl" {
+        ranges.push(CharRange { lo: 0, hi: 31 })
+        ranges.push(CharRange { lo: 127, hi: 127 })
+        return true
+    }
+    if name == "punct" {
+        ranges.push(CharRange { lo: 33, hi: 47 })
+        ranges.push(CharRange { lo: 58, hi: 64 })
+        ranges.push(CharRange { lo: 91, hi: 96 })
+        ranges.push(CharRange { lo: 123, hi: 126 })
+        return true
+    }
+    if name == "word" {
+        ranges.push(CharRange { lo: 'a', hi: 'z' })
+        ranges.push(CharRange { lo: 'A', hi: 'Z' })
+        ranges.push(CharRange { lo: '0', hi: '9' })
+        ranges.push(CharRange { lo: '_', hi: '_' })
+        return true
+    }
+    false
+}
+
+priv fn ReParser.at_end(p: ReParser) -> bool {
+    p.pos >= p.pat.len()
+}
+
+priv fn ReParser.peek(p: ReParser) -> u8 {
+    p.pat.byte(p.pos)
+}
+
+priv fn ReParser.peek_at(p: ReParser, offset: u64) -> Option<u8> {
+    if p.pos + offset < p.pat.len() {
+        .Some(p.pat.byte(p.pos + offset))
+    } else {
+        .None
+    }
+}
+
+priv fn ReParser.is_alt_sep(p: ReParser) -> bool {
+    if p.at_end() {
+        return false
+    }
+    if p.extended {
+        p.peek() == '|'
+    } else {
+        p.peek() == '\\' && p.peek_at(1) is .Some('|')
+    }
+}
+
+priv fn ReParser.consume_alt_sep(mut p: ReParser) -> () {
+    if p.extended {
+        p.pos += 1
+    } else {
+        p.pos += 2
+    }
+}
+
+priv fn ReParser.is_group_end(p: ReParser) -> bool {
+    if p.at_end() {
+        return false
+    }
+    if p.extended {
+        p.peek() == ')'
+    } else {
+        p.peek() == '\\' && p.peek_at(1) is .Some(')')
+    }
+}
+
+priv fn ReParser.consume_group_end(mut p: ReParser) -> () {
+    if p.extended {
+        p.pos += 1
+    } else {
+        p.pos += 2
+    }
+}
+
+priv fn ReParser.parse_alt(mut p: ReParser, in_group: bool) -> Result<(), str> {
+    let branch_starts: Vec<u64> = []
+    let jump_patches: Vec<u64> = []
+    let split_patches: Vec<u64> = []
+
+    // Parse first branch; if more branches exist we'll rewrite via Split ops
+    // Collect branch op slices so alternation emission is clean and exact.
+    let branches: Vec<Vec<ReOp>> = []
+    while true {
+        let saved_ops = std.mem.replace(mut p.ops, [])
+        let r = p.parse_concat(in_group)
+        let branch_ops = std.mem.replace(mut p.ops, move saved_ops)
+        match r {
+            .Err(msg) => return .Err(msg)
+            .Ok(_) => {}
+        }
+        branches.push(branch_ops)
+        if p.is_alt_sep() {
+            p.consume_alt_sep()
+        } else {
+            break
+        }
+    }
+
+    if branches.len() == 1 {
+        let base = p.ops.len()
+        for op in branches[0] {
+            p.ops.push(shift_op(op, base))
+        }
+        return .Ok(())
+    }
+
+    // Emit chained splits:
+    // For k in 0..(n-1):
+    //   Split(first = body_start, second = next_branch_start)
+    //   body_k (shifted)
+    //   Jump(end)
+    // For last branch:
+    //   body_{n-1} (shifted)
+    let n = branches.len()
+    for i in 0..n {
+        if i + 1 < n {
+            let split_idx = p.ops.len()
+            split_patches.push(split_idx)
+            p.ops.push(ReOp.Split { first: split_idx + 1, second: 0 })
+            let body_base = p.ops.len()
+            branch_starts.push(body_base)
+            for op in branches[i] {
+                p.ops.push(shift_op(op, body_base))
+            }
+            let jmp_idx = p.ops.len()
+            jump_patches.push(jmp_idx)
+            p.ops.push(ReOp.Jump { target: 0 })
+            let next_start = p.ops.len()
+            p.ops[split_idx] = ReOp.Split { first: body_base, second: next_start }
+        } else {
+            let body_base = p.ops.len()
+            branch_starts.push(body_base)
+            for op in branches[i] {
+                p.ops.push(shift_op(op, body_base))
+            }
+        }
+    }
+    let end_pc = p.ops.len()
+    for j in jump_patches {
+        p.ops[j] = ReOp.Jump { target: end_pc }
+    }
+    .Ok(())
+}
+
+priv fn shift_op(op: ReOp, offset: u64) -> ReOp {
+    match op {
+        ReOp.Split { first, second } => ReOp.Split { first: first + offset, second: second + offset }
+        ReOp.Jump { target } => ReOp.Jump { target: target + offset }
+        other => other
+    }
+}
+
+priv fn ReParser.parse_concat(mut p: ReParser, in_group: bool) -> Result<(), str> {
+    while !p.at_end() {
+        if p.is_alt_sep() {
+            break
+        }
+        if in_group && p.is_group_end() {
+            break
+        }
+        // Parse one atom into a temporary op buffer so quantifiers can wrap/repeat it
+        let saved_ops = std.mem.replace(mut p.ops, [])
+        let atom_res = p.parse_atom()
+        let atom_ops = std.mem.replace(mut p.ops, move saved_ops)
+        match atom_res {
+            .Err(msg) => return .Err(msg)
+            .Ok(_) => {}
+        }
+        // Check for quantifier
+        match p.parse_quantifier() {
+            .Err(msg) => return .Err(msg.clone())
+            .Ok(.None) => {
+                let base = p.ops.len()
+                for op in atom_ops {
+                    p.ops.push(shift_op(op, base))
+                }
+            }
+            .Ok(.Some((min_rep, max_rep_opt, lazy))) => {
+                p.emit_quantified(atom_ops, min_rep, max_rep_opt, lazy)
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn ReParser.emit_quantified(
+    mut p: ReParser,
+    atom_ops: Vec<ReOp>,
+    min_rep: u64,
+    max_rep_opt: Option<u64>,
+    lazy: bool,
+) -> () {
+    // Emit `min_rep` mandatory copies
+    let capped_min = if min_rep > 255 { 255 } else { min_rep }
+    for _ in 0..capped_min {
+        let base = p.ops.len()
+        for op in atom_ops {
+            p.ops.push(shift_op(op, base))
+        }
+    }
+    match max_rep_opt {
+        .Some(max_rep) => {
+            let extra = if max_rep > capped_min { max_rep - capped_min } else { 0 }
+            let capped_extra = if extra > 255 { 255 } else { extra }
+            for _ in 0..capped_extra {
+                let split_idx = p.ops.len()
+                p.ops.push(ReOp.Split { first: 0, second: 0 })
+                let body_base = p.ops.len()
+                for op in atom_ops {
+                    p.ops.push(shift_op(op, body_base))
+                }
+                let after = p.ops.len()
+                if lazy {
+                    p.ops[split_idx] = ReOp.Split { first: after, second: body_base }
+                } else {
+                    p.ops[split_idx] = ReOp.Split { first: body_base, second: after }
+                }
+            }
+        }
+        .None => {
+            // Unbounded tail: 0 or more repetitions with EmptyGuard to prevent infinite loops
+            let guard_slot = p.num_guards
+            p.num_guards += 1
+            let split_idx = p.ops.len()
+            p.ops.push(ReOp.Split { first: 0, second: 0 })
+            let body_start = p.ops.len()
+            p.ops.push(ReOp.EmptyGuard { slot: guard_slot })
+            let body_base = p.ops.len()
+            for op in atom_ops {
+                p.ops.push(shift_op(op, body_base))
+            }
+            p.ops.push(ReOp.Jump { target: split_idx })
+            let after = p.ops.len()
+            if lazy {
+                p.ops[split_idx] = ReOp.Split { first: after, second: body_start }
+            } else {
+                p.ops[split_idx] = ReOp.Split { first: body_start, second: after }
+            }
+        }
+    }
+}
+
+priv fn ReParser.parse_quantifier(mut p: ReParser) -> Result<Option<(u64, Option<u64>, bool)>, str> {
+    if p.at_end() {
+        return .Ok(.None)
+    }
+    let ch = p.peek()
+    if ch == '*' {
+        p.pos += 1
+        let lazy = p.extended && !p.at_end() && p.peek() == '?'
+        if lazy { p.pos += 1 }
+        return .Ok(.Some((0, .None, lazy)))
+    }
+    if p.extended {
+        if ch == '+' {
+            p.pos += 1
+            let lazy = !p.at_end() && p.peek() == '?'
+            if lazy { p.pos += 1 }
+            return .Ok(.Some((1, .None, lazy)))
+        }
+        if ch == '?' {
+            p.pos += 1
+            let lazy = !p.at_end() && p.peek() == '?'
+            if lazy { p.pos += 1 }
+            return .Ok(.Some((0, .Some(1), lazy)))
+        }
+        if ch == '{' {
+            return p.parse_brace_quantifier(false)
+        }
+    } else if ch == '\\' {
+        if p.peek_at(1) is .Some('+') {
+            p.pos += 2
+            return .Ok(.Some((1, .None, false)))
+        }
+        if p.peek_at(1) is .Some('?') {
+            p.pos += 2
+            return .Ok(.Some((0, .Some(1), false)))
+        }
+        if p.peek_at(1) is .Some('{') {
+            return p.parse_brace_quantifier(true)
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn ReParser.parse_brace_quantifier(mut p: ReParser, escaped_brace: bool) -> Result<Option<(u64, Option<u64>, bool)>, str> {
+    let start_pos = p.pos
+    p.pos += if escaped_brace { 2 } else { 1 }
+    // Parse min number
+    let min_start = p.pos
+    while !p.at_end() && is_digit_byte(p.peek()) {
+        p.pos += 1
+    }
+    let min_str = slice_str(p.pat, min_start, p.pos)
+    let has_min = !min_str.is_empty()
+    let min_val: u64 = if has_min {
+        parse_u64_strict(min_str) ?? 0
+    } else {
+        0
+    }
+    let has_comma = false
+    let max_opt: Option<u64> = .Some(min_val)
+    if !p.at_end() && p.peek() == ',' {
+        has_comma = true
+        p.pos += 1
+        let max_start = p.pos
+        while !p.at_end() && is_digit_byte(p.peek()) {
+            p.pos += 1
+        }
+        let max_str = slice_str(p.pat, max_start, p.pos)
+        if max_str.is_empty() {
+            max_opt = .None
+        } else {
+            let mv = parse_u64_strict(max_str) ?? 0
+            max_opt = .Some(mv)
+        }
+    }
+    let closed = if escaped_brace {
+        !p.at_end() && p.peek() == '\\' && p.peek_at(1) is .Some('}')
+    } else {
+        !p.at_end() && p.peek() == '}'
+    }
+    if !closed || (!has_min && !has_comma) {
+        // In ERE, non-numeric `{...}` is treated as literal `{` by GNU grep/awk
+        p.pos = start_pos
+        return .Ok(.None)
+    }
+    p.pos += if escaped_brace { 2 } else { 1 }
+    if max_opt is .Some(mv) {
+        if mv < min_val {
+            return .Err("invalid content of {}")
+        }
+    }
+    let lazy = !escaped_brace && p.extended && !p.at_end() && p.peek() == '?'
+    if lazy { p.pos += 1 }
+    .Ok(.Some((min_val, max_opt, lazy)))
+}
+
+priv fn ReParser.parse_atom(mut p: ReParser) -> Result<(), str> {
+    let ch = p.peek()
+    if ch == '.' {
+        p.pos += 1
+        p.ops.push(ReOp.Any)
+        return .Ok(())
+    }
+    if ch == '^' {
+        p.pos += 1
+        p.ops.push(ReOp.Bol)
+        return .Ok(())
+    }
+    if ch == '$' {
+        p.pos += 1
+        p.ops.push(ReOp.Eol)
+        return .Ok(())
+    }
+    if ch == '[' {
+        return p.parse_char_class()
+    }
+    if p.extended && ch == '(' {
+        p.pos += 1
+        // Support non-capturing `(?:...)` in ERE (useful for jq/modern regex)
+        let capturing = true
+        if p.peek_at(0) is .Some('?') && p.peek_at(1) is .Some(':') {
+            capturing = false
+            p.pos += 2
+        }
+        return p.parse_group_body(capturing)
+    }
+    if ch == '\\' {
+        p.pos += 1
+        if p.at_end() {
+            return .Err("trailing backslash")
+        }
+        let esc = p.peek()
+        if !p.extended && esc == '(' {
+            p.pos += 1
+            return p.parse_group_body(true)
+        }
+        p.pos += 1
+        if esc == 'b' {
+            p.ops.push(ReOp.WordBound { negated: false })
+            return .Ok(())
+        }
+        if esc == 'B' {
+            p.ops.push(ReOp.WordBound { negated: true })
+            return .Ok(())
+        }
+        if esc == '<' {
+            p.ops.push(ReOp.WordStart)
+            return .Ok(())
+        }
+        if esc == '>' {
+            p.ops.push(ReOp.WordEnd)
+            return .Ok(())
+        }
+        if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+            let idx = p.classes.len()
+            p.classes.push(make_shorthand_class(esc))
+            p.ops.push(ReOp.Class { idx })
+            return .Ok(())
+        }
+        if esc >= '1' && esc <= '9' {
+            let grp = (esc - '0').to_u64()
+            p.ops.push(ReOp.Backref { group: grp })
+            return .Ok(())
+        }
+        let lit = decode_regex_escape(esc)
+        p.ops.push(ReOp.Literal { ch: lit })
+        return .Ok(())
+    }
+    p.pos += 1
+    p.ops.push(ReOp.Literal { ch })
+    .Ok(())
+}
+
+priv fn decode_regex_escape(esc: u8) -> u8 {
+    if esc == 'n' { return '\n' }
+    if esc == 't' { return '\t' }
+    if esc == 'r' { return '\r' }
+    if esc == 'f' { return 12 }
+    if esc == 'v' { return 11 }
+    esc
+}
+
+priv fn ReParser.parse_group_body(mut p: ReParser, capturing: bool) -> Result<(), str> {
+    let grp_id: u64 = 0
+    if capturing {
+        p.num_groups += 1
+        grp_id = p.num_groups
+        p.ops.push(ReOp.Save { slot: grp_id * 2 })
+    }
+    match p.parse_alt(true) {
+        .Err(msg) => return .Err(msg)
+        .Ok(_) => {}
+    }
+    if !p.is_group_end() {
+        return .Err("unmatched '('")
+    }
+    p.consume_group_end()
+    if capturing {
+        p.ops.push(ReOp.Save { slot: grp_id * 2 + 1 })
+    }
+    .Ok(())
+}
+
+priv fn ReParser.parse_char_class(mut p: ReParser) -> Result<(), str> {
+    p.pos += 1 // skip '['
+    let negated = false
+    if !p.at_end() && p.peek() == '^' {
+        negated = true
+        p.pos += 1
+    }
+    let ranges: Vec<CharRange> = []
+    let first = true
+    while !p.at_end() {
+        let ch = p.peek()
+        if ch == ']' && !first {
+            p.pos += 1
+            let idx = p.classes.len()
+            p.classes.push(CharClass { negated, ranges })
+            p.ops.push(ReOp.Class { idx })
+            return .Ok(())
+        }
+        first = false
+        // Check POSIX character class `[:name:]`
+        if ch == '[' && p.peek_at(1) is .Some(':') {
+            let name_start = p.pos + 2
+            let scan = name_start
+            let found_end = false
+            while scan + 1 < p.pat.len() {
+                if p.pat.byte(scan) == ':' && p.pat.byte(scan + 1) == ']' {
+                    found_end = true
+                    break
+                }
+                scan += 1
+            }
+            if found_end {
+                let cname = slice_str(p.pat, name_start, scan)
+                if push_posix_class_ranges(mut ranges, cname) {
+                    p.pos = scan + 2
+                    continue
+                }
+            }
+        }
+        // Check shorthand escape inside [...]
+        let item_ch = ch
+        if ch == '\\' && p.pos + 1 < p.pat.len() {
+            let esc = p.pat.byte(p.pos + 1)
+            if esc == 'd' || esc == 'w' || esc == 's' {
+                let sc = make_shorthand_class(esc)
+                for r in sc.ranges {
+                    ranges.push(r)
+                }
+                p.pos += 2
+                continue
+            }
+            item_ch = decode_regex_escape(esc)
+            p.pos += 2
+        } else {
+            p.pos += 1
+        }
+        // Check range `a-z`
+        if !p.at_end() && p.peek() == '-' && p.pos + 1 < p.pat.len() && p.pat.byte(p.pos + 1) != ']' {
+            p.pos += 1 // skip '-'
+            let hi_ch = p.peek()
+            if hi_ch == '\\' && p.pos + 1 < p.pat.len() {
+                hi_ch = decode_regex_escape(p.pat.byte(p.pos + 1))
+                p.pos += 2
+            } else {
+                p.pos += 1
+            }
+            if hi_ch < item_ch {
+                return .Err("invalid range end in [...]")
+            }
+            ranges.push(CharRange { lo: item_ch, hi: hi_ch })
+        } else {
+            ranges.push(CharRange { lo: item_ch, hi: item_ch })
+        }
+    }
+    .Err("unmatched '['")
+}
+
+priv fn regex_compile(pattern: str, extended: bool, ignore_case: bool) -> Result<CompiledRegex, str> {
+    let p = ReParser {
+        pat: pattern.clone()
+        pos: 0
+        extended
+        ignore_case
+        ops: []
+        classes: []
+        num_groups: 0
+        num_guards: 0
+    }
+    p.ops.push(ReOp.Save { slot: 0 })
+    match p.parse_alt(false) {
+        .Err(msg) => return .Err(msg)
+        .Ok(_) => {}
+    }
+    p.ops.push(ReOp.Save { slot: 1 })
+    p.ops.push(ReOp.Match)
+    .Ok(CompiledRegex {
+        ops: p.ops
+        classes: p.classes
+        num_groups: p.num_groups
+        num_guards: p.num_guards
+        ignore_case
+    })
+}
+
+priv struct ReFrame {
+    pc: u64
+    pos: u64
+    slots: Vec<i64>
+    guards: Vec<i64>
+}
+
+pub fn regex_match_at(re: CompiledRegex, text: str, start_pos: u64) -> Option<RegexMatch> {
+    let num_slots = (re.num_groups + 1) * 2
+    let init_slots = Vec.filled<i64>(num_slots, -1)
+    let init_guards = Vec.filled<i64>(re.num_guards, -1)
+
+    let stack: Vec<ReFrame> = []
+    let pc: u64 = 0
+    let pos = start_pos
+    let slots = init_slots
+    let guards = init_guards
+    let n = text.len()
+    let steps: u64 = 0
+    let max_steps: u64 = 500000
+
+    while steps < max_steps {
+        steps += 1
+        let op = re.ops[pc]
+        let fail_branch = false
+        match op {
+            ReOp.Match => {
+                let m_start = if slots[0] >= 0 { slots[0].to_u64() } else { start_pos }
+                let m_end = if slots[1] >= 0 { slots[1].to_u64() } else { pos }
+                let groups: Vec<Option<(u64, u64)>> = []
+                for g in 1..=re.num_groups {
+                    let s0 = slots[g * 2]
+                    let s1 = slots[g * 2 + 1]
+                    if s0 >= 0 && s1 >= 0 && s1 >= s0 {
+                        groups.push(.Some((s0.to_u64(), s1.to_u64())))
+                    } else {
+                        groups.push(.None)
+                    }
+                }
+                return .Some(RegexMatch { start: m_start, end: m_end, groups })
+            }
+            ReOp.Literal { ch } => {
+                if pos < n {
+                    let tb = text.byte(pos)
+                    let ok = if re.ignore_case {
+                        ascii_lower_byte(tb) == ascii_lower_byte(ch)
+                    } else {
+                        tb == ch
+                    }
+                    if ok {
+                        pos += 1
+                        pc += 1
+                    } else {
+                        fail_branch = true
+                    }
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.Any => {
+                if pos < n && text.byte(pos) != '\n' {
+                    pos += 1
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.Class { idx } => {
+                if pos < n && re.classes[idx].matches(text.byte(pos), re.ignore_case) {
+                    pos += 1
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.Bol => {
+                if pos == 0 {
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.Eol => {
+                if pos == n {
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.WordBound { negated } => {
+                let prev_w = pos > 0 && is_word_byte(text.byte(pos - 1))
+                let next_w = pos < n && is_word_byte(text.byte(pos))
+                let is_b = prev_w != next_w
+                if (negated && !is_b) || (!negated && is_b) {
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.WordStart => {
+                let prev_w = pos > 0 && is_word_byte(text.byte(pos - 1))
+                let next_w = pos < n && is_word_byte(text.byte(pos))
+                if !prev_w && next_w {
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.WordEnd => {
+                let prev_w = pos > 0 && is_word_byte(text.byte(pos - 1))
+                let next_w = pos < n && is_word_byte(text.byte(pos))
+                if prev_w && !next_w {
+                    pc += 1
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.Save { slot } => {
+                if slot < slots.len() {
+                    slots[slot] = pos.to_i64()
+                }
+                pc += 1
+            }
+            ReOp.Backref { group } => {
+                if group >= 1 && group <= re.num_groups {
+                    let s0 = slots[group * 2]
+                    let s1 = slots[group * 2 + 1]
+                    if s0 >= 0 && s1 >= s0 {
+                        let gstart = s0.to_u64()
+                        let glen = (s1 - s0).to_u64()
+                        if pos + glen <= n {
+                            let ok = true
+                            for k in 0..glen {
+                                let a = text.byte(gstart + k)
+                                let b = text.byte(pos + k)
+                                if re.ignore_case {
+                                    if ascii_lower_byte(a) != ascii_lower_byte(b) {
+                                        ok = false
+                                        break
+                                    }
+                                } else if a != b {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            if ok {
+                                pos += glen
+                                pc += 1
+                            } else {
+                                fail_branch = true
+                            }
+                        } else {
+                            fail_branch = true
+                        }
+                    } else {
+                        fail_branch = true
+                    }
+                } else {
+                    fail_branch = true
+                }
+            }
+            ReOp.EmptyGuard { slot } => {
+                let cur = pos.to_i64()
+                if guards[slot] == cur {
+                    fail_branch = true
+                } else {
+                    guards[slot] = cur
+                    pc += 1
+                }
+            }
+            ReOp.Jump { target } => {
+                pc = target
+            }
+            ReOp.Split { first, second } => {
+                if stack.len() < 8192 {
+                    stack.push(ReFrame {
+                        pc: second
+                        pos
+                        slots: slots.clone()
+                        guards: guards.clone()
+                    })
+                }
+                pc = first
+            }
+        }
+        if fail_branch {
+            if stack.is_empty() {
+                return .None
+            }
+            let last_idx = stack.len() - 1
+            let frame = stack[last_idx].clone()
+            stack = stack.slice(0, last_idx)
+            pc = frame.pc
+            pos = frame.pos
+            slots = frame.slots
+            guards = frame.guards
+        }
+    }
+    .None
+}
+
+pub fn regex_find_from(re: CompiledRegex, text: str, from: u64) -> Option<RegexMatch> {
+    let n = text.len()
+    let pos = from
+    while pos <= n {
+        if regex_match_at(re, text, pos) is .Some(m) {
+            return .Some(m)
+        }
+        pos += 1
+    }
+    .None
+}
+
+pub fn regex_is_match(re: CompiledRegex, text: str) -> bool {
+    regex_find_from(re, text, 0).is_some()
+}
+
+pub fn regex_find_all(re: CompiledRegex, text: str) -> Vec<RegexMatch> {
+    let out: Vec<RegexMatch> = []
+    let n = text.len()
+    let pos: u64 = 0
+    while pos <= n {
+        let .Some(m) = regex_find_from(re, text, pos) else {
+            break
+        }
+        let next_pos = if m.end > m.start { m.end } else { m.end + 1 }
+        out.push(m)
+        if next_pos > n {
+            break
+        }
+        pos = next_pos
+    }
+    out
+}
+
+// ============================================================================
+// grep / egrep / fgrep Builtin
+// ============================================================================
+
+priv struct GrepOpts {
+    extended: bool
+    fixed: bool
+    ignore_case: bool
+    invert: bool
+    line_number: bool
+    count_only: bool
+    files_with_match: bool
+    files_without_match: bool
+    only_matching: bool
+    word_regexp: bool
+    line_regexp: bool
+    quiet: bool
+    no_filename: bool
+    with_filename: bool
+    recursive: bool
+    has_max_count: bool
+    max_count: u64
+    after_ctx: u64
+    before_ctx: u64
+    patterns: Vec<str>
+    includes: Vec<str>
+    excludes: Vec<str>
+    files: Vec<str>
+}
+
+priv enum GrepMatcher {
+    Fixed { needles: Vec<str>, ignore_case: bool, word: bool, whole_line: bool }
+    Regex { regexes: Vec<CompiledRegex>, word: bool, whole_line: bool }
+}
+
+priv fn GrepMatcher.find_matches(m: GrepMatcher, line: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    match m {
+        GrepMatcher.Fixed { needles, ignore_case, word, whole_line } => {
+            if whole_line {
+                for ndl in needles {
+                    let eq = if ignore_case { str_eq_ci(line, ndl) } else { line == ndl }
+                    if eq {
+                        spans.push((0, line.len()))
+                        return spans
+                    }
+                }
+                return spans
+            }
+            let pos: u64 = 0
+            let n = line.len()
+            while pos <= n {
+                let best_found = false
+                let best_start: u64 = n + 1
+                let best_end: u64 = 0
+                for ndl in needles {
+                    if find_fixed_from(line, ndl, pos, ignore_case, word) is .Some((s, e)) {
+                        if !best_found || s < best_start || (s == best_start && e > best_end) {
+                            best_found = true
+                            best_start = s
+                            best_end = e
+                        }
+                    }
+                }
+                if !best_found {
+                    break
+                }
+                spans.push((best_start, best_end))
+                pos = if best_end > best_start { best_end } else { best_end + 1 }
+            }
+            spans
+        }
+        GrepMatcher.Regex { regexes, word, whole_line } => {
+            if whole_line {
+                for re in regexes {
+                    if regex_match_at(re, line, 0) is .Some(rm) {
+                        if rm.start == 0 && rm.end == line.len() {
+                            spans.push((0, line.len()))
+                            return spans
+                        }
+                    }
+                }
+                return spans
+            }
+            let pos: u64 = 0
+            let n = line.len()
+            while pos <= n {
+                let best_found = false
+                let best_start: u64 = n + 1
+                let best_end: u64 = 0
+                for re in regexes {
+                    let scan = pos
+                    while scan <= n {
+                        let .Some(rm) = regex_find_from(re, line, scan) else {
+                            break
+                        }
+                        let ok_word = if word {
+                            let prev_ok = rm.start == 0 || !is_word_byte(line.byte(rm.start - 1))
+                            let next_ok = rm.end == n || !is_word_byte(line.byte(rm.end))
+                            prev_ok && next_ok
+                        } else {
+                            true
+                        }
+                        if ok_word {
+                            if !best_found || rm.start < best_start || (rm.start == best_start && rm.end > best_end) {
+                                best_found = true
+                                best_start = rm.start
+                                best_end = rm.end
+                            }
+                            break
+                        }
+                        scan = rm.start + 1
+                    }
+                }
+                if !best_found {
+                    break
+                }
+                spans.push((best_start, best_end))
+                pos = if best_end > best_start { best_end } else { best_end + 1 }
+            }
+            spans
+        }
+    }
+}
+
+priv fn find_fixed_from(line: str, needle: str, from: u64, ignore_case: bool, word: bool) -> Option<(u64, u64)> {
+    let n = line.len()
+    let m = needle.len()
+    if m == 0 {
+        if from <= n {
+            if !word {
+                return .Some((from, from))
+            }
+            let p = from
+            while p <= n {
+                let prev_ok = p == 0 || !is_word_byte(line.byte(p - 1))
+                let next_ok = p == n || !is_word_byte(line.byte(p))
+                if prev_ok && next_ok {
+                    return .Some((p, p))
+                }
+                p += 1
+            }
+        }
+        return .None
+    }
+    if m > n {
+        return .None
+    }
+    let pos = from
+    while pos + m <= n {
+        let matched = true
+        for k in 0..m {
+            let a = line.byte(pos + k)
+            let b = needle.byte(k)
+            if ignore_case {
+                if ascii_lower_byte(a) != ascii_lower_byte(b) {
+                    matched = false
+                    break
+                }
+            } else if a != b {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let end = pos + m
+            let ok_word = if word {
+                let prev_ok = pos == 0 || !is_word_byte(line.byte(pos - 1))
+                let next_ok = end == n || !is_word_byte(line.byte(end))
+                prev_ok && next_ok
+            } else {
+                true
+            }
+            if ok_word {
+                return .Some((pos, end))
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn parse_grep_args(args: Vec<str>, default_ext: bool, default_fixed: bool) -> Result<GrepOpts, str> {
+    let opts = GrepOpts {
+        extended: default_ext
+        fixed: default_fixed
+        ignore_case: false
+        invert: false
+        line_number: false
+        count_only: false
+        files_with_match: false
+        files_without_match: false
+        only_matching: false
+        word_regexp: false
+        line_regexp: false
+        quiet: false
+        no_filename: false
+        with_filename: false
+        recursive: false
+        has_max_count: false
+        max_count: 0
+        after_ctx: 0
+        before_ctx: 0
+        patterns: []
+        includes: []
+        excludes: []
+        files: []
+    }
+    let i: u64 = 0
+    let end_flags = false
+    let positionals: Vec<str> = []
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            positionals.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            end_flags = true
+            i += 1
+            continue
+        }
+        if a.starts_with("--include=") {
+            opts.includes.push(slice_str(a, 10, a.len()))
+            i += 1
+            continue
+        }
+        if a.starts_with("--exclude=") {
+            opts.excludes.push(slice_str(a, 10, a.len()))
+            i += 1
+            continue
+        }
+        if a == "--include" && i + 1 < args.len() {
+            opts.includes.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a == "--exclude" && i + 1 < args.len() {
+            opts.excludes.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a == "--extended-regexp" { opts.extended = true; opts.fixed = false; i += 1; continue }
+        if a == "--fixed-strings" { opts.fixed = true; opts.extended = false; i += 1; continue }
+        if a == "--ignore-case" { opts.ignore_case = true; i += 1; continue }
+        if a == "--invert-match" { opts.invert = true; i += 1; continue }
+        if a == "--line-number" { opts.line_number = true; i += 1; continue }
+        if a == "--count" { opts.count_only = true; i += 1; continue }
+        if a == "--files-with-matches" { opts.files_with_match = true; i += 1; continue }
+        if a == "--files-without-match" { opts.files_without_match = true; i += 1; continue }
+        if a == "--only-matching" { opts.only_matching = true; i += 1; continue }
+        if a == "--word-regexp" { opts.word_regexp = true; i += 1; continue }
+        if a == "--line-regexp" { opts.line_regexp = true; i += 1; continue }
+        if a == "--quiet" || a == "--silent" { opts.quiet = true; i += 1; continue }
+        if a == "--no-filename" { opts.no_filename = true; opts.with_filename = false; i += 1; continue }
+        if a == "--with-filename" { opts.with_filename = true; opts.no_filename = false; i += 1; continue }
+        if a == "--recursive" { opts.recursive = true; i += 1; continue }
+        if a.starts_with("--") {
+            return .Err("grep: unrecognized option '$a'\n")
+        }
+        // Short option bundle
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'E' { opts.extended = true; opts.fixed = false }
+            else if c == 'F' { opts.fixed = true; opts.extended = false }
+            else if c == 'G' { opts.extended = false; opts.fixed = false }
+            else if c == 'i' { opts.ignore_case = true }
+            else if c == 'v' { opts.invert = true }
+            else if c == 'n' { opts.line_number = true }
+            else if c == 'c' { opts.count_only = true }
+            else if c == 'l' { opts.files_with_match = true }
+            else if c == 'L' { opts.files_without_match = true }
+            else if c == 'o' { opts.only_matching = true }
+            else if c == 'w' { opts.word_regexp = true }
+            else if c == 'x' { opts.line_regexp = true }
+            else if c == 'q' { opts.quiet = true }
+            else if c == 'h' { opts.no_filename = true; opts.with_filename = false }
+            else if c == 'H' { opts.with_filename = true; opts.no_filename = false }
+            else if c == 'r' || c == 'R' { opts.recursive = true }
+            else if c == 'e' || c == 'm' || c == 'A' || c == 'B' || c == 'C' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return .Err("grep: option requires an argument -- '${slice_str(a, j, j + 1)}'\n")
+                }
+                if c == 'e' {
+                    opts.patterns.push(val)
+                } else {
+                    let .Some(num) = parse_u64_strict(val) else {
+                        return .Err("grep: invalid count '$val'\n")
+                    }
+                    if c == 'm' { opts.has_max_count = true; opts.max_count = num }
+                    else if c == 'A' { opts.after_ctx = num }
+                    else if c == 'B' { opts.before_ctx = num }
+                    else { opts.after_ctx = num; opts.before_ctx = num }
+                }
+                break
+            } else {
+                return .Err("grep: invalid option -- '${slice_str(a, j, j + 1)}'\n")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if opts.patterns.is_empty() {
+        if positionals.is_empty() {
+            return .Err("Usage: grep [OPTION]... PATTERNS [FILE]...\n")
+        }
+        opts.patterns.push(positionals[0].clone())
+        for k in 1..positionals.len() {
+            opts.files.push(positionals[k].clone())
+        }
+    } else {
+        for p in positionals {
+            opts.files.push(p.clone())
+        }
+    }
+    .Ok(opts)
+}
+
+priv fn build_grep_matcher(opts: GrepOpts) -> Result<GrepMatcher, str> {
+    // Expand newline-separated patterns inside each -e pattern (matching GNU grep)
+    let flat_pats: Vec<str> = []
+    for raw_p in opts.patterns {
+        let parts = raw_p.split("\n")
+        for part in parts {
+            flat_pats.push(part.clone())
+        }
+    }
+    if opts.fixed {
+        return .Ok(GrepMatcher.Fixed {
+            needles: flat_pats
+            ignore_case: opts.ignore_case
+            word: opts.word_regexp
+            whole_line: opts.line_regexp
+        })
+    }
+    let compiled: Vec<CompiledRegex> = []
+    for pat in flat_pats {
+        match regex_compile(pat, opts.extended, opts.ignore_case) {
+            .Ok(re) => compiled.push(re)
+            .Err(msg) => return .Err("grep: $msg\n")
+        }
+    }
+    .Ok(GrepMatcher.Regex {
+        regexes: compiled
+        word: opts.word_regexp
+        whole_line: opts.line_regexp
+    })
+}
+
+priv fn grep_passes_filters(display_path: str, includes: Vec<str>, excludes: Vec<str>) -> bool {
+    let bname = base_name(display_path)
+    if !includes.is_empty() {
+        let ok = false
+        for inc in includes {
+            if glob_match(inc, bname) {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    for exc in excludes {
+        if glob_match(exc, bname) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct GrepTarget {
+    name: str
+    data: str
+}
+
+priv fn grep_collect_targets(
+    st: ShellState,
+    opts: GrepOpts,
+    stdin: str,
+    mut err_out: str,
+    mut had_error: bool,
+) -> Vec<GrepTarget> {
+    let targets: Vec<GrepTarget> = []
+    if opts.files.is_empty() {
+        if opts.recursive {
+            match collect_vfs_files_recursive(st, ".") {
+                .Ok(paths) => {
+                    for p in paths {
+                        if !grep_passes_filters(p, opts.includes, opts.excludes) {
+                            continue
+                        }
+                        let abs = st.vfs.resolve(st.cwd, p)
+                        match read_vfs_file(st, abs) {
+                            .Ok(data) => targets.push(GrepTarget { name: p.clone(), data })
+                            .Err(_) => {}
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        } else {
+            targets.push(GrepTarget { name: "(standard input)", data: stdin.clone() })
+        }
+    } else {
+        for f in opts.files {
+            if f == "-" {
+                targets.push(GrepTarget { name: "(standard input)", data: stdin.clone() })
+                continue
+            }
+            let abs = st.vfs.resolve(st.cwd, f)
+            if st.vfs.is_dir(abs) {
+                if opts.recursive {
+                    match collect_vfs_files_recursive(st, f) {
+                        .Ok(paths) => {
+                            for p in paths {
+                                if !grep_passes_filters(p, opts.includes, opts.excludes) {
+                                    continue
+                                }
+                                let pabs = st.vfs.resolve(st.cwd, p)
+                                match read_vfs_file(st, pabs) {
+                                    .Ok(data) => targets.push(GrepTarget { name: p.clone(), data })
+                                    .Err(_) => {}
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                } else {
+                    err_out.push("grep: $f: Is a directory\n")
+                    had_error = true
+                }
+                continue
+            }
+            match read_vfs_file(st, abs) {
+                .Ok(data) => targets.push(GrepTarget { name: f.clone(), data })
+                .Err(e) => {
+                    match e {
+                        VfsError.IsDir { .. } => err_out.push("grep: $f: Is a directory\n")
+                        VfsError.NotFound { .. }
+                        | VfsError.NotDir { .. }
+                        | VfsError.AlreadyExists { .. }
+                        | VfsError.NotEmpty { .. } => err_out.push("grep: $f: No such file or directory\n")
+                    }
+                    had_error = true
+                }
+            }
+        }
+    }
+    targets
+}
+
+priv fn builtin_grep(st: ShellState, args: Vec<str>, stdin: str, default_ext: bool, default_fixed: bool) -> CmdResult {
+    let opts = match parse_grep_args(args, default_ext, default_fixed) {
+        .Ok(o) => o
+        .Err(msg) => return CmdResult { exit_code: 2, stdout: "", stderr: msg }
+    }
+    let matcher = match build_grep_matcher(opts) {
+        .Ok(m) => m
+        .Err(msg) => return CmdResult { exit_code: 2, stdout: "", stderr: msg }
+    }
+
+    let had_error = false
+    let err_out = ""
+    let targets = grep_collect_targets(st, opts, stdin, mut err_out, mut had_error)
+
+    let show_filename = if opts.no_filename {
+        false
+    } else if opts.with_filename {
+        true
+    } else {
+        opts.files.len() > 1 || opts.recursive
+    }
+
+    let out = ""
+    let any_selected = false
+    let need_ctx = (opts.before_ctx > 0 || opts.after_ctx > 0)
+        && !opts.count_only && !opts.files_with_match && !opts.files_without_match && !opts.quiet
+    let printed_any_group = false
+
+    let has_max = opts.has_max_count
+    let max_val = opts.max_count
+
+    for ti in 0..targets.len() {
+        let hit_quiet = grep_process_target(
+            targets[ti].name,
+            targets[ti].data,
+            matcher,
+            opts,
+            show_filename,
+            need_ctx,
+            has_max,
+            max_val,
+            mut out,
+            mut any_selected,
+            mut printed_any_group,
+        )
+        if hit_quiet {
+            return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+        }
+    }
+
+    let code: i32 = if had_error {
+        2
+    } else if any_selected {
+        0
+    } else {
+        1
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err_out }
+}
+
+priv fn grep_process_target(
+    fname: str,
+    data: str,
+    matcher: GrepMatcher,
+    opts: GrepOpts,
+    show_filename: bool,
+    need_ctx: bool,
+    has_max: bool,
+    max_val: u64,
+    mut out: str,
+    mut any_selected: bool,
+    mut printed_any_group: bool,
+) -> bool {
+    let (lines, _) = split_lines_raw(data)
+    let selected_count: u64 = 0
+    let hit_max = false
+    let line_selected = Vec.filled<bool>(lines.len(), false)
+    let line_spans: Vec<Vec<(u64, u64)>> = []
+
+    for idx in 0..lines.len() {
+        if hit_max {
+            line_spans.push([])
+            continue
+        }
+        let spans = matcher.find_matches(lines[idx])
+        let is_hit = !spans.is_empty()
+        let sel = if opts.invert { !is_hit } else { is_hit }
+        if sel {
+            line_selected[idx] = true
+            selected_count += 1
+            any_selected = true
+            if opts.quiet {
+                return true
+            }
+            if has_max && selected_count >= max_val {
+                hit_max = true
+            }
+        }
+        line_spans.push(spans)
+    }
+
+    if opts.files_with_match {
+        if selected_count > 0 {
+            out.push("$fname\n")
+        }
+        return false
+    }
+    if opts.files_without_match {
+        if selected_count == 0 {
+            out.push("$fname\n")
+        }
+        return false
+    }
+    if opts.count_only {
+        if show_filename {
+            out.push("$fname:")
+        }
+        std.text.push_u64(mut out, selected_count)
+        out.push("\n")
+        return false
+    }
+
+    let to_print = Vec.filled<bool>(lines.len(), false)
+    for idx in 0..lines.len() {
+        if line_selected[idx] {
+            to_print[idx] = true
+            if need_ctx {
+                let b_start = if idx > opts.before_ctx { idx - opts.before_ctx } else { 0 }
+                for j in b_start..idx {
+                    to_print[j] = true
+                }
+                let a_end = idx + opts.after_ctx + 1
+                let limit = if a_end < lines.len() { a_end } else { lines.len() }
+                for j in (idx + 1)..limit {
+                    to_print[j] = true
+                }
+            }
+        }
+    }
+
+    let last_printed: i64 = -2
+    for idx in 0..lines.len() {
+        if !to_print[idx] {
+            continue
+        }
+        let is_match = line_selected[idx]
+        if need_ctx && printed_any_group && (idx.to_i64() > last_printed + 1) {
+            out.push("--\n")
+        }
+        let sep = if is_match { ":" } else { "-" }
+        if opts.only_matching {
+            if is_match && !opts.invert {
+                for (s, e) in line_spans[idx] {
+                    if show_filename {
+                        out.push("$fname$sep")
+                    }
+                    if opts.line_number {
+                        std.text.push_u64(mut out, idx + 1)
+                        out.push(sep)
+                    }
+                    out.push(slice_str(lines[idx], s, e))
+                    out.push("\n")
+                    printed_any_group = true
+                }
+            }
+        } else {
+            if show_filename {
+                out.push("$fname$sep")
+            }
+            if opts.line_number {
+                std.text.push_u64(mut out, idx + 1)
+                out.push(sep)
+            }
+            out.push(lines[idx])
+            out.push("\n")
+            printed_any_group = true
+        }
+        last_printed = idx.to_i64()
+    }
+    false
+}

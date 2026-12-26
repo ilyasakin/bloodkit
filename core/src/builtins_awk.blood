@@ -1,0 +1,2377 @@
+namespace bloodkit
+
+// ============================================================================
+// GNU-parity `awk` Builtin
+// Flags: -F sep, -v var=val, --
+// Features: BEGIN/END/pattern/range rules, NR/NF/FNR/FS/OFS/ORS/RS/FILENAME,
+//   $0..$N/$NF/$(expr), print/printf, if/else/while/do/for/for-in, break/continue/
+//   next/exit, associative arrays, delete, ~ / !~, ternary, ++/--, +=, functions,
+//   length/substr/index/split/sub/gsub/match/tolower/toupper/sprintf/int/math.
+// ============================================================================
+
+priv enum AwkVal {
+    Uninit
+    Num { val: f64 }
+    Str { text: str }
+    NumStr { text: str, val: f64 }
+}
+
+priv fn awk_val_from_field(s: str) -> AwkVal {
+    let trimmed = s.trim()
+    if !trimmed.is_empty() {
+        if parse_f64_strict(trimmed) is .Some(n) {
+            return AwkVal.NumStr { text: s.clone(), val: n }
+        }
+    }
+    AwkVal.Str { text: s.clone() }
+}
+
+priv fn awk_to_num(v: AwkVal) -> f64 {
+    match v {
+        AwkVal.Uninit => 0.0
+        AwkVal.Num { val } => val
+        AwkVal.NumStr { val, .. } => val
+        AwkVal.Str { text } => {
+            let (n, _) = parse_f64_leading(text)
+            n
+        }
+    }
+}
+
+priv fn awk_to_str(v: AwkVal) -> str {
+    match v {
+        AwkVal.Uninit => ""
+        AwkVal.Num { val } => fmt_f64_clean(val)
+        AwkVal.Str { text } => text.clone()
+        AwkVal.NumStr { text, .. } => text.clone()
+    }
+}
+
+priv fn awk_is_numeric(v: AwkVal) -> bool {
+    match v {
+        AwkVal.Uninit => true
+        AwkVal.Num { .. } => true
+        AwkVal.NumStr { .. } => true
+        AwkVal.Str { .. } => false
+    }
+}
+
+priv fn awk_is_truthy(v: AwkVal) -> bool {
+    match v {
+        AwkVal.Uninit => false
+        AwkVal.Num { val } => val != 0.0 && !std.f64.is_nan(val)
+        AwkVal.Str { text } => !text.is_empty()
+        AwkVal.NumStr { text, .. } => !text.is_empty()
+    }
+}
+
+priv fn awk_cmp(a: AwkVal, b: AwkVal) -> Ordering {
+    if awk_is_numeric(a) && awk_is_numeric(b) {
+        let na = awk_to_num(a)
+        let nb = awk_to_num(b)
+        if na < nb { return Ordering.Less }
+        if na > nb { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    str_cmp(awk_to_str(a), awk_to_str(b))
+}
+
+// ============================================================================
+// AWK Lexer
+// ============================================================================
+
+priv enum AwkTok {
+    Ident { name: str }
+    Num { val: f64 }
+    Str { text: str }
+    Regex { pat: str }
+    Newline
+    Semi
+    Comma
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Dollar
+    Question
+    Colon
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Caret
+    Bang
+    Tilde
+    NotTilde
+    Eq
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    Append
+    AndAnd
+    OrOr
+    PlusPlus
+    MinusMinus
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    CaretEq
+    KwBegin
+    KwEnd
+    KwIf
+    KwElse
+    KwWhile
+    KwDo
+    KwFor
+    KwIn
+    KwBreak
+    KwContinue
+    KwNext
+    KwExit
+    KwPrint
+    KwPrintf
+    KwDelete
+    KwFunction
+    KwReturn
+    Eof
+}
+
+priv fn awk_decode_escapes(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == '\\' && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); i += 2; continue }
+            if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+            if nxt == '"' { b.push_byte('"'); i += 2; continue }
+            if nxt == 'a' { b.push_byte(7); i += 2; continue }
+            if nxt == 'b' { b.push_byte(8); i += 2; continue }
+            if nxt == 'f' { b.push_byte(12); i += 2; continue }
+            if nxt == 'v' { b.push_byte(11); i += 2; continue }
+            b.push_byte(nxt)
+            i += 2
+            continue
+        }
+        b.push_byte(s.byte(i))
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn awk_tok_precedes_div(tok: AwkTok) -> bool {
+    match tok {
+        AwkTok.Ident { .. }
+        | AwkTok.Num { .. }
+        | AwkTok.Str { .. }
+        | AwkTok.RParen
+        | AwkTok.RBracket
+        | AwkTok.PlusPlus
+        | AwkTok.MinusMinus => true
+        _ => false
+    }
+}
+
+priv fn awk_tokenize(src: str) -> Result<Vec<AwkTok>, str> {
+    let toks: Vec<AwkTok> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let ch = src.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1
+            continue
+        }
+        if ch == '\\' && i + 1 < n && src.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if ch == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if ch == '\n' {
+            toks.push(AwkTok.Newline)
+            i += 1
+            continue
+        }
+        if ch == '"' {
+            i += 1
+            let start = i
+            let b = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == '"' {
+                    i += 1
+                    closed = true
+                    break
+                }
+                if c == '\\' && i + 1 < n {
+                    let nxt = src.byte(i + 1)
+                    if nxt == 'n' { b.push_byte('\n') }
+                    else if nxt == 't' { b.push_byte('\t') }
+                    else if nxt == 'r' { b.push_byte('\r') }
+                    else if nxt == '\\' { b.push_byte('\\') }
+                    else if nxt == '"' { b.push_byte('"') }
+                    else if nxt == 'a' { b.push_byte(7) }
+                    else if nxt == 'b' { b.push_byte(8) }
+                    else if nxt == 'f' { b.push_byte(12) }
+                    else if nxt == 'v' { b.push_byte(11) }
+                    else { b.push_byte(nxt) }
+                    i += 2
+                    continue
+                }
+                b.push_byte(c)
+                i += 1
+            }
+            let _ = start
+            if !closed {
+                return .Err("awk: unterminated string")
+            }
+            toks.push(AwkTok.Str { text: b.to_str() ?? "" })
+            continue
+        }
+        if ch == '/' {
+            let is_div = !toks.is_empty() && awk_tok_precedes_div(toks[toks.len() - 1])
+            if is_div {
+                if i + 1 < n && src.byte(i + 1) == '=' {
+                    toks.push(AwkTok.SlashEq)
+                    i += 2
+                } else {
+                    toks.push(AwkTok.Slash)
+                    i += 1
+                }
+                continue
+            }
+            // Regex literal /.../
+            i += 1
+            let b = std.bytes.Bytes.new()
+            let in_class = false
+            let closed = false
+            while i < n {
+                let c = src.byte(i)
+                if c == '\\' && i + 1 < n {
+                    let nxt = src.byte(i + 1)
+                    if nxt == '/' {
+                        b.push_byte('/')
+                    } else {
+                        b.push_byte('\\')
+                        b.push_byte(nxt)
+                    }
+                    i += 2
+                    continue
+                }
+                if c == '[' { in_class = true }
+                else if c == ']' { in_class = false }
+                else if c == '/' && !in_class {
+                    i += 1
+                    closed = true
+                    break
+                }
+                b.push_byte(c)
+                i += 1
+            }
+            if !closed {
+                return .Err("awk: unterminated regular expression")
+            }
+            toks.push(AwkTok.Regex { pat: b.to_str() ?? "" })
+            continue
+        }
+        if is_digit_byte(ch) || (ch == '.' && i + 1 < n && is_digit_byte(src.byte(i + 1))) {
+            let start = i
+            while i < n && is_digit_byte(src.byte(i)) { i += 1 }
+            if i < n && src.byte(i) == '.' {
+                i += 1
+                while i < n && is_digit_byte(src.byte(i)) { i += 1 }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                let esave = i
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                let had_d = false
+                while i < n && is_digit_byte(src.byte(i)) { had_d = true; i += 1 }
+                if !had_d { i = esave }
+            }
+            let raw = slice_str(src, start, i)
+            let v = parse_f64_strict(raw) ?? 0.0
+            toks.push(AwkTok.Num { val: v })
+            continue
+        }
+        if is_alpha_byte(ch) || ch == '_' {
+            let start = i
+            while i < n && (is_alnum_byte(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+            let word = slice_str(src, start, i)
+            let tok = match word {
+                "BEGIN" => AwkTok.KwBegin
+                "END" => AwkTok.KwEnd
+                "if" => AwkTok.KwIf
+                "else" => AwkTok.KwElse
+                "while" => AwkTok.KwWhile
+                "do" => AwkTok.KwDo
+                "for" => AwkTok.KwFor
+                "in" => AwkTok.KwIn
+                "break" => AwkTok.KwBreak
+                "continue" => AwkTok.KwContinue
+                "next" => AwkTok.KwNext
+                "exit" => AwkTok.KwExit
+                "print" => AwkTok.KwPrint
+                "printf" => AwkTok.KwPrintf
+                "delete" => AwkTok.KwDelete
+                "function" => AwkTok.KwFunction
+                "return" => AwkTok.KwReturn
+                _ => AwkTok.Ident { name: word }
+            }
+            toks.push(tok)
+            continue
+        }
+        let nxt: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        if ch == '+' && nxt == '+' { toks.push(AwkTok.PlusPlus); i += 2; continue }
+        if ch == '-' && nxt == '-' { toks.push(AwkTok.MinusMinus); i += 2; continue }
+        if ch == '+' && nxt == '=' { toks.push(AwkTok.PlusEq); i += 2; continue }
+        if ch == '-' && nxt == '=' { toks.push(AwkTok.MinusEq); i += 2; continue }
+        if ch == '*' && nxt == '=' { toks.push(AwkTok.StarEq); i += 2; continue }
+        if ch == '*' && nxt == '*' {
+            if i + 2 < n && src.byte(i + 2) == '=' {
+                toks.push(AwkTok.CaretEq); i += 3; continue
+            }
+            toks.push(AwkTok.Caret); i += 2; continue
+        }
+        if ch == '%' && nxt == '=' { toks.push(AwkTok.PercentEq); i += 2; continue }
+        if ch == '^' && nxt == '=' { toks.push(AwkTok.CaretEq); i += 2; continue }
+        if ch == '=' && nxt == '=' { toks.push(AwkTok.EqEq); i += 2; continue }
+        if ch == '!' && nxt == '=' { toks.push(AwkTok.NotEq); i += 2; continue }
+        if ch == '!' && nxt == '~' { toks.push(AwkTok.NotTilde); i += 2; continue }
+        if ch == '<' && nxt == '=' { toks.push(AwkTok.Le); i += 2; continue }
+        if ch == '>' && nxt == '=' { toks.push(AwkTok.Ge); i += 2; continue }
+        if ch == '>' && nxt == '>' { toks.push(AwkTok.Append); i += 2; continue }
+        if ch == '&' && nxt == '&' { toks.push(AwkTok.AndAnd); i += 2; continue }
+        if ch == '|' && nxt == '|' { toks.push(AwkTok.OrOr); i += 2; continue }
+
+        if ch == ';' { toks.push(AwkTok.Semi) }
+        else if ch == ',' { toks.push(AwkTok.Comma) }
+        else if ch == '(' { toks.push(AwkTok.LParen) }
+        else if ch == ')' { toks.push(AwkTok.RParen) }
+        else if ch == '{' { toks.push(AwkTok.LBrace) }
+        else if ch == '}' { toks.push(AwkTok.RBrace) }
+        else if ch == '[' { toks.push(AwkTok.LBracket) }
+        else if ch == ']' { toks.push(AwkTok.RBracket) }
+        else if ch == '$' { toks.push(AwkTok.Dollar) }
+        else if ch == '?' { toks.push(AwkTok.Question) }
+        else if ch == ':' { toks.push(AwkTok.Colon) }
+        else if ch == '+' { toks.push(AwkTok.Plus) }
+        else if ch == '-' { toks.push(AwkTok.Minus) }
+        else if ch == '*' { toks.push(AwkTok.Star) }
+        else if ch == '%' { toks.push(AwkTok.Percent) }
+        else if ch == '^' { toks.push(AwkTok.Caret) }
+        else if ch == '!' { toks.push(AwkTok.Bang) }
+        else if ch == '~' { toks.push(AwkTok.Tilde) }
+        else if ch == '=' { toks.push(AwkTok.Eq) }
+        else if ch == '<' { toks.push(AwkTok.Lt) }
+        else if ch == '>' { toks.push(AwkTok.Gt) }
+        else {
+            return .Err("awk: unexpected character '${slice_str(src, i, i + 1)}'")
+        }
+        i += 1
+    }
+    toks.push(AwkTok.Eof)
+    .Ok(toks)
+}
+
+// ============================================================================
+// AWK AST & Parser
+// ============================================================================
+
+priv enum AwkExpr {
+    Num { val: f64 }
+    Str { text: str }
+    Regex { pat: str }
+    Var { name: str }
+    Field { index: AwkExpr }
+    Index { arr: str, keys: Vec<AwkExpr> }
+    Call { name: str, args: Vec<AwkExpr> }
+    Unary { op: u8, expr: AwkExpr } // '-', '+', '!'
+    PreInc { target: AwkExpr, delta: f64 }
+    PostInc { target: AwkExpr, delta: f64 }
+    Binary { op: str, lhs: AwkExpr, rhs: AwkExpr }
+    Concat { parts: Vec<AwkExpr> }
+    Match { lhs: AwkExpr, rhs: AwkExpr, negated: bool }
+    InArr { keys: Vec<AwkExpr>, arr: str }
+    Ternary { cond: AwkExpr, then_e: AwkExpr, else_e: AwkExpr }
+    Assign { op: str, target: AwkExpr, value: AwkExpr }
+}
+
+priv enum AwkStmt {
+    Block { stmts: Vec<AwkStmt> }
+    Expr { expr: AwkExpr }
+    Print { args: Vec<AwkExpr>, redir: Option<(bool, AwkExpr)> } // bool=append
+    Printf { args: Vec<AwkExpr>, redir: Option<(bool, AwkExpr)> }
+    If { cond: AwkExpr, then_s: AwkStmt, else_s: Option<AwkStmt> }
+    While { cond: AwkExpr, body: AwkStmt }
+    DoWhile { body: AwkStmt, cond: AwkExpr }
+    For { init: Option<AwkStmt>, cond: Option<AwkExpr>, post: Option<AwkStmt>, body: AwkStmt }
+    ForIn { var_name: str, arr_name: str, body: AwkStmt }
+    Delete { arr: str, keys: Option<Vec<AwkExpr>> }
+    Break
+    Continue
+    Next
+    Exit { code: Option<AwkExpr> }
+    Return { val: Option<AwkExpr> }
+}
+
+priv enum AwkRuleKind {
+    Begin
+    End
+    Always
+    Expr { cond: AwkExpr }
+    Range { start: AwkExpr, end: AwkExpr }
+}
+
+priv struct AwkRule {
+    kind: AwkRuleKind
+    action: Vec<AwkStmt>
+}
+
+priv struct AwkFunc {
+    name: str
+    params: Vec<str>
+    body: Vec<AwkStmt>
+}
+
+priv struct AwkProgram {
+    rules: Vec<AwkRule>
+    funcs: Map<str, AwkFunc>
+}
+
+priv struct AwkParser {
+    toks: Vec<AwkTok>
+    pos: u64
+    in_print: bool
+}
+
+priv fn AwkParser.peek(p: AwkParser) -> AwkTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { AwkTok.Eof }
+}
+
+priv fn AwkParser.peek_at(p: AwkParser, offset: u64) -> AwkTok {
+    if p.pos + offset < p.toks.len() { p.toks[p.pos + offset].clone() } else { AwkTok.Eof }
+}
+
+priv fn AwkParser.advance(mut p: AwkParser) -> AwkTok {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn AwkParser.skip_newlines(mut p: AwkParser) -> () {
+    while p.peek() is AwkTok.Newline {
+        p.pos += 1
+    }
+}
+
+priv fn AwkParser.skip_seps(mut p: AwkParser) -> () {
+    while p.peek() is AwkTok.Newline | AwkTok.Semi {
+        p.pos += 1
+    }
+}
+
+priv fn AwkParser.parse_program(mut p: AwkParser) -> Result<AwkProgram, str> {
+    let rules: Vec<AwkRule> = []
+    let funcs = Map.new<str, AwkFunc>()
+    while true {
+        p.skip_seps()
+        if p.peek() is AwkTok.Eof {
+            break
+        }
+        if p.peek() is AwkTok.KwFunction {
+            p.advance()
+            let fname = match p.advance() {
+                AwkTok.Ident { name } => name
+                _ => return .Err("awk: expected function name")
+            }
+            if !(p.advance() is AwkTok.LParen) {
+                return .Err("awk: expected '(' after function name")
+            }
+            let params: Vec<str> = []
+            p.skip_newlines()
+            if !(p.peek() is AwkTok.RParen) {
+                while true {
+                    p.skip_newlines()
+                    match p.advance() {
+                        AwkTok.Ident { name } => params.push(name)
+                        _ => return .Err("awk: expected parameter name")
+                    }
+                    p.skip_newlines()
+                    if p.peek() is AwkTok.Comma {
+                        p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !(p.advance() is AwkTok.RParen) {
+                return .Err("awk: expected ')' after function params")
+            }
+            p.skip_newlines()
+            let body = match p.parse_block_stmts() {
+                .Ok(b) => b
+                .Err(m) => return .Err(m)
+            }
+            funcs.insert(fname.clone(), AwkFunc { name: fname, params, body })
+            continue
+        }
+        if p.peek() is AwkTok.KwBegin {
+            p.advance()
+            p.skip_newlines()
+            let action = match p.parse_block_stmts() {
+                .Ok(b) => b
+                .Err(m) => return .Err(m)
+            }
+            rules.push(AwkRule { kind: AwkRuleKind.Begin, action })
+            continue
+        }
+        if p.peek() is AwkTok.KwEnd {
+            p.advance()
+            p.skip_newlines()
+            let action = match p.parse_block_stmts() {
+                .Ok(b) => b
+                .Err(m) => return .Err(m)
+            }
+            rules.push(AwkRule { kind: AwkRuleKind.End, action })
+            continue
+        }
+        if p.peek() is AwkTok.LBrace {
+            let action = match p.parse_block_stmts() {
+                .Ok(b) => b
+                .Err(m) => return .Err(m)
+            }
+            rules.push(AwkRule { kind: AwkRuleKind.Always, action })
+            continue
+        }
+        // Pattern rule (or range p1, p2)
+        let pat1 = match p.parse_expr() {
+            .Ok(e) => e
+            .Err(m) => return .Err(m)
+        }
+        let kind = if p.peek() is AwkTok.Comma {
+            p.advance()
+            p.skip_newlines()
+            let pat2 = match p.parse_expr() {
+                .Ok(e) => e
+                .Err(m) => return .Err(m)
+            }
+            AwkRuleKind.Range { start: pat1, end: pat2 }
+        } else {
+            AwkRuleKind.Expr { cond: pat1 }
+        }
+        let action: Vec<AwkStmt> = if p.peek() is AwkTok.LBrace {
+            match p.parse_block_stmts() {
+                .Ok(b) => b
+                .Err(m) => return .Err(m)
+            }
+        } else {
+            // Default action: `{ print }`
+            let def: Vec<AwkStmt> = []
+            def.push(AwkStmt.Print { args: [], redir: .None })
+            def
+        }
+        rules.push(AwkRule { kind, action })
+    }
+    .Ok(AwkProgram { rules, funcs })
+}
+
+priv fn AwkParser.parse_block_stmts(mut p: AwkParser) -> Result<Vec<AwkStmt>, str> {
+    if !(p.advance() is AwkTok.LBrace) {
+        return .Err("awk: expected '{'")
+    }
+    let stmts: Vec<AwkStmt> = []
+    while true {
+        p.skip_seps()
+        if p.peek() is AwkTok.RBrace {
+            p.advance()
+            break
+        }
+        if p.peek() is AwkTok.Eof {
+            return .Err("awk: unmatched '{'")
+        }
+        let st = match p.parse_stmt() {
+            .Ok(s) => s
+            .Err(m) => return .Err(m)
+        }
+        stmts.push(st)
+    }
+    .Ok(stmts)
+}
+
+priv fn AwkParser.parse_stmt(mut p: AwkParser) -> Result<AwkStmt, str> {
+    p.skip_newlines()
+    match p.peek() {
+        AwkTok.LBrace => {
+            let stmts = match p.parse_block_stmts() {
+                .Ok(v) => v
+                .Err(m) => return .Err(m)
+            }
+            .Ok(AwkStmt.Block { stmts })
+        }
+        AwkTok.KwIf => {
+            p.advance()
+            if !(p.advance() is AwkTok.LParen) { return .Err("awk: expected '(' after if") }
+            let cond = match p.parse_expr() { .Ok(e) => e, .Err(m) => return .Err(m) }
+            if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')' after if condition") }
+            p.skip_newlines()
+            let then_s = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+            // Check for optional else (may follow ; or newlines)
+            let save = p.pos
+            p.skip_seps()
+            let else_s: Option<AwkStmt> = if p.peek() is AwkTok.KwElse {
+                p.advance()
+                p.skip_newlines()
+                let es = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+                .Some(es)
+            } else {
+                p.pos = save
+                .None
+            }
+            .Ok(AwkStmt.If { cond, then_s, else_s })
+        }
+        AwkTok.KwWhile => {
+            p.advance()
+            if !(p.advance() is AwkTok.LParen) { return .Err("awk: expected '(' after while") }
+            let cond = match p.parse_expr() { .Ok(e) => e, .Err(m) => return .Err(m) }
+            if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')' after while") }
+            p.skip_newlines()
+            let body = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+            .Ok(AwkStmt.While { cond, body })
+        }
+        AwkTok.KwDo => {
+            p.advance()
+            p.skip_newlines()
+            let body = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+            p.skip_seps()
+            if !(p.advance() is AwkTok.KwWhile) { return .Err("awk: expected 'while' after do body") }
+            if !(p.advance() is AwkTok.LParen) { return .Err("awk: expected '(' after while") }
+            let cond = match p.parse_expr() { .Ok(e) => e, .Err(m) => return .Err(m) }
+            if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')' after while") }
+            .Ok(AwkStmt.DoWhile { body, cond })
+        }
+        AwkTok.KwFor => {
+            p.advance()
+            if !(p.advance() is AwkTok.LParen) { return .Err("awk: expected '(' after for") }
+            p.skip_newlines()
+            // Check for `for (ident in arr)`
+            let is_for_in = match (p.peek(), p.peek_at(1), p.peek_at(2)) {
+                (AwkTok.Ident { .. }, AwkTok.KwIn, AwkTok.Ident { .. }) => true
+                _ => false
+            }
+            if is_for_in {
+                let vname = match p.advance() { AwkTok.Ident { name } => name, _ => "" }
+                p.advance() // in
+                let aname = match p.advance() { AwkTok.Ident { name } => name, _ => "" }
+                if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')' in for-in") }
+                p.skip_newlines()
+                let body = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+                return .Ok(AwkStmt.ForIn { var_name: vname, arr_name: aname, body })
+            }
+            let init: Option<AwkStmt> = if p.peek() is AwkTok.Semi {
+                .None
+            } else {
+                let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Some(AwkStmt.Expr { expr: e })
+            }
+            if !(p.advance() is AwkTok.Semi) { return .Err("awk: expected ';' in for") }
+            p.skip_newlines()
+            let cond: Option<AwkExpr> = if p.peek() is AwkTok.Semi {
+                .None
+            } else {
+                let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Some(e)
+            }
+            if !(p.advance() is AwkTok.Semi) { return .Err("awk: expected second ';' in for") }
+            p.skip_newlines()
+            let post: Option<AwkStmt> = if p.peek() is AwkTok.RParen {
+                .None
+            } else {
+                let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Some(AwkStmt.Expr { expr: e })
+            }
+            if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')' in for") }
+            p.skip_newlines()
+            let body = match p.parse_stmt() { .Ok(s) => s, .Err(m) => return .Err(m) }
+            .Ok(AwkStmt.For { init, cond, post, body })
+        }
+        AwkTok.KwPrint => {
+            p.advance()
+            let (args, redir) = match p.parse_print_args() {
+                .Ok(r) => r
+                .Err(m) => return .Err(m)
+            }
+            .Ok(AwkStmt.Print { args, redir })
+        }
+        AwkTok.KwPrintf => {
+            p.advance()
+            let (args, redir) = match p.parse_print_args() {
+                .Ok(r) => r
+                .Err(m) => return .Err(m)
+            }
+            if args.is_empty() {
+                return .Err("awk: printf requires format argument")
+            }
+            .Ok(AwkStmt.Printf { args, redir })
+        }
+        AwkTok.KwDelete => {
+            p.advance()
+            let aname = match p.advance() {
+                AwkTok.Ident { name } => name
+                _ => return .Err("awk: expected array name after delete")
+            }
+            if p.peek() is AwkTok.LBracket {
+                p.advance()
+                let keys = match p.parse_expr_list_until_rbracket() {
+                    .Ok(v) => v
+                    .Err(m) => return .Err(m)
+                }
+                return .Ok(AwkStmt.Delete { arr: aname, keys: .Some(keys) })
+            }
+            .Ok(AwkStmt.Delete { arr: aname, keys: .None })
+        }
+        AwkTok.KwBreak => { p.advance(); .Ok(AwkStmt.Break) }
+        AwkTok.KwContinue => { p.advance(); .Ok(AwkStmt.Continue) }
+        AwkTok.KwNext => { p.advance(); .Ok(AwkStmt.Next) }
+        AwkTok.KwExit => {
+            p.advance()
+            if p.at_stmt_end() {
+                return .Ok(AwkStmt.Exit { code: .None })
+            }
+            let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkStmt.Exit { code: .Some(e) })
+        }
+        AwkTok.KwReturn => {
+            p.advance()
+            if p.at_stmt_end() {
+                return .Ok(AwkStmt.Return { val: .None })
+            }
+            let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkStmt.Return { val: .Some(e) })
+        }
+        _ => {
+            let e = match p.parse_expr() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkStmt.Expr { expr: e })
+        }
+    }
+}
+
+priv fn AwkParser.at_stmt_end(p: AwkParser) -> bool {
+    match p.peek() {
+        AwkTok.Newline | AwkTok.Semi | AwkTok.RBrace | AwkTok.Eof => true
+        _ => false
+    }
+}
+
+priv fn AwkParser.parse_print_args(mut p: AwkParser) -> Result<(Vec<AwkExpr>, Option<(bool, AwkExpr)>), str> {
+    let args: Vec<AwkExpr> = []
+    let saved_in_print = p.in_print
+    p.in_print = true
+    if !p.at_stmt_end() && !(p.peek() is AwkTok.Gt | AwkTok.Append) {
+        // Handle optional parenthesized print list: `print (a, b)` or `printf("%d", x)`
+        let used_parens = false
+        if p.peek() is AwkTok.LParen {
+            // Check if this is `print(a, b)` (comma inside parens or parens followed by stmt_end/redir)
+            let save = p.pos
+            p.advance()
+            let paren_args: Vec<AwkExpr> = []
+            let old_ip = p.in_print
+            p.in_print = false
+            let ok = true
+            if !(p.peek() is AwkTok.RParen) {
+                while true {
+                    match p.parse_expr() {
+                        .Ok(e) => paren_args.push(e)
+                        .Err(_) => { ok = false; break }
+                    }
+                    if p.peek() is AwkTok.Comma {
+                        p.advance()
+                        p.skip_newlines()
+                    } else {
+                        break
+                    }
+                }
+            }
+            p.in_print = old_ip
+            if ok && p.peek() is AwkTok.RParen {
+                p.advance()
+                if p.at_stmt_end() || p.peek() is AwkTok.Gt | AwkTok.Append {
+                    args = paren_args
+                    used_parens = true
+                } else {
+                    p.pos = save
+                }
+            } else {
+                p.pos = save
+            }
+        }
+        if !used_parens {
+            while true {
+                let e = match p.parse_expr() {
+                    .Ok(x) => x
+                    .Err(m) => { p.in_print = saved_in_print; return .Err(m) }
+                }
+                args.push(e)
+                if p.peek() is AwkTok.Comma {
+                    p.advance()
+                    p.skip_newlines()
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    p.in_print = saved_in_print
+    let redir: Option<(bool, AwkExpr)> = if p.peek() is AwkTok.Gt {
+        p.advance()
+        let target = match p.parse_expr() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        .Some((false, target))
+    } else if p.peek() is AwkTok.Append {
+        p.advance()
+        let target = match p.parse_expr() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        .Some((true, target))
+    } else {
+        .None
+    }
+    .Ok((args, redir))
+}
+
+priv fn AwkParser.parse_expr_list_until_rbracket(mut p: AwkParser) -> Result<Vec<AwkExpr>, str> {
+    let keys: Vec<AwkExpr> = []
+    let saved = p.in_print
+    p.in_print = false
+    while true {
+        let e = match p.parse_expr() {
+            .Ok(x) => x
+            .Err(m) => { p.in_print = saved; return .Err(m) }
+        }
+        keys.push(e)
+        if p.peek() is AwkTok.Comma {
+            p.advance()
+            p.skip_newlines()
+        } else {
+            break
+        }
+    }
+    p.in_print = saved
+    if !(p.advance() is AwkTok.RBracket) {
+        return .Err("awk: expected ']'")
+    }
+    .Ok(keys)
+}
+
+priv fn AwkParser.parse_expr(mut p: AwkParser) -> Result<AwkExpr, str> {
+    p.parse_assign()
+}
+
+priv fn AwkParser.parse_assign(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_ternary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    let op = match p.peek() {
+        AwkTok.Eq => "="
+        AwkTok.PlusEq => "+="
+        AwkTok.MinusEq => "-="
+        AwkTok.StarEq => "*="
+        AwkTok.SlashEq => "/="
+        AwkTok.PercentEq => "%="
+        AwkTok.CaretEq => "^="
+        _ => return .Ok(lhs)
+    }
+    p.advance()
+    let rhs = match p.parse_assign() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    .Ok(AwkExpr.Assign { op, target: lhs, value: rhs })
+}
+
+priv fn AwkParser.parse_ternary(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let cond = match p.parse_or() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.peek() is AwkTok.Question {
+        p.advance()
+        p.skip_newlines()
+        let then_e = match p.parse_assign() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        if !(p.advance() is AwkTok.Colon) {
+            return .Err("awk: expected ':' in ternary")
+        }
+        p.skip_newlines()
+        let else_e = match p.parse_assign() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        return .Ok(AwkExpr.Ternary { cond, then_e, else_e })
+    }
+    .Ok(cond)
+}
+
+priv fn AwkParser.parse_or(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_and() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is AwkTok.OrOr {
+        p.advance()
+        p.skip_newlines()
+        let rhs = match p.parse_and() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = AwkExpr.Binary { op: "||", lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_and(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_in() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is AwkTok.AndAnd {
+        p.advance()
+        p.skip_newlines()
+        let rhs = match p.parse_in() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = AwkExpr.Binary { op: "&&", lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_in(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_match() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.peek() is AwkTok.KwIn {
+        p.advance()
+        let arr = match p.advance() {
+            AwkTok.Ident { name } => name
+            _ => return .Err("awk: expected array name after 'in'")
+        }
+        let keys: Vec<AwkExpr> = []
+        keys.push(lhs)
+        return .Ok(AwkExpr.InArr { keys, arr })
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_match(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_rel() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.peek() is AwkTok.Tilde | AwkTok.NotTilde {
+        let neg = p.peek() is AwkTok.NotTilde
+        p.advance()
+        let rhs = match p.parse_rel() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        return .Ok(AwkExpr.Match { lhs, rhs, negated: neg })
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_rel(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_concat() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    let op = match p.peek() {
+        AwkTok.EqEq => "=="
+        AwkTok.NotEq => "!="
+        AwkTok.Lt => "<"
+        AwkTok.Le => "<="
+        AwkTok.Ge => ">="
+        AwkTok.Gt if !p.in_print => ">"
+        _ => return .Ok(lhs)
+    }
+    p.advance()
+    let rhs = match p.parse_concat() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    .Ok(AwkExpr.Binary { op, lhs, rhs })
+}
+
+priv fn AwkParser.starts_concat_term(p: AwkParser) -> bool {
+    match p.peek() {
+        AwkTok.Ident { .. }
+        | AwkTok.Num { .. }
+        | AwkTok.Str { .. }
+        | AwkTok.Dollar
+        | AwkTok.LParen
+        | AwkTok.Bang
+        | AwkTok.PlusPlus
+        | AwkTok.MinusMinus => true
+        _ => false
+    }
+}
+
+priv fn AwkParser.parse_concat(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let first = match p.parse_add() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if !p.starts_concat_term() {
+        return .Ok(first)
+    }
+    let parts: Vec<AwkExpr> = []
+    parts.push(first)
+    while p.starts_concat_term() {
+        let nxt = match p.parse_add() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        parts.push(nxt)
+    }
+    .Ok(AwkExpr.Concat { parts })
+}
+
+priv fn AwkParser.parse_add(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_mul() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is AwkTok.Plus | AwkTok.Minus {
+        let op = if p.peek() is AwkTok.Plus { "+" } else { "-" }
+        p.advance()
+        let rhs = match p.parse_mul() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = AwkExpr.Binary { op, lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_mul(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is AwkTok.Star | AwkTok.Slash | AwkTok.Percent {
+        let op = match p.peek() {
+            AwkTok.Star => "*"
+            AwkTok.Slash => "/"
+            _ => "%"
+        }
+        p.advance()
+        let rhs = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = AwkExpr.Binary { op, lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_unary(mut p: AwkParser) -> Result<AwkExpr, str> {
+    match p.peek() {
+        AwkTok.Minus => {
+            p.advance()
+            let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.Unary { op: '-', expr: e })
+        }
+        AwkTok.Plus => {
+            p.advance()
+            let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.Unary { op: '+', expr: e })
+        }
+        AwkTok.Bang => {
+            p.advance()
+            let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.Unary { op: '!', expr: e })
+        }
+        AwkTok.PlusPlus => {
+            p.advance()
+            let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.PreInc { target: e, delta: 1.0 })
+        }
+        AwkTok.MinusMinus => {
+            p.advance()
+            let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.PreInc { target: e, delta: -1.0 })
+        }
+        _ => p.parse_pow()
+    }
+}
+
+priv fn AwkParser.parse_pow(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let lhs = match p.parse_postfix() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.peek() is AwkTok.Caret {
+        p.advance()
+        let rhs = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        return .Ok(AwkExpr.Binary { op: "^", lhs, rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn AwkParser.parse_postfix(mut p: AwkParser) -> Result<AwkExpr, str> {
+    let expr = match p.parse_primary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.peek() is AwkTok.PlusPlus {
+        p.advance()
+        return .Ok(AwkExpr.PostInc { target: expr, delta: 1.0 })
+    }
+    if p.peek() is AwkTok.MinusMinus {
+        p.advance()
+        return .Ok(AwkExpr.PostInc { target: expr, delta: -1.0 })
+    }
+    .Ok(expr)
+}
+
+priv fn AwkParser.parse_primary(mut p: AwkParser) -> Result<AwkExpr, str> {
+    match p.peek() {
+        AwkTok.Num { val } => { p.advance(); .Ok(AwkExpr.Num { val }) }
+        AwkTok.Str { text } => { p.advance(); .Ok(AwkExpr.Str { text }) }
+        AwkTok.Regex { pat } => { p.advance(); .Ok(AwkExpr.Regex { pat }) }
+        AwkTok.Dollar => {
+            p.advance()
+            let idx = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+            .Ok(AwkExpr.Field { index: idx })
+        }
+        AwkTok.LParen => {
+            p.advance()
+            let saved = p.in_print
+            p.in_print = false
+            let first = match p.parse_expr() {
+                .Ok(e) => e
+                .Err(m) => { p.in_print = saved; return .Err(m) }
+            }
+            if p.peek() is AwkTok.Comma {
+                // Multi-key `(a, b) in arr`
+                let keys: Vec<AwkExpr> = []
+                keys.push(first)
+                while p.peek() is AwkTok.Comma {
+                    p.advance()
+                    p.skip_newlines()
+                    let k = match p.parse_expr() {
+                        .Ok(e) => e
+                        .Err(m) => { p.in_print = saved; return .Err(m) }
+                    }
+                    keys.push(k)
+                }
+                p.in_print = saved
+                if !(p.advance() is AwkTok.RParen) { return .Err("awk: expected ')'") }
+                if !(p.advance() is AwkTok.KwIn) { return .Err("awk: expected 'in' after tuple") }
+                let arr = match p.advance() {
+                    AwkTok.Ident { name } => name
+                    _ => return .Err("awk: expected array name after 'in'")
+                }
+                return .Ok(AwkExpr.InArr { keys, arr })
+            }
+            p.in_print = saved
+            if !(p.advance() is AwkTok.RParen) {
+                return .Err("awk: expected ')'")
+            }
+            .Ok(first)
+        }
+        AwkTok.Ident { name } => {
+            p.advance()
+            if p.peek() is AwkTok.LParen {
+                p.advance()
+                let saved = p.in_print
+                p.in_print = false
+                let args: Vec<AwkExpr> = []
+                if !(p.peek() is AwkTok.RParen) {
+                    while true {
+                        p.skip_newlines()
+                        let a = match p.parse_expr() {
+                            .Ok(e) => e
+                            .Err(m) => { p.in_print = saved; return .Err(m) }
+                        }
+                        args.push(a)
+                        if p.peek() is AwkTok.Comma {
+                            p.advance()
+                        } else {
+                            break
+                        }
+                    }
+                }
+                p.in_print = saved
+                if !(p.advance() is AwkTok.RParen) {
+                    return .Err("awk: expected ')' in call to $name")
+                }
+                return .Ok(AwkExpr.Call { name, args })
+            }
+            if p.peek() is AwkTok.LBracket {
+                p.advance()
+                let keys = match p.parse_expr_list_until_rbracket() {
+                    .Ok(v) => v
+                    .Err(m) => return .Err(m)
+                }
+                return .Ok(AwkExpr.Index { arr: name, keys })
+            }
+            // Bare `length` without parens is a valid AWK builtin call!
+            if name == "length" {
+                return .Ok(AwkExpr.Call { name: "length", args: [] })
+            }
+            .Ok(AwkExpr.Var { name })
+        }
+        _ => .Err("awk: syntax error in expression")
+    }
+}
+
+// ============================================================================
+// AWK Evaluator
+// ============================================================================
+
+priv enum AwkFlow {
+    Normal
+    Break
+    Continue
+    Next
+    Exit { code: i32 }
+    Return { val: AwkVal }
+}
+
+priv struct AwkRuntime {
+    vars: Map<str, AwkVal>
+    arrays: Map<str, Map<str, AwkVal>>
+    funcs: Map<str, AwkFunc>
+    record: str
+    fields: Vec<str>
+    out: str
+    redir_files: Map<str, str>
+    redir_opened: Set<str>
+    steps: u64
+    exited: bool
+    exit_code: i32
+}
+
+priv fn AwkRuntime.new(funcs: Map<str, AwkFunc>) -> AwkRuntime {
+    let vars = Map.new<str, AwkVal>()
+    vars.insert("FS", AwkVal.Str { text: " " })
+    vars.insert("OFS", AwkVal.Str { text: " " })
+    vars.insert("ORS", AwkVal.Str { text: "\n" })
+    vars.insert("RS", AwkVal.Str { text: "\n" })
+    vars.insert("NR", AwkVal.Num { val: 0.0 })
+    vars.insert("FNR", AwkVal.Num { val: 0.0 })
+    vars.insert("NF", AwkVal.Num { val: 0.0 })
+    vars.insert("FILENAME", AwkVal.Str { text: "" })
+    vars.insert("RSTART", AwkVal.Num { val: 0.0 })
+    vars.insert("RLENGTH", AwkVal.Num { val: -1.0 })
+    let subsep_b = std.bytes.Bytes.new()
+    subsep_b.push_byte(28)
+    vars.insert("SUBSEP", AwkVal.Str { text: subsep_b.to_str() ?? "," })
+    AwkRuntime {
+        vars
+        arrays: Map.new<str, Map<str, AwkVal>>()
+        funcs: funcs.clone()
+        record: ""
+        fields: []
+        out: ""
+        redir_files: Map.new<str, str>()
+        redir_opened: Set.new<str>()
+        steps: 0
+        exited: false
+        exit_code: 0
+    }
+}
+
+priv fn AwkRuntime.get_var(rt: AwkRuntime, name: str) -> AwkVal {
+    rt.vars.lookup(name) ?? AwkVal.Uninit
+}
+
+priv fn AwkRuntime.get_str_var(rt: AwkRuntime, name: str) -> str {
+    awk_to_str(rt.get_var(name))
+}
+
+priv fn awk_split_fields(line: str, fs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if line.is_empty() {
+        return out
+    }
+    if fs == " " {
+        let i: u64 = 0
+        let n = line.len()
+        while i < n {
+            while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\n') {
+                i += 1
+            }
+            if i >= n { break }
+            let start = i
+            while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\n' {
+                i += 1
+            }
+            out.push(slice_str(line, start, i))
+        }
+        return out
+    }
+    if fs.is_empty() {
+        for i in 0..line.len() {
+            out.push(slice_str(line, i, i + 1))
+        }
+        return out
+    }
+    if fs.len() == 1 {
+        let delim = fs.byte(0)
+        let start: u64 = 0
+        for i in 0..line.len() {
+            if line.byte(i) == delim {
+                out.push(slice_str(line, start, i))
+                start = i + 1
+            }
+        }
+        out.push(slice_str(line, start, line.len()))
+        return out
+    }
+    // Multi-char FS: treat as ERE
+    match regex_compile(fs, true, false) {
+        .Ok(re) => {
+            let matches = regex_find_all(re, line)
+            let start: u64 = 0
+            for m in matches {
+                out.push(slice_str(line, start, m.start))
+                start = m.end
+            }
+            out.push(slice_str(line, start, line.len()))
+            out
+        }
+        .Err(_) => {
+            out.push(line.clone())
+            out
+        }
+    }
+}
+
+priv fn AwkRuntime.set_record(mut rt: AwkRuntime, rec: str) -> () {
+    rt.record = rec.clone()
+    let fs = rt.get_str_var("FS")
+    rt.fields = awk_split_fields(rec, fs)
+    rt.vars.insert("NF", AwkVal.Num { val: rt.fields.len().to_f64() })
+}
+
+priv fn AwkRuntime.get_field(rt: AwkRuntime, idx: i64) -> AwkVal {
+    if idx <= 0 {
+        return awk_val_from_field(rt.record)
+    }
+    let u = (idx - 1).to_u64()
+    if u < rt.fields.len() {
+        awk_val_from_field(rt.fields[u])
+    } else {
+        AwkVal.Str { text: "" }
+    }
+}
+
+priv fn AwkRuntime.set_field(mut rt: AwkRuntime, idx: i64, val: AwkVal) -> () {
+    let s = awk_to_str(val)
+    if idx <= 0 {
+        rt.set_record(s)
+        return
+    }
+    let u = (idx - 1).to_u64()
+    while rt.fields.len() <= u {
+        rt.fields.push("")
+    }
+    rt.fields[u] = s
+    let ofs = rt.get_str_var("OFS")
+    rt.record = std.text.join(rt.fields, ofs)
+    rt.vars.insert("NF", AwkVal.Num { val: rt.fields.len().to_f64() })
+}
+
+priv fn AwkRuntime.join_subsep(mut rt: AwkRuntime, keys: Vec<AwkExpr>) -> Result<str, str> {
+    let sep = rt.get_str_var("SUBSEP")
+    let parts: Vec<str> = []
+    for k in keys {
+        let v = match rt.eval_expr(k) { .Ok(x) => x, .Err(m) => return .Err(m) }
+        parts.push(awk_to_str(v))
+    }
+    .Ok(std.text.join(parts, sep))
+}
+
+priv fn AwkRuntime.get_arr_elem(rt: AwkRuntime, arr: str, key: str) -> AwkVal {
+    if rt.arrays.lookup(arr) is .Some(m) {
+        return m.lookup(key) ?? AwkVal.Uninit
+    }
+    AwkVal.Uninit
+}
+
+priv fn AwkRuntime.set_arr_elem(mut rt: AwkRuntime, arr: str, key: str, val: AwkVal) -> () {
+    let m = rt.arrays.lookup(arr) ?? Map.new<str, AwkVal>()
+    m.insert(key.clone(), val.clone())
+    rt.arrays.insert(arr.clone(), m)
+}
+
+priv fn AwkRuntime.assign_target(mut rt: AwkRuntime, target: AwkExpr, val: AwkVal) -> Result<(), str> {
+    match target {
+        AwkExpr.Var { name } => {
+            if name == "NF" {
+                let n = awk_to_num(val).to_i64()
+                let new_len: u64 = if n > 0 { n.to_u64() } else { 0 }
+                while rt.fields.len() > new_len {
+                    rt.fields = rt.fields.slice(0, rt.fields.len() - 1)
+                }
+                while rt.fields.len() < new_len {
+                    rt.fields.push("")
+                }
+                let ofs = rt.get_str_var("OFS")
+                rt.record = std.text.join(rt.fields, ofs)
+            }
+            rt.vars.insert(name.clone(), val.clone())
+            .Ok(())
+        }
+        AwkExpr.Field { index } => {
+            let iv = match rt.eval_expr(index) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            rt.set_field(awk_to_num(iv).to_i64(), val)
+            .Ok(())
+        }
+        AwkExpr.Index { arr, keys } => {
+            let key = match rt.join_subsep(keys) { .Ok(k) => k, .Err(m) => return .Err(m) }
+            rt.set_arr_elem(arr, key, val)
+            .Ok(())
+        }
+        _ => .Err("awk: invalid assignment target")
+    }
+}
+
+priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal, str> {
+    rt.steps += 1
+    if rt.steps > 500000 {
+        return .Err("awk: execution step limit exceeded")
+    }
+    match expr {
+        AwkExpr.Num { val } => .Ok(AwkVal.Num { val })
+        AwkExpr.Str { text } => .Ok(AwkVal.Str { text: text.clone() })
+        AwkExpr.Regex { pat } => {
+            match regex_compile(pat, true, false) {
+                .Ok(re) => .Ok(AwkVal.Num { val: if regex_is_match(re, rt.record) { 1.0 } else { 0.0 } })
+                .Err(m) => .Err("awk: $m")
+            }
+        }
+        AwkExpr.Var { name } => .Ok(rt.get_var(name))
+        AwkExpr.Field { index } => {
+            let iv = match rt.eval_expr(index) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(rt.get_field(awk_to_num(iv).to_i64()))
+        }
+        AwkExpr.Index { arr, keys } => {
+            let key = match rt.join_subsep(keys) { .Ok(k) => k, .Err(m) => return .Err(m) }
+            .Ok(rt.get_arr_elem(arr, key))
+        }
+        AwkExpr.Unary { op, expr: sub } => {
+            let v = match rt.eval_expr(sub) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if op == '-' { return .Ok(AwkVal.Num { val: -awk_to_num(v) }) }
+            if op == '+' { return .Ok(AwkVal.Num { val: awk_to_num(v) }) }
+            .Ok(AwkVal.Num { val: if awk_is_truthy(v) { 0.0 } else { 1.0 } })
+        }
+        AwkExpr.PreInc { target, delta } => {
+            let cur = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let next = AwkVal.Num { val: awk_to_num(cur) + delta }
+            match rt.assign_target(target, next.clone()) { .Ok(_) => .Ok(next), .Err(m) => .Err(m) }
+        }
+        AwkExpr.PostInc { target, delta } => {
+            let cur = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let old_num = awk_to_num(cur)
+            let next = AwkVal.Num { val: old_num + delta }
+            match rt.assign_target(target, next) { .Ok(_) => .Ok(AwkVal.Num { val: old_num }), .Err(m) => .Err(m) }
+        }
+        AwkExpr.Concat { parts } => {
+            let out = ""
+            for p in parts {
+                let v = match rt.eval_expr(p) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                out.push(awk_to_str(v))
+            }
+            .Ok(AwkVal.Str { text: out })
+        }
+        AwkExpr.Match { lhs, rhs, negated } => {
+            let lv = match rt.eval_expr(lhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let text = awk_to_str(lv)
+            let pat = match rhs {
+                AwkExpr.Regex { pat } => pat
+                other => {
+                    let rv = match rt.eval_expr(other) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    awk_to_str(rv)
+                }
+            }
+            let hit = match regex_compile(pat, true, false) {
+                .Ok(re) => regex_is_match(re, text)
+                .Err(m) => return .Err("awk: $m")
+            }
+            let res = if negated { !hit } else { hit }
+            .Ok(AwkVal.Num { val: if res { 1.0 } else { 0.0 } })
+        }
+        AwkExpr.InArr { keys, arr } => {
+            let key = match rt.join_subsep(keys) { .Ok(k) => k, .Err(m) => return .Err(m) }
+            let found = if rt.arrays.lookup(arr) is .Some(m) { m.contains(key) } else { false }
+            .Ok(AwkVal.Num { val: if found { 1.0 } else { 0.0 } })
+        }
+        AwkExpr.Ternary { cond, then_e, else_e } => {
+            let cv = match rt.eval_expr(cond) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if awk_is_truthy(cv) { rt.eval_expr(then_e) } else { rt.eval_expr(else_e) }
+        }
+        AwkExpr.Assign { op, target, value } => {
+            let rv = match rt.eval_expr(value) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let new_val = if op == "=" {
+                rv
+            } else {
+                let lv = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                let a = awk_to_num(lv)
+                let b = awk_to_num(rv)
+                let r = if op == "+=" { a + b }
+                    else if op == "-=" { a - b }
+                    else if op == "*=" { a * b }
+                    else if op == "/=" { if b == 0.0 { return .Err("awk: division by zero") } else { a / b } }
+                    else if op == "%=" { if b == 0.0 { return .Err("awk: division by zero") } else { a - std.f64.trunc(a / b) * b } }
+                    else { std.f64.pow(a, b) }
+                AwkVal.Num { val: r }
+            }
+            match rt.assign_target(target, new_val.clone()) { .Ok(_) => .Ok(new_val), .Err(m) => .Err(m) }
+        }
+        AwkExpr.Binary { op, lhs, rhs } => {
+            if op == "||" {
+                let lv = match rt.eval_expr(lhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if awk_is_truthy(lv) { return .Ok(AwkVal.Num { val: 1.0 }) }
+                let rv = match rt.eval_expr(rhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                return .Ok(AwkVal.Num { val: if awk_is_truthy(rv) { 1.0 } else { 0.0 } })
+            }
+            if op == "&&" {
+                let lv = match rt.eval_expr(lhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !awk_is_truthy(lv) { return .Ok(AwkVal.Num { val: 0.0 }) }
+                let rv = match rt.eval_expr(rhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                return .Ok(AwkVal.Num { val: if awk_is_truthy(rv) { 1.0 } else { 0.0 } })
+            }
+            let lv = match rt.eval_expr(lhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let rv = match rt.eval_expr(rhs) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if op == "==" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) == Ordering.Equal { 1.0 } else { 0.0 } }) }
+            if op == "!=" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) != Ordering.Equal { 1.0 } else { 0.0 } }) }
+            if op == "<" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) == Ordering.Less { 1.0 } else { 0.0 } }) }
+            if op == "<=" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) != Ordering.Greater { 1.0 } else { 0.0 } }) }
+            if op == ">" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) == Ordering.Greater { 1.0 } else { 0.0 } }) }
+            if op == ">=" { return .Ok(AwkVal.Num { val: if awk_cmp(lv, rv) != Ordering.Less { 1.0 } else { 0.0 } }) }
+            let a = awk_to_num(lv)
+            let b = awk_to_num(rv)
+            if op == "+" { return .Ok(AwkVal.Num { val: a + b }) }
+            if op == "-" { return .Ok(AwkVal.Num { val: a - b }) }
+            if op == "*" { return .Ok(AwkVal.Num { val: a * b }) }
+            if op == "/" {
+                if b == 0.0 { return .Err("awk: division by zero") }
+                return .Ok(AwkVal.Num { val: a / b })
+            }
+            if op == "%" {
+                if b == 0.0 { return .Err("awk: division by zero") }
+                return .Ok(AwkVal.Num { val: a - std.f64.trunc(a / b) * b })
+            }
+            if op == "^" { return .Ok(AwkVal.Num { val: std.f64.pow(a, b) }) }
+            .Err("awk: unknown operator $op")
+        }
+        AwkExpr.Call { name, args } => rt.eval_call(name, args)
+    }
+}
+
+priv fn awk_sub_replace(rep: str, matched: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = rep.len()
+    while i < n {
+        let ch = rep.byte(i)
+        if ch == '&' {
+            b.push_str(matched)
+            i += 1
+            continue
+        }
+        if ch == '\\' && i + 1 < n {
+            let nxt = rep.byte(i + 1)
+            if nxt == '&' { b.push_byte('&'); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn AwkRuntime.eval_call(mut rt: AwkRuntime, name: str, args: Vec<AwkExpr>) -> Result<AwkVal, str> {
+    if name == "length" {
+        if args.is_empty() {
+            return .Ok(AwkVal.Num { val: rt.record.len().to_f64() })
+        }
+        if args[0] is AwkExpr.Var { name: aname } {
+            if rt.arrays.lookup(aname) is .Some(m) {
+                return .Ok(AwkVal.Num { val: m.len().to_f64() })
+            }
+        }
+        let v = match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) }
+        return .Ok(AwkVal.Num { val: awk_to_str(v).len().to_f64() })
+    }
+    if name == "substr" {
+        if args.len() < 2 { return .Err("awk: substr requires 2 or 3 arguments") }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let m_i = awk_to_num(match rt.eval_expr(args[1]) { .Ok(x) => x, .Err(m) => return .Err(m) }).to_i64()
+        let start: u64 = if m_i <= 1 { 0 } else { (m_i - 1).to_u64() }
+        if start >= s.len() {
+            return .Ok(AwkVal.Str { text: "" })
+        }
+        let end = if args.len() >= 3 {
+            let n_i = awk_to_num(match rt.eval_expr(args[2]) { .Ok(x) => x, .Err(m) => return .Err(m) }).to_i64()
+            if n_i <= 0 { start } else if start + n_i.to_u64() < s.len() { start + n_i.to_u64() } else { s.len() }
+        } else {
+            s.len()
+        }
+        return .Ok(AwkVal.Str { text: slice_str(s, start, end) })
+    }
+    if name == "index" {
+        if args.len() < 2 { return .Err("awk: index requires 2 arguments") }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let t = awk_to_str(match rt.eval_expr(args[1]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let pos = try {
+            (s.find(t)? + 1).to_f64()
+        } catch {
+            NotFound {} => 0.0
+        }
+        return .Ok(AwkVal.Num { val: pos })
+    }
+    if name == "tolower" {
+        if args.is_empty() { return .Ok(AwkVal.Str { text: "" }) }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        return .Ok(AwkVal.Str { text: to_ascii_lower(s) })
+    }
+    if name == "toupper" {
+        if args.is_empty() { return .Ok(AwkVal.Str { text: "" }) }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        return .Ok(AwkVal.Str { text: to_ascii_upper(s) })
+    }
+    if name == "split" {
+        if args.len() < 2 { return .Err("awk: split requires at least 2 arguments") }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let arr_name = match args[1] {
+            AwkExpr.Var { name: an } => an
+            _ => return .Err("awk: second argument to split must be an array")
+        }
+        let fs = if args.len() >= 3 {
+            match args[2] {
+                AwkExpr.Regex { pat } => pat
+                other => awk_to_str(match rt.eval_expr(other) { .Ok(x) => x, .Err(m) => return .Err(m) })
+            }
+        } else {
+            rt.get_str_var("FS")
+        }
+        let parts = awk_split_fields(s, fs)
+        let m = Map.new<str, AwkVal>()
+        for idx in 0..parts.len() {
+            m.insert(std.text.show(idx + 1), awk_val_from_field(parts[idx]))
+        }
+        rt.arrays.insert(arr_name.clone(), m)
+        return .Ok(AwkVal.Num { val: parts.len().to_f64() })
+    }
+    if name == "sub" || name == "gsub" {
+        if args.len() < 2 { return .Err("awk: $name requires 2 or 3 arguments") }
+        let pat = match args[0] {
+            AwkExpr.Regex { pat } => pat
+            other => awk_to_str(match rt.eval_expr(other) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        }
+        let rep = awk_to_str(match rt.eval_expr(args[1]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let target_expr = if args.len() >= 3 {
+            args[2].clone()
+        } else {
+            AwkExpr.Field { index: AwkExpr.Num { val: 0.0 } }
+        }
+        let orig = awk_to_str(match rt.eval_expr(target_expr.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let re = match regex_compile(pat, true, false) {
+            .Ok(r) => r
+            .Err(m) => return .Err("awk: $m")
+        }
+        let global = name == "gsub"
+        let out = ""
+        let count: u64 = 0
+        let pos: u64 = 0
+        let last_copy: u64 = 0
+        let n = orig.len()
+        let prev_nonempty_end: i64 = -1
+        while pos <= n {
+            let .Some(m) = regex_find_from(re, orig, pos) else { break }
+            if m.start == m.end && m.start.to_i64() == prev_nonempty_end {
+                if pos < n { pos += 1; continue } else { break }
+            }
+            out.push(slice_str(orig, last_copy, m.start))
+            out.push(awk_sub_replace(rep, slice_str(orig, m.start, m.end)))
+            last_copy = m.end
+            count += 1
+            if !global { break }
+            if m.end > m.start {
+                prev_nonempty_end = m.end.to_i64()
+                pos = m.end
+            } else {
+                pos = m.end + 1
+            }
+        }
+        if count > 0 {
+            out.push(slice_str(orig, last_copy, n))
+            match rt.assign_target(target_expr, AwkVal.Str { text: out }) {
+                .Ok(_) => {}
+                .Err(m) => return .Err(m)
+            }
+        }
+        return .Ok(AwkVal.Num { val: count.to_f64() })
+    }
+    if name == "match" {
+        if args.len() < 2 { return .Err("awk: match requires 2 arguments") }
+        let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let pat = match args[1] {
+            AwkExpr.Regex { pat } => pat
+            other => awk_to_str(match rt.eval_expr(other) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        }
+        let re = match regex_compile(pat, true, false) {
+            .Ok(r) => r
+            .Err(m) => return .Err("awk: $m")
+        }
+        match regex_find_from(re, s, 0) {
+            .Some(m) => {
+                let rstart = (m.start + 1).to_f64()
+                let rlen = (m.end - m.start).to_f64()
+                rt.vars.insert("RSTART", AwkVal.Num { val: rstart })
+                rt.vars.insert("RLENGTH", AwkVal.Num { val: rlen })
+                return .Ok(AwkVal.Num { val: rstart })
+            }
+            .None => {
+                rt.vars.insert("RSTART", AwkVal.Num { val: 0.0 })
+                rt.vars.insert("RLENGTH", AwkVal.Num { val: -1.0 })
+                return .Ok(AwkVal.Num { val: 0.0 })
+            }
+        }
+    }
+    if name == "sprintf" {
+        if args.is_empty() { return .Ok(AwkVal.Str { text: "" }) }
+        let evaled: Vec<AwkVal> = []
+        for a in args {
+            let v = match rt.eval_expr(a) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            evaled.push(v)
+        }
+        return .Ok(AwkVal.Str { text: awk_format_printf(evaled) })
+    }
+    if name == "int" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.trunc(x) })
+    }
+    if name == "sqrt" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.sqrt(x) })
+    }
+    if name == "sin" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.sin(x) })
+    }
+    if name == "cos" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.cos(x) })
+    }
+    if name == "log" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.ln(x) })
+    }
+    if name == "exp" {
+        let x = if args.is_empty() { 0.0 } else { awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) }) }
+        return .Ok(AwkVal.Num { val: std.f64.exp(x) })
+    }
+    if name == "atan2" {
+        if args.len() < 2 { return .Err("awk: atan2 requires 2 arguments") }
+        let y = awk_to_num(match rt.eval_expr(args[0]) { .Ok(v) => v, .Err(m) => return .Err(m) })
+        let x = awk_to_num(match rt.eval_expr(args[1]) { .Ok(v) => v, .Err(m) => return .Err(m) })
+        return .Ok(AwkVal.Num { val: std.f64.atan2(y, x) })
+    }
+    // User-defined function
+    if rt.funcs.lookup(name) is .Some(func) {
+        let evaled: Vec<AwkVal> = []
+        for a in args {
+            let v = match rt.eval_expr(a) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            evaled.push(v)
+        }
+        let saved: Vec<(str, Option<AwkVal>)> = []
+        for idx in 0..func.params.len() {
+            let pn = func.params[idx]
+            saved.push((pn.clone(), rt.vars.lookup(pn)))
+            let pv = if idx < evaled.len() { evaled[idx].clone() } else { AwkVal.Uninit }
+            rt.vars.insert(pn.clone(), pv)
+        }
+        let ret_val = AwkVal.Uninit
+        for st in func.body {
+            match rt.exec_stmt(st) {
+                .Ok(AwkFlow.Normal) => {}
+                .Ok(AwkFlow.Return { val }) => { ret_val = val; break }
+                .Ok(AwkFlow.Exit { code }) => { rt.exited = true; rt.exit_code = code; break }
+                .Ok(_) => break
+                .Err(m) => return .Err(m)
+            }
+        }
+        for (pn, prev) in saved {
+            match prev {
+                .Some(ov) => rt.vars.insert(pn.clone(), ov.clone())
+                .None => { let _ = rt.vars.remove(pn) }
+            }
+        }
+        return .Ok(ret_val)
+    }
+    .Err("awk: unknown function '$name'")
+}
+
+priv fn awk_format_printf(vals: Vec<AwkVal>) -> str {
+    if vals.is_empty() {
+        return ""
+    }
+    let fmt = awk_to_str(vals[0])
+    let arg_idx: u64 = 1
+    let out = ""
+    let i: u64 = 0
+    let n = fmt.len()
+    while i < n {
+        let ch = fmt.byte(i)
+        if ch != '%' {
+            out.push(slice_str(fmt, i, i + 1))
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= n { break }
+        if fmt.byte(i) == '%' {
+            out.push("%")
+            i += 1
+            continue
+        }
+        let left_align = false
+        let zero_pad = false
+        let plus_sign = false
+        let space_sign = false
+        while i < n {
+            let fc = fmt.byte(i)
+            if fc == '-' { left_align = true; i += 1 }
+            else if fc == '0' { zero_pad = true; i += 1 }
+            else if fc == '+' { plus_sign = true; i += 1 }
+            else if fc == ' ' { space_sign = true; i += 1 }
+            else if fc == '#' { i += 1 }
+            else { break }
+        }
+        let width: u64 = 0
+        if i < n && fmt.byte(i) == '*' {
+            i += 1
+            if arg_idx < vals.len() {
+                let w = awk_to_num(vals[arg_idx]).to_i64()
+                arg_idx += 1
+                if w < 0 { left_align = true; width = (-w).to_u64() } else { width = w.to_u64() }
+            }
+        } else {
+            let ws = i
+            while i < n && is_digit_byte(fmt.byte(i)) { i += 1 }
+            if i > ws { width = parse_u64_strict(slice_str(fmt, ws, i)) ?? 0 }
+        }
+        let prec_opt: Option<u64> = .None
+        if i < n && fmt.byte(i) == '.' {
+            i += 1
+            if i < n && fmt.byte(i) == '*' {
+                i += 1
+                if arg_idx < vals.len() {
+                    let pv = awk_to_num(vals[arg_idx]).to_i64()
+                    arg_idx += 1
+                    prec_opt = .Some(if pv < 0 { 0 } else { pv.to_u64() })
+                }
+            } else {
+                let ps = i
+                while i < n && is_digit_byte(fmt.byte(i)) { i += 1 }
+                prec_opt = .Some(if i > ps { parse_u64_strict(slice_str(fmt, ps, i)) ?? 0 } else { 0 })
+            }
+        }
+        if i >= n { break }
+        let spec = fmt.byte(i)
+        i += 1
+        let val = if arg_idx < vals.len() {
+            let v = vals[arg_idx].clone()
+            arg_idx += 1
+            v
+        } else {
+            AwkVal.Uninit
+        }
+        let body = if spec == 's' {
+            let s = awk_to_str(val)
+            match prec_opt {
+                .Some(p) if p < s.len() => slice_str(s, 0, p)
+                _ => s
+            }
+        } else if spec == 'd' || spec == 'i' {
+            let iv = std.f64.trunc(awk_to_num(val)).to_i64()
+            let s = std.text.show(iv)
+            if iv >= 0 && plus_sign { "+${s}" } else if iv >= 0 && space_sign { " ${s}" } else { s }
+        } else if spec == 'u' {
+            let iv = std.f64.trunc(awk_to_num(val)).to_i64()
+            let uv = if iv < 0 { 0 } else { iv.to_u64() }
+            std.text.show(uv)
+        } else if spec == 'x' || spec == 'X' {
+            let iv = std.f64.trunc(awk_to_num(val)).to_i64()
+            let uv = if iv < 0 { 0 } else { iv.to_u64() }
+            if spec == 'x' { std.text.fmt_hex_u64(uv, 1) } else { std.text.fmt_hex_u64_upper(uv, 1) }
+        } else if spec == 'o' {
+            let iv = std.f64.trunc(awk_to_num(val)).to_i64()
+            let uv = if iv < 0 { 0 } else { iv.to_u64() }
+            fmt_octal_u64(uv)
+        } else if spec == 'f' || spec == 'F' {
+            let fv = awk_to_num(val)
+            let p = prec_opt ?? 6
+            let s = std.text.fmt_f64_fixed(fv, p)
+            if fv >= 0.0 && plus_sign { "+${s}" } else if fv >= 0.0 && space_sign { " ${s}" } else { s }
+        } else if spec == 'e' || spec == 'E' {
+            let fv = awk_to_num(val)
+            let p = prec_opt ?? 6
+            let s = std.text.fmt_f64_sci(fv, p)
+            if spec == 'E' { to_ascii_upper(s) } else { s }
+        } else if spec == 'g' || spec == 'G' {
+            let fv = awk_to_num(val)
+            let s = fmt_f64_clean(fv)
+            if spec == 'G' { to_ascii_upper(s) } else { s }
+        } else if spec == 'c' {
+            match val {
+                AwkVal.Str { text } if !text.is_empty() => slice_str(text, 0, 1)
+                _ => {
+                    let code = (awk_to_num(val).to_i64() % 256).to_u8()
+                    let b = std.bytes.Bytes.new()
+                    b.push_byte(code)
+                    b.to_str() ?? ""
+                }
+            }
+        } else {
+            ""
+        }
+        let formatted = if width > body.len() {
+            if left_align {
+                pad_right(body, width, ' ')
+            } else if zero_pad && spec != 's' {
+                if !body.is_empty() && (body.byte(0) == '-' || body.byte(0) == '+' || body.byte(0) == ' ') {
+                    let sign = slice_str(body, 0, 1)
+                    let rest = slice_str(body, 1, body.len())
+                    "${sign}${pad_left(rest, width - 1, '0')}"
+                } else {
+                    pad_left(body, width, '0')
+                }
+            } else {
+                pad_left(body, width, ' ')
+            }
+        } else {
+            body
+        }
+        out.push(formatted)
+    }
+    out
+}
+
+priv fn fmt_octal_u64(val: u64) -> str {
+    if val == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let x = val
+    let zero_ch: u8 = '0'
+    while x > 0 {
+        digits.push((zero_ch.to_u64() + (x % 8)).to_u8())
+        x = x / 8
+    }
+    let b = std.bytes.Bytes.with_capacity(digits.len())
+    let k = digits.len()
+    while k > 0 {
+        k -= 1
+        b.push_byte(digits[k])
+    }
+    b.to_str() ?? "0"
+}
+
+priv fn AwkRuntime.emit_output(mut rt: AwkRuntime, chunk: str, redir: Option<(bool, AwkExpr)>) -> Result<(), str> {
+    match redir {
+        .None => {
+            rt.out.push(chunk)
+            .Ok(())
+        }
+        .Some((append, target_expr)) => {
+            let tv = match rt.eval_expr(target_expr) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let fname = awk_to_str(tv)
+            if !append && !rt.redir_opened.contains(fname) {
+                rt.redir_files.insert(fname.clone(), chunk.clone())
+                let _ = rt.redir_opened.insert(fname)
+            } else {
+                let cur = rt.redir_files.lookup(fname) ?? ""
+                cur.push(chunk)
+                rt.redir_files.insert(fname.clone(), cur)
+                let _ = rt.redir_opened.insert(fname)
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn AwkRuntime.exec_stmt(mut rt: AwkRuntime, stmt: AwkStmt) -> Result<AwkFlow, str> {
+    rt.steps += 1
+    if rt.steps > 500000 {
+        return .Err("awk: execution step limit exceeded")
+    }
+    match stmt {
+        AwkStmt.Block { stmts } => {
+            for s in stmts {
+                let fl = match rt.exec_stmt(s) { .Ok(f) => f, .Err(m) => return .Err(m) }
+                if !(fl is AwkFlow.Normal) {
+                    return .Ok(fl)
+                }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.Expr { expr } => {
+            match rt.eval_expr(expr) {
+                .Ok(_) => .Ok(AwkFlow.Normal)
+                .Err(m) => .Err(m)
+            }
+        }
+        AwkStmt.Print { args, redir } => {
+            let chunk = ""
+            if args.is_empty() {
+                chunk.push(rt.record)
+            } else {
+                let ofs = rt.get_str_var("OFS")
+                for idx in 0..args.len() {
+                    if idx > 0 { chunk.push(ofs) }
+                    let v = match rt.eval_expr(args[idx]) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    chunk.push(awk_to_str(v))
+                }
+            }
+            chunk.push(rt.get_str_var("ORS"))
+            match rt.emit_output(chunk, redir) {
+                .Ok(_) => .Ok(AwkFlow.Normal)
+                .Err(m) => .Err(m)
+            }
+        }
+        AwkStmt.Printf { args, redir } => {
+            let vals: Vec<AwkVal> = []
+            for a in args {
+                let v = match rt.eval_expr(a) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                vals.push(v)
+            }
+            let chunk = awk_format_printf(vals)
+            match rt.emit_output(chunk, redir) {
+                .Ok(_) => .Ok(AwkFlow.Normal)
+                .Err(m) => .Err(m)
+            }
+        }
+        AwkStmt.If { cond, then_s, else_s } => {
+            let cv = match rt.eval_expr(cond) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if awk_is_truthy(cv) {
+                rt.exec_stmt(then_s)
+            } else if else_s is .Some(es) {
+                rt.exec_stmt(es)
+            } else {
+                .Ok(AwkFlow.Normal)
+            }
+        }
+        AwkStmt.While { cond, body } => {
+            while true {
+                let cv = match rt.eval_expr(cond) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !awk_is_truthy(cv) { break }
+                match rt.exec_stmt(body) {
+                    .Ok(AwkFlow.Normal) | .Ok(AwkFlow.Continue) => {}
+                    .Ok(AwkFlow.Break) => break
+                    .Ok(other) => return .Ok(other.clone())
+                    .Err(m) => return .Err(m.clone())
+                }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.DoWhile { body, cond } => {
+            while true {
+                match rt.exec_stmt(body) {
+                    .Ok(AwkFlow.Normal) | .Ok(AwkFlow.Continue) => {}
+                    .Ok(AwkFlow.Break) => break
+                    .Ok(other) => return .Ok(other.clone())
+                    .Err(m) => return .Err(m.clone())
+                }
+                let cv = match rt.eval_expr(cond) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !awk_is_truthy(cv) { break }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.For { init, cond, post, body } => {
+            if init is .Some(ist) {
+                match rt.exec_stmt(ist) { .Ok(_) => {}, .Err(m) => return .Err(m) }
+            }
+            while true {
+                if cond is .Some(ce) {
+                    let cv = match rt.eval_expr(ce) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    if !awk_is_truthy(cv) { break }
+                }
+                match rt.exec_stmt(body) {
+                    .Ok(AwkFlow.Normal) | .Ok(AwkFlow.Continue) => {}
+                    .Ok(AwkFlow.Break) => break
+                    .Ok(other) => return .Ok(other.clone())
+                    .Err(m) => return .Err(m.clone())
+                }
+                if post is .Some(pst) {
+                    match rt.exec_stmt(pst) { .Ok(_) => {}, .Err(m) => return .Err(m) }
+                }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.ForIn { var_name, arr_name, body } => {
+            let keys: Vec<str> = []
+            if rt.arrays.lookup(arr_name) is .Some(m) {
+                for k in m.keys_view() {
+                    keys.push(k.clone())
+                }
+            }
+            keys.sort()
+            for k in keys {
+                rt.vars.insert(var_name.clone(), AwkVal.Str { text: k.clone() })
+                match rt.exec_stmt(body) {
+                    .Ok(AwkFlow.Normal) | .Ok(AwkFlow.Continue) => {}
+                    .Ok(AwkFlow.Break) => break
+                    .Ok(other) => return .Ok(other.clone())
+                    .Err(m) => return .Err(m.clone())
+                }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.Delete { arr, keys } => {
+            match keys {
+                .None => {
+                    let _ = rt.arrays.remove(arr)
+                }
+                .Some(ks) => {
+                    let key = match rt.join_subsep(ks) { .Ok(k) => k, .Err(m) => return .Err(m) }
+                    if rt.arrays.lookup(arr) is .Some(m) {
+                        let _ = m.remove(key)
+                        rt.arrays.insert(arr.clone(), m)
+                    }
+                }
+            }
+            .Ok(AwkFlow.Normal)
+        }
+        AwkStmt.Break => .Ok(AwkFlow.Break)
+        AwkStmt.Continue => .Ok(AwkFlow.Continue)
+        AwkStmt.Next => .Ok(AwkFlow.Next)
+        AwkStmt.Exit { code } => {
+            let c: i32 = match code {
+                .Some(e) => {
+                    let v = match rt.eval_expr(e) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    awk_to_num(v).to_i32()
+                }
+                .None => 0
+            }
+            .Ok(AwkFlow.Exit { code: c })
+        }
+        AwkStmt.Return { val } => {
+            let rv = match val {
+                .Some(e) => match rt.eval_expr(e) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .None => AwkVal.Uninit
+            }
+            .Ok(AwkFlow.Return { val: rv })
+        }
+    }
+}
+
+priv fn awk_split_records(data: str, rs: str) -> Vec<str> {
+    if data.is_empty() {
+        return []
+    }
+    if rs == "\n" {
+        let (lines, _) = split_lines_raw(data)
+        return lines
+    }
+    if rs.is_empty() {
+        // Paragraph mode: separated by blank lines
+        let out: Vec<str> = []
+        let (lines, _) = split_lines_raw(data)
+        let cur = ""
+        for l in lines {
+            if l.is_empty() {
+                if !cur.is_empty() {
+                    out.push(cur)
+                    cur = ""
+                }
+            } else {
+                if !cur.is_empty() { cur.push("\n") }
+                cur.push(l)
+            }
+        }
+        if !cur.is_empty() { out.push(cur) }
+        return out
+    }
+    let sep = rs.byte(0)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data.byte(i) == sep {
+            out.push(slice_str(data, start, i))
+            start = i + 1
+        }
+    }
+    if start < data.len() {
+        out.push(slice_str(data, start, data.len()))
+    }
+    out
+}
+
+priv fn builtin_awk(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let fs_opt: Option<str> = .None
+    let v_assigns: Vec<(str, str)> = []
+    let prog_src: Option<str> = .None
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || prog_src.is_some() || a.len() < 2 || a.byte(0) != '-' {
+            if prog_src.is_none() {
+                prog_src = .Some(a.clone())
+            } else {
+                files.push(a.clone())
+            }
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        let c = a.byte(1)
+        if c == 'F' || c == 'v' {
+            let val = if a.len() > 2 {
+                slice_str(a, 2, a.len())
+            } else if i + 1 < args.len() {
+                i += 1
+                args[i].clone()
+            } else {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "awk: option requires an argument -- '${slice_str(a, 1, 2)}'\n" }
+            }
+            if c == 'F' {
+                fs_opt = .Some(awk_decode_escapes(val))
+            } else {
+                let eq = try {
+                    val.find("=")?
+                } catch {
+                    NotFound {} => return CmdResult { exit_code: 2, stdout: "", stderr: "awk: -v expects var=val\n" }
+                }
+                let k = slice_str(val, 0, eq)
+                let v = awk_decode_escapes(slice_str(val, eq + 1, val.len()))
+                v_assigns.push((k, v))
+            }
+            i += 1
+            continue
+        }
+        return CmdResult { exit_code: 2, stdout: "", stderr: "awk: unknown option '$a'\n" }
+    }
+
+    let .Some(src) = prog_src else {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "awk: no program given\n" }
+    }
+    let toks = match awk_tokenize(src) {
+        .Ok(t) => t
+        .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: "$m\n" }
+    }
+    let parser = AwkParser { toks, pos: 0, in_print: false }
+    let prog = match parser.parse_program() {
+        .Ok(p) => p
+        .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: "$m\n" }
+    }
+
+    let rt = AwkRuntime.new(prog.funcs)
+    if fs_opt is .Some(fs) {
+        rt.vars.insert("FS", AwkVal.Str { text: fs })
+    }
+    for (k, v) in v_assigns {
+        rt.vars.insert(k.clone(), awk_val_from_field(v))
+    }
+
+    // Run BEGIN rules
+    for r in prog.rules {
+        if r.kind is AwkRuleKind.Begin {
+            for s in r.action {
+                match rt.exec_stmt(s) {
+                    .Ok(AwkFlow.Exit { code }) => { rt.exited = true; rt.exit_code = code; break }
+                    .Ok(_) => {}
+                    .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                }
+            }
+            if rt.exited { break }
+        }
+    }
+
+    // Determine whether we have any non-BEGIN/non-END rules
+    let has_main_rules = false
+    for r in prog.rules {
+        match r.kind {
+            AwkRuleKind.Begin | AwkRuleKind.End => {}
+            _ => { has_main_rules = true; break }
+        }
+    }
+
+    if !rt.exited && (has_main_rules || !files.is_empty()) {
+        // Prepare inputs
+        let inputs: Vec<(str, str)> = []
+        if files.is_empty() {
+            if has_main_rules {
+                inputs.push(("-", stdin.clone()))
+            }
+        } else {
+            for f in files {
+                if f == "-" {
+                    inputs.push(("-", stdin.clone()))
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, f)
+                    match read_vfs_file(st, abs) {
+                        .Ok(d) => inputs.push((f.clone(), d))
+                        .Err(_) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "awk: cannot open file `$f' for reading (No such file or directory)\n" }
+                    }
+                }
+            }
+        }
+
+        let range_active = Vec.filled<bool>(prog.rules.len(), false)
+        let nr: u64 = 0
+        for (fname, data) in inputs {
+            if rt.exited { break }
+            rt.vars.insert("FILENAME", AwkVal.Str { text: fname.clone() })
+            let rs = rt.get_str_var("RS")
+            let records = awk_split_records(data, rs)
+            let fnr: u64 = 0
+            for rec in records {
+                if rt.exited { break }
+                nr += 1
+                fnr += 1
+                rt.vars.insert("NR", AwkVal.Num { val: nr.to_f64() })
+                rt.vars.insert("FNR", AwkVal.Num { val: fnr.to_f64() })
+                rt.set_record(rec)
+
+                let skip_record = false
+                for ri in 0..prog.rules.len() {
+                    if rt.exited || skip_record { break }
+                    let rule = prog.rules[ri]
+                    let run_action = match rule.kind {
+                        AwkRuleKind.Begin | AwkRuleKind.End => false
+                        AwkRuleKind.Always => true
+                        AwkRuleKind.Expr { cond } => {
+                            let v = match rt.eval_expr(cond) {
+                                .Ok(x) => x
+                                .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                            }
+                            awk_is_truthy(v)
+                        }
+                        AwkRuleKind.Range { start, end } => {
+                            if !range_active[ri] {
+                                let sv = match rt.eval_expr(start) {
+                                    .Ok(x) => x
+                                    .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                                }
+                                if awk_is_truthy(sv) {
+                                    let ev = match rt.eval_expr(end) {
+                                        .Ok(x) => x
+                                        .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                                    }
+                                    if !awk_is_truthy(ev) {
+                                        range_active[ri] = true
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let ev = match rt.eval_expr(end) {
+                                    .Ok(x) => x
+                                    .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                                }
+                                if awk_is_truthy(ev) {
+                                    range_active[ri] = false
+                                }
+                                true
+                            }
+                        }
+                    }
+                    if run_action {
+                        for s in rule.action {
+                            match rt.exec_stmt(s) {
+                                .Ok(AwkFlow.Normal) => {}
+                                .Ok(AwkFlow.Next) => { skip_record = true; break }
+                                .Ok(AwkFlow.Exit { code }) => { rt.exited = true; rt.exit_code = code; break }
+                                .Ok(_) => break
+                                .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Run END rules (GNU awk runs END even after exit unless exit was called inside END)
+    let end_exited = false
+    for r in prog.rules {
+        if end_exited { break }
+        if r.kind is AwkRuleKind.End {
+            for s in r.action {
+                match rt.exec_stmt(s) {
+                    .Ok(AwkFlow.Exit { code }) => { rt.exit_code = code; end_exited = true; break }
+                    .Ok(_) => {}
+                    .Err(m) => return CmdResult { exit_code: 2, stdout: rt.out, stderr: "$m\n" }
+                }
+            }
+        }
+    }
+
+    // Flush redirected files to VFS
+    for fname in rt.redir_files.keys_view() {
+        if rt.redir_files.lookup(fname) is .Some(content) {
+            let abs = st.vfs.resolve(st.cwd, fname)
+            let _ = write_vfs_file(mut st, abs, content)
+        }
+    }
+
+    CmdResult { exit_code: rt.exit_code, stdout: rt.out, stderr: "" }
+}
