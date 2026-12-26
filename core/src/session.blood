@@ -1,0 +1,428 @@
+namespace bloodkit
+
+@derive(std.Json)
+pub struct SessionConfig {
+    cwd: str = "/work"
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+}
+
+@derive(std.Json)
+pub struct ExecRequest {
+    script: str
+    stdin: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionSnapshot {
+    cwd: str
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    cumulative_changes: Vec<ChangeEntry> = []
+}
+
+@derive(std.Json)
+pub struct SessionExecResponse {
+    ok: bool = true
+    exit_code: i32 = 0
+    stdout: str = ""
+    stderr: str = ""
+    changes: Vec<ChangeEntry> = []
+    cwd: str = "/work"
+}
+
+@derive(std.Json)
+pub struct SessionSnapshotWire {
+    ok: bool = true
+    cwd: str
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    changes: Vec<ChangeEntry> = []
+    cumulative_changes: Vec<ChangeEntry> = []
+}
+
+@derive(std.Json)
+pub struct SessionOkResponse {
+    ok: bool = true
+    cwd: str = "/work"
+}
+
+@derive(Copy, std.Json)
+pub struct SessionCloseResponse {
+    ok: bool = true
+}
+
+@derive(std.Json)
+pub struct SessionErrorResponse {
+    ok: bool = false
+    error: str
+}
+
+@derive(std.Json)
+pub struct SessionRpcRequest {
+    op: str
+    cwd: str = "/work"
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+    script: str = ""
+    stdin: str = ""
+}
+
+pub struct SessionRpcReply {
+    json: str
+    should_close: bool
+}
+
+pub struct Session {
+    config: SessionConfig
+    state: ShellState
+    pending_output: str
+}
+
+pub fn Session.new(cfg: SessionConfig) -> Session {
+    let norm_cwd = normalize_path("/", cfg.cwd)
+    let saved_cfg = SessionConfig {
+        cwd: norm_cwd.clone()
+        files: cfg.files.clone()
+        env: cfg.env.clone()
+    }
+    let st = ShellState.new(norm_cwd, saved_cfg.files, saved_cfg.env)
+    Session {
+        config: saved_cfg
+        state: st
+        pending_output: ""
+    }
+}
+
+pub fn Session.from_json(raw: str) -> Session fails { std.json.Bad } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Session.new(SessionConfig {})
+    }
+    let cfg = std.json.decode<SessionConfig>(trimmed)?
+    Session.new(cfg)
+}
+
+pub fn Session.cwd(s: Session) -> str {
+    s.state.cwd.clone()
+}
+
+pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
+    s.state.steps = 0
+    s.state.local_frames.clear()
+    s.state.call_depth = 0
+    s.state.loop_depth = 0
+
+    let tokens = try {
+        tokenize(req.script)?
+    } catch {
+        LexError { message } => {
+            s.state.last_status = 2
+            return RunResponse {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: syntax error: $message\n"
+            }
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            s.state.last_status = 2
+            return RunResponse {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: $message\n"
+            }
+        }
+    }
+
+    let before_files = s.state.vfs.files.clone()
+    let res = s.state.eval_program(prog, req.stdin)
+    let changes = diff_file_maps(s.state.vfs.root, before_files, s.state.vfs.files)
+    RunResponse {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        changes
+    }
+}
+
+pub fn Session.reset(mut s: Session) -> () {
+    s.state = ShellState.new(s.config.cwd, s.config.files, s.config.env)
+    s.pending_output = ""
+}
+
+pub fn Session.snapshot(s: Session) -> SessionSnapshot {
+    let files = collect_vfs_files(s.state.vfs.root, s.state.vfs.files)
+    let env = collect_exported_env(s.state)
+    let cumulative_changes = diff_file_maps(s.state.vfs.root, s.state.vfs.initial, s.state.vfs.files)
+    SessionSnapshot {
+        cwd: s.state.cwd.clone()
+        files
+        env
+        cumulative_changes
+    }
+}
+
+pub fn Session.exec_json(mut s: Session, raw: str) -> str {
+    let req = try {
+        std.json.decode<ExecRequest>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return std.json.encode(SessionErrorResponse { error: "bloodkit: invalid JSON exec request" })
+        }
+    }
+    let resp = s.exec(req)
+    std.json.encode(SessionExecResponse {
+        ok: true
+        exit_code: resp.exit_code
+        stdout: resp.stdout
+        stderr: resp.stderr
+        changes: resp.changes
+        cwd: s.state.cwd.clone()
+    })
+}
+
+pub fn Session.snapshot_json(s: Session) -> str {
+    let snap = s.snapshot()
+    std.json.encode(SessionSnapshotWire {
+        ok: true
+        cwd: snap.cwd
+        files: snap.files
+        env: snap.env
+        changes: snap.cumulative_changes.clone()
+        cumulative_changes: snap.cumulative_changes
+    })
+}
+
+pub fn Session.set_pending_output(mut s: Session, move out: str) -> () {
+    s.pending_output = out
+}
+
+pub fn Session.take_pending_output(mut s: Session) -> str {
+    std.mem.replace(mut s.pending_output, "")
+}
+
+pub fn Session.pending_output_len(s: Session) -> u64 {
+    s.pending_output.len()
+}
+
+pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
+    let req = try {
+        std.json.decode<SessionRpcRequest>(raw_line)?
+    } catch {
+        std.json.Bad { .. } => {
+            return SessionRpcReply {
+                json: std.json.encode(SessionErrorResponse { error: "bloodkit: invalid JSON request" })
+                should_close: false
+            }
+        }
+    }
+    if req.op == "init" {
+        sess = Session.new(SessionConfig {
+            cwd: req.cwd
+            files: req.files
+            env: req.env
+        })
+        return SessionRpcReply {
+            json: std.json.encode(SessionOkResponse { ok: true, cwd: sess.cwd() })
+            should_close: false
+        }
+    }
+    if req.op == "exec" {
+        let resp = sess.exec(ExecRequest {
+            script: req.script
+            stdin: req.stdin
+        })
+        return SessionRpcReply {
+            json: std.json.encode(SessionExecResponse {
+                ok: true
+                exit_code: resp.exit_code
+                stdout: resp.stdout
+                stderr: resp.stderr
+                changes: resp.changes
+                cwd: sess.cwd()
+            })
+            should_close: false
+        }
+    }
+    if req.op == "snapshot" {
+        return SessionRpcReply {
+            json: sess.snapshot_json()
+            should_close: false
+        }
+    }
+    if req.op == "reset" {
+        sess.reset()
+        return SessionRpcReply {
+            json: std.json.encode(SessionOkResponse { ok: true, cwd: sess.cwd() })
+            should_close: false
+        }
+    }
+    if req.op == "close" {
+        return SessionRpcReply {
+            json: std.json.encode(SessionCloseResponse { ok: true })
+            should_close: true
+        }
+    }
+    SessionRpcReply {
+        json: std.json.encode(SessionErrorResponse { error: "bloodkit: unknown op '${req.op}'" })
+        should_close: false
+    }
+}
+
+priv fn format_vfs_path(root: str, abs_path: str) -> str {
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if abs_path.starts_with(prefix) {
+        return slice_str(abs_path, prefix.len(), abs_path.len())
+    }
+    abs_path.clone()
+}
+
+priv fn diff_file_maps(root: str, before: Map<str, str>, after: Map<str, str>) -> Vec<ChangeEntry> {
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for k in after.keys_view() {
+        if seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    for k in before.keys_view() {
+        if seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let changes: Vec<ChangeEntry> = []
+    for k in keys {
+        let disp = format_vfs_path(root, k)
+        let now = after.lookup(k)
+        let prev = before.lookup(k)
+        match (prev, now) {
+            (.None, .Some(c)) => {
+                changes.push(ChangeEntry { path: disp, deleted: false, content: c })
+            }
+            (.Some(old), .Some(c)) => {
+                if old != c {
+                    changes.push(ChangeEntry { path: disp, deleted: false, content: c })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: disp, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    changes
+}
+
+priv fn collect_vfs_files(root: str, files: Map<str, str>) -> Vec<FileEntry> {
+    let keys: Vec<str> = []
+    for k in files.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<FileEntry> = []
+    for k in keys {
+        if files.lookup(k) is .Some(content) {
+            out.push(FileEntry {
+                path: format_vfs_path(root, k)
+                content
+            })
+        }
+    }
+    out
+}
+
+priv fn collect_exported_env(st: ShellState) -> Vec<EnvEntry> {
+    let keys: Vec<str> = []
+    for k in st.exported.items_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<EnvEntry> = []
+    for k in keys {
+        if st.vars.lookup(k) is .Some(val) {
+            out.push(EnvEntry { key: k.clone(), value: val })
+        }
+    }
+    out
+}
+
+test "session persists cwd env vars functions arrays and per-call changeset" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [FileEntry { path: "seed.txt", content: "initial\n" }]
+        env: [EnvEntry { key: "INIT_VAR", value: "hello" }]
+    })
+
+    let r1 = s.exec(ExecRequest {
+        script: "mkdir -p sub && cd sub && export GREET=\"$$INIT_VAR world\" && hi() { echo \"hi $$1\"; } && arr=(a b c) && echo one > a.txt"
+    })
+    assert r1.exit_code == 0
+    assert s.cwd() == "/work/sub"
+    assert r1.changes.len() == 1
+    assert r1.changes[0].path == "sub/a.txt"
+    assert r1.changes[0].content == "one\n"
+    assert !r1.changes[0].deleted
+
+    // Second exec sees cwd, exported var, function, array, and file from first exec;
+    // its per-call changeset only reports changes made in THIS call.
+    let r2 = s.exec(ExecRequest {
+        script: "pwd && echo \"$$GREET\" && hi blood && echo \"$${arr[1]}\" && cat a.txt && echo two > b.txt && rm ../seed.txt"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "/work/sub\nhello world\nhi blood\nb\none\n"
+    assert r2.changes.len() == 2
+    assert r2.changes[0].path == "seed.txt"
+    assert r2.changes[0].deleted
+    assert r2.changes[1].path == "sub/b.txt"
+    assert r2.changes[1].content == "two\n"
+
+    // Snapshot shows all current files, exported env, and cumulative diff from session start.
+    let snap = s.snapshot()
+    assert snap.cwd == "/work/sub"
+    assert snap.files.len() == 2
+    assert snap.cumulative_changes.len() == 3
+
+    // Reset restores initial config cleanly.
+    s.reset()
+    assert s.cwd() == "/work"
+    let r3 = s.exec(ExecRequest { script: "pwd && cat seed.txt && echo \"[$$GREET]\"" })
+    assert r3.exit_code == 0
+    assert r3.stdout == "/work\ninitial\n[]\n"
+    assert r3.changes.is_empty()
+}
+
+test "session rpc protocol roundtrip" {
+    let s = Session.new(SessionConfig {})
+    let r_init = session_rpc_handle(mut s, "{\"op\":\"init\",\"cwd\":\"/work\",\"files\":[{\"path\":\"x.txt\",\"content\":\"hi\\n\"}],\"env\":[{\"key\":\"K\",\"value\":\"V\"}]}")
+    assert !r_init.should_close
+    let ok_init = std.json.decode<SessionOkResponse>(r_init.json)?
+    assert ok_init.ok
+    assert ok_init.cwd == "/work"
+
+    let r_exec = session_rpc_handle(mut s, "{\"op\":\"exec\",\"script\":\"cat x.txt && echo $$K > y.txt\"}")
+    assert !r_exec.should_close
+    let exec_resp = std.json.decode<SessionExecResponse>(r_exec.json)?
+    assert exec_resp.ok
+    assert exec_resp.exit_code == 0
+    assert exec_resp.stdout == "hi\n"
+    assert exec_resp.changes.len() == 1
+    assert exec_resp.changes[0].path == "y.txt"
+
+    let r_snap = session_rpc_handle(mut s, "{\"op\":\"snapshot\"}")
+    let snap_resp = std.json.decode<SessionSnapshotWire>(r_snap.json)?
+    assert snap_resp.ok
+    assert snap_resp.files.len() == 2
+    assert snap_resp.changes.len() == 1
+
+    let r_reset = session_rpc_handle(mut s, "{\"op\":\"reset\"}")
+    let reset_resp = std.json.decode<SessionOkResponse>(r_reset.json)?
+    assert reset_resp.ok
+
+    let r_close = session_rpc_handle(mut s, "{\"op\":\"close\"}")
+    assert r_close.should_close
+}

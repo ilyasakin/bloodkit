@@ -14,6 +14,111 @@ pub fn bloodkit_run_json(input: [u8], mut out: [u8]) -> i64 {
     copy_out(resp, mut out)
 }
 
+@export("bloodkit_session_create")
+pub fn bloodkit_session_create(config_json: [u8]) -> u64 {
+    let raw = try {
+        std.text.from_utf8_slice(config_json)?
+    } catch {
+        std.Malformed { .. } => {
+            return 0u64
+        }
+    }
+    let sess = try {
+        bloodkit.Session.from_json(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            return 0u64
+        }
+    }
+    match std.hot.try_box_new_shared(move sess) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+@export("bloodkit_session_exec")
+pub fn bloodkit_session_exec(handle: u64, req_json: [u8], mut out: [u8]) -> i64 {
+    let raw = try {
+        std.text.from_utf8_slice(req_json)?
+    } catch {
+        std.Malformed { .. } => {
+            let err_msg = "{\"ok\":false,\"error\":\"bloodkit: invalid UTF-8 input\"}"
+            return copy_out(err_msg, mut out)
+        }
+    }
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<str, i64>>(handle) { mut sess =>
+        let resp = sess.exec_json(raw)
+        let n = resp.len()
+        if n > cap {
+            sess.set_pending_output(move resp)
+            .Err(-(n.to_i64()))
+        } else {
+            sess.set_pending_output("")
+            .Ok(resp)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_out(payload, mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => copy_out("{\"ok\":false,\"error\":\"bloodkit: invalid session handle\"}", mut out)
+    }
+}
+
+@export("bloodkit_session_read_output")
+pub fn bloodkit_session_read_output(handle: u64, mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<str, i64>>(handle) { mut sess =>
+        let pending_len = sess.pending_output_len()
+        if pending_len > cap {
+            .Err(-(pending_len.to_i64()))
+        } else {
+            let payload = sess.take_pending_output()
+            .Ok(payload)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_out(payload, mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => copy_out("{\"ok\":false,\"error\":\"bloodkit: invalid session handle\"}", mut out)
+    }
+}
+
+@export("bloodkit_session_snapshot")
+pub fn bloodkit_session_snapshot(handle: u64, mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<str, i64>>(handle) { mut sess =>
+        let snap = sess.snapshot_json()
+        let n = snap.len()
+        if n > cap {
+            sess.set_pending_output(move snap)
+            .Err(-(n.to_i64()))
+        } else {
+            sess.set_pending_output("")
+            .Ok(snap)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_out(payload, mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => copy_out("{\"ok\":false,\"error\":\"bloodkit: invalid session handle\"}", mut out)
+    }
+}
+
+@export("bloodkit_session_reset")
+pub fn bloodkit_session_reset(handle: u64) -> i32 {
+    let res = std.hot.try_with_box_mut<bloodkit.Session, i32>(handle) { mut sess =>
+        sess.reset()
+        1
+    }
+    res ?? 0
+}
+
+@export("bloodkit_session_destroy")
+pub fn bloodkit_session_destroy(handle: u64) -> i32 {
+    if std.hot.try_box_drop<bloodkit.Session>(handle) { 1 } else { 0 }
+}
+
 priv fn copy_out(s: str, mut out: [u8]) -> i64 {
     let n = s.len()
     if n > out.len() {

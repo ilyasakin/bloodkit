@@ -1,0 +1,48 @@
+{
+  "name": "@bloodkit/sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript/ESM SDK for bloodkit — pure-Blood sandboxed Bash interpreter over zero-import WebAssembly and Native NDJSON sessions.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js"
+    },
+    "./wasm": {
+      "types": "./lib/wasm.d.ts",
+      "import": "./lib/wasm.js"
+    },
+    "./node": {
+      "types": "./lib/node.d.ts",
+      "import": "./lib/node.js"
+    },
+    "./types": {
+      "types": "./lib/types.d.ts",
+      "import": "./lib/types.js"
+    }
+  },
+  "files": [
+    "lib",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test test/session.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "bloodkit",
+    "bash",
+    "sandbox",
+    "wasm",
+    "webassembly",
+    "vfs",
+    "ai-agent"
+  ],
+  "license": "MIT"
+}
