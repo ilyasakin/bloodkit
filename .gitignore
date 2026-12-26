@@ -1,4 +1,5 @@
 .blood/
 dist/
+web/*.wasm
 bench/.deps/
 .DS_Store
