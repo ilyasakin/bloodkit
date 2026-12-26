@@ -1,0 +1,440 @@
+namespace bloodkit
+
+// ---------------------------------------------------------------------------
+// 1. Binary-safe VFS: CRLF, BOM, Turkish UTF-8, raw binary, base64/hex, JSON
+// ---------------------------------------------------------------------------
+
+test "vfs binary-safe: crlf, utf8 bom, turkish utf8 preserved bit-for-bit" {
+    let v = Vfs.new("/work")
+
+    // CRLF
+    let crlf = "line1\r\nline2\r\n"
+    v.seed_file("crlf.txt", crlf)
+    let crlf_bytes = v.read_file_bytes("/work/crlf.txt")?
+    assert crlf_bytes.len() == 14
+    assert crlf_bytes[5] == '\r'
+    assert crlf_bytes[6] == '\n'
+    assert v.read_file("/work/crlf.txt")? == crlf
+
+    // UTF-8 BOM (EF BB BF) + text
+    let bom_bytes: Vec<u8> = [0xEF, 0xBB, 0xBF, 'H', 'i', '\n']
+    v.seed_file_bytes("bom.txt", bom_bytes)
+    let got_bom = v.read_file_bytes("/work/bom.txt")?
+    assert got_bom.len() == 6
+    assert got_bom[0] == 0xEF
+    assert got_bom[1] == 0xBB
+    assert got_bom[2] == 0xBF
+    assert got_bom[3] == 'H'
+
+    // Turkish & multibyte UTF-8
+    let tr = "İstanbul şğıüöç ŞĞİÜÖÇ — Türkçe\n"
+    v.write_file("/work/tr.txt", tr)?
+    assert v.read_file("/work/tr.txt")? == tr
+    let changes = v.diff_changes()
+    assert changes.len() == 1
+    assert changes[0].path == "tr.txt"
+    assert changes[0].content == tr
+}
+
+test "vfs binary-safe: raw non-utf8 bytes, png header, base64 and hex seeding, json safety" {
+    let v = Vfs.new("/work")
+    let png_hdr: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x80]
+    v.seed_file_bytes("img.png", png_hdr)
+    let read_back = v.read_file_bytes("/work/img.png")?
+    assert read_back.len() == 12
+    assert read_back[0] == 0x89
+    assert read_back[8] == 0x00
+    assert read_back[9] == 0xFF
+    assert read_back[10] == 0xFE
+    assert read_back[11] == 0x80
+
+    // Base64 & hex helpers roundtrip
+    let b64 = encode_base64(png_hdr.view_of())
+    let hx = encode_hex(png_hdr.view_of())
+    assert hx == "89504e470d0a1a0a00fffe80"
+    let dec_b64 = decode_base64(b64)
+    let dec_hex = decode_hex(hx)
+    assert dec_b64.len() == 12 && dec_b64[0] == 0x89 && dec_b64[11] == 0x80
+    assert dec_hex.len() == 12 && dec_hex[0] == 0x89 && dec_hex[11] == 0x80
+
+    // seed_file_encoded with base64, hex, utf8
+    v.seed_file_encoded("from_b64.bin", b64, "base64")
+    v.seed_file_encoded("from_hex.bin", hx, "hex")
+    v.seed_file_encoded("from_utf8.txt", "ok\r\n", "utf8")
+    assert v.read_file_bytes("/work/from_b64.bin")?.len() == 12
+    assert v.read_file_bytes("/work/from_hex.bin")?[9] == 0xFF
+    assert v.read_file("/work/from_utf8.txt")? == "ok\r\n"
+
+    // Modify binary file with append_file_bytes and verify diff_changes + JSON encode never fails
+    let extra: Vec<u8> = [0xDE, 0xAD, 0xBE, 0xEF]
+    v.append_file_bytes("/work/img.png", extra)?
+    let after = v.read_file_bytes("/work/img.png")?
+    assert after.len() == 16
+    assert after[12] == 0xDE && after[15] == 0xEF
+
+    let text_changes = v.diff_changes()
+    assert text_changes.len() == 1
+    assert text_changes[0].path == "img.png"
+    assert text_changes[0].content.starts_with("base64:")
+    let json_s = std.json.encode(text_changes)
+    assert json_s.contains("base64:")
+
+    let bin_changes = v.diff_changes_binary()
+    assert bin_changes.len() == 1
+    assert bin_changes[0].encoding == "base64"
+    let decoded_diff = decode_base64(bin_changes[0].content)
+    assert decoded_diff.len() == 16 && decoded_diff[15] == 0xEF
+}
+
+test "vfs binary-safe builtins: cp, mv, sha256sum, base64, od, xxd on raw binary" {
+    let st = ShellState.new("/work", [], [])
+    // Raw binary file: [0x89, 'P', 'N', 'G', 0x00, 0xFF]
+    let raw: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF]
+    st.vfs.seed_file_bytes("raw.bin", raw)
+
+    // cp preserves raw bytes
+    let r_cp = dispatch_builtin(mut st, "cp", ["raw.bin", "copy.bin"], "")
+    assert r_cp.exit_code == 0
+    let copied = st.vfs.read_file_bytes("/work/copy.bin")?
+    assert copied.len() == 6 && copied[0] == 0x89 && copied[4] == 0x00 && copied[5] == 0xFF
+
+    // mv preserves raw bytes
+    let r_mv = dispatch_builtin(mut st, "mv", ["copy.bin", "moved.bin"], "")
+    assert r_mv.exit_code == 0
+    let moved = st.vfs.read_file_bytes("/work/moved.bin")?
+    assert moved.len() == 6 && moved[5] == 0xFF
+
+    // base64 encodes exact raw bytes
+    let r_b64 = dispatch_builtin(mut st, "base64", ["raw.bin"], "")
+    assert r_b64.exit_code == 0
+    assert r_b64.stdout == "${encode_base64(raw.view_of())}\n"
+
+    // xxd -p dumps exact raw hex bytes
+    let r_xxd = dispatch_builtin(mut st, "xxd", ["-p", "raw.bin"], "")
+    assert r_xxd.exit_code == 0
+    assert r_xxd.stdout == "89504e4700ff\n"
+
+    // od -A n -t x1 dumps exact raw bytes
+    let r_od = dispatch_builtin(mut st, "od", ["-A", "n", "-t", "x1", "raw.bin"], "")
+    assert r_od.exit_code == 0
+    assert r_od.stdout == " 89 50 4e 47 00 ff\n"
+
+    // sha256sum computes exact SHA-256 of raw bytes and verifies with -c
+    let expected_sha = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+    let r_sha = dispatch_builtin(mut st, "sha256sum", ["raw.bin"], "")
+    assert r_sha.exit_code == 0
+    assert r_sha.stdout == "$expected_sha  raw.bin\n"
+    st.vfs.write_file("/work/sums.txt", r_sha.stdout)?
+    let r_chk = dispatch_builtin(mut st, "sha256sum", ["-c", "sums.txt"], "")
+    assert r_chk.exit_code == 0
+    assert r_chk.stdout == "raw.bin: OK\n"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Virtual symlinks: ln -s, readlink, realpath, ls -l, stat, find, test -L, loops
+// ---------------------------------------------------------------------------
+
+test "symlinks: ln -s, readlink, realpath, cat, test -L, dangling, loop detection" {
+    let r = run(RunRequest {
+        script: "echo hello > real.txt\nln -s real.txt link1\nln -s /work/real.txt link_abs\nln -s missing.txt dangling\ncat link1\nreadlink link1\nreadlink -f link1\nrealpath link1\nrealpath -s link1\n[ -f link1 ] && echo is_f\n[ ! -e dangling ] && echo dang_not_e\nreadlink dangling\nreadlink -e dangling; echo rc_e=$$?\nreadlink -f dangling\nrm link1\n[ ! -e link1 ] && [ -f real.txt ] && echo target_intact"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "hello\nreal.txt\n/work/real.txt\n/work/real.txt\n/work/link1\nis_f\ndang_not_e\nmissing.txt\nrc_e=1\n/work/missing.txt\ntarget_intact\n"
+
+    // Verify builtins_misc test -L / -h directly (eval.blood eval_unary_test gets 1-line hook at integration)
+    let st = ShellState.new("/work", [], [])
+    st.vfs.seed_file("real.txt", "hello\n")
+    let _ = dispatch_builtin(mut st, "ln", ["-s", "real.txt", "link1"], "")
+    let _ = dispatch_builtin(mut st, "ln", ["-s", "missing.txt", "dangling"], "")
+    assert dispatch_builtin(mut st, "test", ["-L", "link1"], "").exit_code == 0
+    assert dispatch_builtin(mut st, "[", ["-h", "link1", "]"], "").exit_code == 0
+    assert dispatch_builtin(mut st, "test", ["-L", "dangling"], "").exit_code == 0
+    assert dispatch_builtin(mut st, "test", ["-e", "dangling"], "").exit_code == 1
+    assert dispatch_builtin(mut st, "test", ["-L", "real.txt"], "").exit_code == 1
+
+    // Symlink loop detection
+    let r_loop = run(RunRequest {
+        script: "ln -s b a\nln -s a b\ncat a; echo rc_cat=$$?\nrealpath a; echo rc_rp=$$?\nreadlink -f a; echo rc_rl=$$?"
+    })
+    assert r_loop.exit_code == 0
+    assert r_loop.stdout == "rc_cat=1\nrc_rp=1\nrc_rl=1\n"
+    assert r_loop.stderr.contains("Too many levels of symbolic links")
+}
+
+test "symlinks: ls -l, stat, find -type l, dir symlinks, ln -f/-n/-T, mv, cp -P" {
+    let r = run(RunRequest {
+        script: "mkdir -p d/sub\necho inside > d/sub/f.txt\nln -s d/sub dirlink\ncat dirlink/f.txt\nrealpath dirlink/../sub/f.txt\nls -l dirlink\nstat -c '%F|%N' dirlink\nstat -L -c '%F' dirlink\nfind . -type l\nln -sfn d/sub/f.txt dirlink\nreadlink dirlink\nln -s d/sub/f.txt link_a\ncp -P link_a link_b\nreadlink link_b\nmv link_b link_c\n[ ! -e link_b ] && readlink link_c"
+    })
+    assert r.exit_code == 0
+    assert r.stdout.contains("inside\n")
+    assert r.stdout.contains("/work/d/sub/f.txt\n")
+    assert r.stdout.contains("lrwxrwxrwx 1 root root 5 Jan  1  1970 dirlink -> d/sub\n")
+    assert r.stdout.contains("symbolic link|'dirlink' -> 'd/sub'\n")
+    assert r.stdout.contains("directory\n")
+    assert r.stdout.contains("./dirlink\n")
+    assert r.stdout.contains("d/sub/f.txt\n")
+
+    // Hard link fallback & multiple targets into directory
+    let r_hard = run(RunRequest {
+        script: "echo data > orig.txt\nmkdir dest\nln orig.txt copy.txt\nln -s orig.txt copy.txt dest\ncat copy.txt\nreadlink dest/orig.txt\nreadlink dest/copy.txt"
+    })
+    assert r_hard.exit_code == 0
+    assert r_hard.stdout == "data\norig.txt\ncopy.txt\n"
+}
+
+// ---------------------------------------------------------------------------
+// 3. patch: apply, -p1, -R, multi-file, create/delete, fuzz/offset, crlf, reject
+// ---------------------------------------------------------------------------
+
+test "patch: apply, -p1, -R reverse, -o, --dry-run, -b backup" {
+    let diff = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,3 +1,3 @@\n line1\n-line2\n+LINE TWO\n line3\n"
+    let r = run(RunRequest {
+        script: "patch -p1 -b < change.patch && cat hello.txt && echo --- && cat hello.txt.orig && echo --- && patch -p1 -R -s < change.patch && cat hello.txt"
+        files: [
+            FileEntry { path: "hello.txt", content: "line1\nline2\nline3\n" }
+            FileEntry { path: "change.patch", content: diff.clone() }
+        ]
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "patching file hello.txt\nline1\nLINE TWO\nline3\n---\nline1\nline2\nline3\n---\nline1\nline2\nline3\n"
+
+    // --dry-run and -o OUTFILE
+    let r2 = run(RunRequest {
+        script: "patch -p1 --dry-run -s < change.patch && cat hello.txt && echo --- && patch -p1 -s -o out.txt < change.patch && cat out.txt && echo --- && cat hello.txt"
+        files: [
+            FileEntry { path: "hello.txt", content: "line1\nline2\nline3\n" }
+            FileEntry { path: "change.patch", content: diff.clone() }
+        ]
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "line1\nline2\nline3\n---\nline1\nLINE TWO\nline3\n---\nline1\nline2\nline3\n"
+}
+
+test "patch: multi-file, create, delete, offset matching, crlf, reject" {
+    let multi = "diff --git a/f1.txt b/f1.txt\n--- a/f1.txt\n+++ b/f1.txt\n@@ -1,2 +1,2 @@\n-old1\n+new1\n keep\ndiff --git a/created/new.txt b/created/new.txt\n--- /dev/null\n+++ b/created/new.txt\n@@ -0,0 +1,2 @@\n+fresh1\n+fresh2\ndiff --git a/gone.txt b/gone.txt\n--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-bye1\n-bye2\n"
+    let r = run(RunRequest {
+        script: "patch -p1 -s -i multi.patch && cat f1.txt && echo --- && cat created/new.txt && [ ! -e gone.txt ] && echo deleted_ok"
+        files: [
+            FileEntry { path: "f1.txt", content: "old1\nkeep\n" }
+            FileEntry { path: "gone.txt", content: "bye1\nbye2\n" }
+            FileEntry { path: "multi.patch", content: multi }
+        ]
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "new1\nkeep\n---\nfresh1\nfresh2\ndeleted_ok\n"
+
+    // Offset matching (hunk shifted down by 2 extra header lines)
+    let shifted_patch = "--- a/doc.txt\n+++ b/doc.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n"
+    let r_off = run(RunRequest {
+        script: "patch -p1 -s < off.patch && cat doc.txt"
+        files: [
+            FileEntry { path: "doc.txt", content: "hdr1\nhdr2\nalpha\nbeta\ngamma\n" }
+            FileEntry { path: "off.patch", content: shifted_patch.clone() }
+        ]
+    })
+    assert r_off.exit_code == 0
+    assert r_off.stdout == "hdr1\nhdr2\nalpha\nBETA\ngamma\n"
+
+    // CRLF preservation
+    let r_crlf = run(RunRequest {
+        script: "patch -p1 -s < off.patch"
+        files: [
+            FileEntry { path: "doc.txt", content: "alpha\r\nbeta\r\ngamma\r\n" }
+            FileEntry { path: "off.patch", content: shifted_patch.clone() }
+        ]
+    })
+    assert r_crlf.exit_code == 0
+    assert r_crlf.changes.len() == 1
+    assert r_crlf.changes[0].content == "alpha\r\nBETA\r\ngamma\r\n"
+
+    // Rejected hunk returns exit 1 and keeps original untouched
+    let bad_patch = "--- a/doc.txt\n+++ b/doc.txt\n@@ -1,2 +1,2 @@\n-nonexistent\n+boom\n nope\n"
+    let r_rej = run(RunRequest {
+        script: "patch -p1 < bad.patch; echo rc=$$?; cat doc.txt"
+        files: [
+            FileEntry { path: "doc.txt", content: "hello\nworld\n" }
+            FileEntry { path: "bad.patch", content: bad_patch }
+        ]
+    })
+    assert r_rej.stdout.contains("FAILED")
+    assert r_rej.stdout.contains("rc=1\n")
+    assert r_rej.stdout.contains("hello\nworld\n")
+}
+
+// ---------------------------------------------------------------------------
+// 4. date: deterministic virtual clock, Howard Hinnant math, formats, -d
+// ---------------------------------------------------------------------------
+
+test "date: virtual clock, SOURCE_DATE_EPOCH, formats, ISO/RFC, relative offsets" {
+    let r = run(RunRequest {
+        script: "date -u\ndate -u '+%Y-%m-%d %H:%M:%S %s %F %T %a %A %b %B %u %w %j %Z %z %%'\ndate -u -I\ndate -u -Iseconds\ndate -u -R\ndate -u --rfc-3339=seconds"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "Tue Nov 14 22:13:20 UTC 2023\n2023-11-14 22:13:20 1700000000 2023-11-14 22:13:20 Tue Tuesday Nov November 2 2 318 UTC +0000 %\n2023-11-14\n2023-11-14T22:13:20+00:00\nTue, 14 Nov 2023 22:13:20 +0000\n2023-11-14 22:13:20+00:00\n"
+
+    // SOURCE_DATE_EPOCH and BLOODKIT_NOW
+    let r_env = run(RunRequest {
+        script: "SOURCE_DATE_EPOCH=0 date -u '+%F %T %a'\nBLOODKIT_NOW=1709164800 date -u '+%F %j'"
+    })
+    assert r_env.exit_code == 0
+    assert r_env.stdout == "1970-01-01 00:00:00 Thu\n2024-02-29 060\n"
+
+    // -d parsing: @epoch, negative epoch, civil date, ISO-8601 + tz, relative offsets
+    let r_d = run(RunRequest {
+        script: "date -u -d @0 +%F\ndate -u -d @-86400 +%F\ndate -u -d '2024-03-01 12:30:45' '+%F %T %s'\ndate -u -d '2024-03-01T14:00:00+02:00' '+%F %T'\ndate -u -d '2023-11-14 +1 day' +%F\ndate -u -d '+1 day -2 hours +30 minutes' '+%F %T'\ndate -u -d '2 days ago' +%F"
+    })
+    assert r_d.exit_code == 0
+    assert r_d.stdout == "1970-01-01\n1969-12-31\n2024-03-01 12:30:45 1709296245\n2024-03-01 12:00:00\n2023-11-15\n2023-11-15 20:43:20\n2023-11-12\n"
+
+    // Invalid date exits 1
+    let r_bad = run(RunRequest { script: "date -d 'not-a-real-date'" })
+    assert r_bad.exit_code == 1
+    assert r_bad.stderr.contains("invalid date")
+}
+
+// ---------------------------------------------------------------------------
+// 5. mktemp & OOM-bounded seq / printf / yes
+// ---------------------------------------------------------------------------
+
+test "mktemp flags and bounded seq, printf, yes" {
+    let r_mk = run(RunRequest {
+        script: "p=$$(mktemp -u -p /work dry.XXXXXX)\n[ ! -e \"$$p\" ] && echo dry_ok\nd=$$(mktemp -d -p /work dir.XXXXXX)\n[ -d \"$$d\" ] && echo dir_ok\nmktemp -q bad; echo rc_q=$$?"
+    })
+    assert r_mk.exit_code == 0
+    assert r_mk.stdout == "dry_ok\ndir_ok\nrc_q=1\n"
+    assert r_mk.stderr == ""
+
+    // OOM-bounded seq & printf
+    let r_oom = run(RunRequest {
+        script: "seq 1 100000000 | head -n 5\nyes ok | head -n 2"
+    })
+    assert r_oom.exit_code == 0
+    assert r_oom.stdout == "1\n2\n3\n4\n5\nok\nok\n"
+
+    // printf width safely capped (never allocates 1GB)
+    let r_pf = run(RunRequest {
+        script: "printf '%999999999s' x | wc -c"
+    })
+    assert r_pf.exit_code == 0
+    assert r_pf.stdout == "4194304\n"
+}
+
+// ---------------------------------------------------------------------------
+// 6. VFS GuardFS: set_limits & set_read_only enforcement
+// ---------------------------------------------------------------------------
+
+test "vfs limits: max_file_size, max_vfs_bytes, max_file_count" {
+    let v = Vfs.new("/work")
+    // max_vfs_bytes = 20, max_file_size = 10, max_file_count = 2
+    v.set_limits(20, 10, 2)
+
+    // File exceeding max_file_size fails
+    let too_big = try {
+        v.write_file_bytes_checked("/work/big.txt", std.bytes.of_str("0123456789X"))?
+        false
+    } catch {
+        VfsGuardError.LimitExceeded { .. } => true
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert too_big
+
+    // Two 8-byte files succeed (total 16 <= 20, count 2 <= 2)
+    v.write_file("/work/f1.txt", "12345678")?
+    v.write_file("/work/f2.txt", "abcdefgh")?
+    assert v.total_bytes == 16
+
+    // Third file exceeds max_file_count (2)
+    let count_hit = try {
+        v.write_file("/work/f3.txt", "x")?
+        false
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
+    }
+    assert count_hit
+    assert v.take_guard_error() is .Some(VfsGuardError.LimitExceeded { .. })
+
+    // Overwriting f2 with 10 bytes pushes total 8 + 10 = 18 <= 20 (allowed!)
+    v.write_file("/work/f2.txt", "0123456789")?
+    assert v.total_bytes == 18
+
+    // Appending 5 bytes to f1 pushes total to 23 > 20 (rejected!)
+    let total_hit = try {
+        v.append_file("/work/f1.txt", "12345")?
+        false
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
+    }
+    assert total_hit
+    assert v.take_guard_error() is .Some(VfsGuardError.LimitExceeded { .. })
+
+    // Removing f2 frees 10 bytes and 1 file slot
+    v.remove("/work/f2.txt", false, false)?
+    assert v.total_bytes == 8
+    v.write_file("/work/f3.txt", "1234567890")?
+    assert v.total_bytes == 18
+}
+
+test "vfs read-only guard: read_only_paths and read_only_prefixes" {
+    let v = Vfs.new("/work")
+    v.seed_file("readonly.txt", "locked\n")
+    v.seed_file("etc/config.conf", "k=v\n")
+    v.seed_file("writable.txt", "ok\n")
+    v.set_read_only(["/work/readonly.txt"], ["/work/etc"])
+
+    // Writing to read_only_paths rejected
+    let ro1 = try {
+        v.write_file("/work/readonly.txt", "hacked\n")?
+        false
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
+    }
+    assert ro1
+    assert v.take_guard_error() is .Some(VfsGuardError.ReadOnly { .. })
+    assert v.read_file("/work/readonly.txt")? == "locked\n"
+
+    // Creating file, mkdir, symlink, or removing inside read_only_prefixes rejected
+    let ro_create = try {
+        v.write_file_bytes_checked("/work/etc/new.conf", std.bytes.of_str("x"))?
+        false
+    } catch {
+        VfsGuardError.ReadOnly { .. } => true
+        VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert ro_create
+
+    let ro_mkdir = try {
+        v.mkdir_checked("/work/etc/sub", false)?
+        false
+    } catch {
+        VfsGuardError.ReadOnly { .. } => true
+        VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert ro_mkdir
+
+    let ro_sym = try {
+        v.make_symlink("/work/writable.txt", "/work/etc/link")?
+        false
+    } catch {
+        VfsGuardError.ReadOnly { .. } => true
+        VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert ro_sym
+
+    let ro_rm = try {
+        v.remove_checked("/work/etc", true, false)?
+        false
+    } catch {
+        VfsGuardError.ReadOnly { .. } => true
+        VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert ro_rm
+
+    // Writable sibling still works
+    v.write_file("/work/writable.txt", "updated\n")?
+    assert v.read_file("/work/writable.txt")? == "updated\n"
+}
