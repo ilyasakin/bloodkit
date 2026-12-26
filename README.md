@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://bloodkit.ilyasakin.dev"><img src="https://img.shields.io/badge/Live%20Playground-bloodkit.ilyasakin.dev-e5192e?style=flat-square" alt="Live Playground" /></a>
+  <a href="https://ilyasakin.dev/bloodkit/"><img src="https://img.shields.io/badge/Live%20Playground-ilyasakin.dev%2Fbloodkit-e5192e?style=flat-square" alt="Live Playground" /></a>
   <img src="https://img.shields.io/badge/version-v1.0.0-e5192e?style=flat-square" alt="v1.0.0" />
   <img src="https://img.shields.io/badge/Blood-caps%3A%20%5B%5D-111827?style=flat-square&labelColor=b91c1c" alt="caps: []" />
   <img src="https://img.shields.io/badge/Wasm%20Imports-0-16a34a?style=flat-square" alt="0 Wasm imports" />
@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://bloodkit.ilyasakin.dev">Launch Live Wasm Playground &rarr; https://bloodkit.ilyasakin.dev</a></strong>
+  <strong><a href="https://ilyasakin.dev/bloodkit/">Launch Live Wasm Playground &rarr; https://ilyasakin.dev/bloodkit/</a></strong>
 </p>
 
 # bloodkit
@@ -242,7 +242,7 @@ node parity/fuzz.mjs --seed 1 --count 2000 --jobs 4
 
 ## Interactive Browser Wasm Playground
 
-Try it live at **[https://bloodkit.ilyasakin.dev](https://bloodkit.ilyasakin.dev)**, or serve `web/` locally with any static HTTP server after running `./scripts/build.sh` (or `--release`):
+Try it live at **[https://ilyasakin.dev/bloodkit/](https://ilyasakin.dev/bloodkit/)**, or serve `web/` locally with any static HTTP server after running `./scripts/build.sh` (or `--release`):
 
 ```sh
 python3 -m http.server 8080 --directory web
