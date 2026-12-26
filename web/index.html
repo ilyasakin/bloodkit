@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>bloodkit — Sandboxed Bash in Pure Blood (Wasm)</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: #0d0f12; color: #e6edf3; padding: 24px; max-width: 900px; margin-inline: auto;
+    }
+    h1 { font-size: 1.25rem; margin: 0 0 6px; color: #ff5c6c; }
+    p { margin: 0 0 16px; color: #8b949e; font-size: 0.9rem; }
+    #term {
+      background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+      padding: 16px; min-height: 360px; white-space: pre-wrap; overflow-y: auto;
+      font-size: 0.9rem; line-height: 1.45;
+    }
+    form { display: flex; gap: 8px; margin-top: 12px; }
+    input {
+      flex: 1; background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+      border-radius: 6px; padding: 10px 12px; font: inherit;
+    }
+    button {
+      background: #ff5c6c; color: #0d0f12; border: 0; border-radius: 6px;
+      padding: 10px 16px; font: inherit; font-weight: 700; cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <h1>bloodkit</h1>
+  <p>Pure Blood (<code>caps: []</code>) sandboxed virtual Bash + in-memory VFS running in WebAssembly.</p>
+  <div id="term">Loading bloodkit.wasm...</div>
+  <form id="form">
+    <input id="cmd" placeholder="echo hello > hi.txt && cat hi.txt" autocomplete="off" />
+    <button type="submit">Run</button>
+  </form>
+  <script type="module">
+    import { BloodkitWasm } from './bloodkit.js';
+    const term = document.getElementById('term');
+    const form = document.getElementById('form');
+    const input = document.getElementById('cmd');
+    const files = new Map([['README.txt', 'Welcome to bloodkit in Wasm!\n']]);
+    const bk = await BloodkitWasm.load('./bloodkit.wasm');
+    term.textContent = 'Ready. Try: ls, cat README.txt, echo hi > out.txt && cat out.txt\n';
+
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const script = input.value.trim();
+      if (!script) return;
+      input.value = '';
+      const res = bk.run({
+        script,
+        cwd: '/work',
+        files: [...files.entries()].map(([path, content]) => ({ path, content })),
+      });
+      for (const ch of res.changes || []) {
+        if (ch.deleted) files.delete(ch.path);
+        else files.set(ch.path, ch.content);
+      }
+      term.textContent += `\n$ ${script}\n`;
+      if (res.stdout) term.textContent += res.stdout;
+      if (res.stderr) term.textContent += res.stderr;
+      if (res.exit_code !== 0) term.textContent += `[exit ${res.exit_code}]\n`;
+      term.scrollTop = term.scrollHeight;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,354 @@
+namespace bloodkit
+
+pub struct CmdResult {
+    exit_code: i32
+    stdout: str
+    stderr: str
+    should_exit: bool = false
+}
+
+pub struct ShellState {
+    vfs: Vfs
+    cwd: str
+    vars: Map<str, str>
+    exported: Set<str>
+    last_status: i32
+    steps: u64
+    max_steps: u64
+}
+
+pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> ShellState {
+    let norm_cwd = normalize_path("/", cwd)
+    let vfs = Vfs.new(norm_cwd)
+    for f in files {
+        vfs.seed_file(f.path, f.content)
+    }
+    let vars = Map.new<str, str>()
+    let exported = Set.new<str>()
+    vars.insert("PWD", norm_cwd.clone())
+    exported.insert("PWD")
+    for e in env {
+        vars.insert(e.key.clone(), e.value.clone())
+        exported.insert(e.key.clone())
+    }
+    ShellState {
+        vfs
+        cwd: norm_cwd
+        vars
+        exported
+        last_status: 0
+        steps: 0
+        max_steps: 100000
+    }
+}
+
+pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) -> CmdResult {
+    let total_out = ""
+    let total_err = ""
+    let status: i32 = 0
+    for item in prog.items {
+        let should_run = match item.op {
+            ListOp.Seq => true
+            ListOp.And => status == 0
+            ListOp.Or => status != 0
+        }
+        if !should_run {
+            continue
+        }
+        let res = st.eval_pipeline(item.pipeline, stdin)
+        total_out.push(res.stdout)
+        total_err.push(res.stderr)
+        status = res.exit_code
+        st.last_status = status
+        if res.should_exit {
+            return CmdResult {
+                exit_code: status
+                stdout: total_out
+                stderr: total_err
+                should_exit: true
+            }
+        }
+    }
+    CmdResult {
+        exit_code: status
+        stdout: total_out
+        stderr: total_err
+    }
+}
+
+priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, stdin: str) -> CmdResult {
+    let cur_in = stdin.clone()
+    let combined_err = ""
+    let last_res = CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    let count = pl.commands.len()
+    for idx in 0..count {
+        st.steps += 1
+        if st.steps > st.max_steps {
+            combined_err.push("bloodkit: execution step limit exceeded\n")
+            return CmdResult { exit_code: 126, stdout: "", stderr: combined_err, should_exit: true }
+        }
+        let res = st.eval_simple_command(pl.commands[idx], cur_in)
+        combined_err.push(res.stderr)
+        cur_in = res.stdout.clone()
+        last_res = res
+        if last_res.should_exit && count == 1 {
+            break
+        }
+    }
+    let final_code = if pl.negated {
+        if last_res.exit_code == 0 { 1 } else { 0 }
+    } else {
+        last_res.exit_code
+    }
+    CmdResult {
+        exit_code: final_code
+        stdout: last_res.stdout
+        stderr: combined_err
+        should_exit: last_res.should_exit && count == 1
+    }
+}
+
+priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, stdin: str) -> CmdResult {
+    let raw_words: Vec<str> = []
+    for w in cmd.words {
+        raw_words.push(st.expand_word(w))
+    }
+
+    // Split leading NAME=VALUE assignments from argv
+    let assigns: Vec<(str, str)> = []
+    let arg_start: u64 = 0
+    while arg_start < raw_words.len() {
+        let candidate = raw_words[arg_start]
+        if parse_assignment(candidate) is .Some((k, v)) {
+            assigns.push((k, v))
+            arg_start += 1
+        } else {
+            break
+        }
+    }
+
+    let argv: Vec<str> = []
+    for i in arg_start..raw_words.len() {
+        argv.push(raw_words[i].clone())
+    }
+
+    // Resolve input redirections before running command
+    let effective_in = stdin.clone()
+    for r in cmd.redirs {
+        match r {
+            RedirKind.In { target } => {
+                let name = st.expand_word(target)
+                let abs = st.vfs.resolve(st.cwd, name)
+                let content = try {
+                    st.vfs.read_file(abs)?
+                } catch {
+                    VfsError.NotFound { .. } => {
+                        return CmdResult {
+                            exit_code: 1
+                            stdout: ""
+                            stderr: "bloodkit: $name: No such file or directory\n"
+                        }
+                    }
+                    VfsError.IsDir { .. } => {
+                        return CmdResult {
+                            exit_code: 1
+                            stdout: ""
+                            stderr: "bloodkit: $name: Is a directory\n"
+                        }
+                    }
+                    _ => {
+                        return CmdResult {
+                            exit_code: 1
+                            stdout: ""
+                            stderr: "bloodkit: $name: cannot read file\n"
+                        }
+                    }
+                }
+                effective_in = content
+            }
+            _ => {}
+        }
+    }
+
+    // Assignment-only statement (no command)
+    if argv.is_empty() {
+        for (k, v) in assigns {
+            st.vars.insert(k.clone(), v.clone())
+        }
+        return st.apply_output_redirs(cmd.redirs, CmdResult { exit_code: 0, stdout: "", stderr: "" })
+    }
+
+    // Temporarily apply prefix env assignments for this command
+    let saved_vars: Vec<(str, Option<str>, bool)> = []
+    for (k, v) in assigns {
+        let prev = st.vars.lookup(k)
+        let was_exp = st.exported.contains(k)
+        saved_vars.push((k.clone(), prev, was_exp))
+        st.vars.insert(k.clone(), v.clone())
+        let _ = st.exported.insert(k.clone())
+    }
+
+    let cmd_name = argv[0].clone()
+    let args: Vec<str> = []
+    for i in 1..argv.len() {
+        args.push(argv[i].clone())
+    }
+    let res = dispatch_builtin(mut st, cmd_name, args, effective_in)
+
+    // Restore prefix env assignments
+    for (k, prev, was_exp) in saved_vars {
+        match prev {
+            .Some(old_v) => st.vars.insert(k.clone(), old_v.clone())
+            .None => {
+                let _ = st.vars.remove(k.clone())
+            }
+        }
+        if !was_exp {
+            let _ = st.exported.remove(k)
+        }
+    }
+
+    st.apply_output_redirs(cmd.redirs, res)
+}
+
+priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind>, res: CmdResult) -> CmdResult {
+    let out_text = res.stdout.clone()
+    let err_text = res.stderr.clone()
+    let out_redirected = false
+    let err_redirected = false
+
+    for r in redirs {
+        match r {
+            RedirKind.ErrToOut => {
+                out_text.push(err_text)
+                err_text = ""
+            }
+            RedirKind.Out { target } => {
+                let name = st.expand_word(target)
+                let abs = st.vfs.resolve(st.cwd, name)
+                let ok = try {
+                    st.vfs.write_file(abs, out_text.clone())?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !ok {
+                    return CmdResult {
+                        exit_code: 1
+                        stdout: ""
+                        stderr: "bloodkit: $name: No such file or directory\n"
+                    }
+                }
+                out_redirected = true
+            }
+            RedirKind.Append { target } => {
+                let name = st.expand_word(target)
+                let abs = st.vfs.resolve(st.cwd, name)
+                let ok = try {
+                    st.vfs.append_file(abs, out_text.clone())?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !ok {
+                    return CmdResult {
+                        exit_code: 1
+                        stdout: ""
+                        stderr: "bloodkit: $name: No such file or directory\n"
+                    }
+                }
+                out_redirected = true
+            }
+            RedirKind.ErrOut { target } => {
+                let name = st.expand_word(target)
+                let abs = st.vfs.resolve(st.cwd, name)
+                let ok = try {
+                    st.vfs.write_file(abs, err_text.clone())?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !ok {
+                    return CmdResult {
+                        exit_code: 1
+                        stdout: if out_redirected { "" } else { out_text }
+                        stderr: "bloodkit: $name: No such file or directory\n"
+                    }
+                }
+                err_redirected = true
+            }
+            RedirKind.ErrAppend { target } => {
+                let name = st.expand_word(target)
+                let abs = st.vfs.resolve(st.cwd, name)
+                let ok = try {
+                    st.vfs.append_file(abs, err_text.clone())?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !ok {
+                    return CmdResult {
+                        exit_code: 1
+                        stdout: if out_redirected { "" } else { out_text }
+                        stderr: "bloodkit: $name: No such file or directory\n"
+                    }
+                }
+                err_redirected = true
+            }
+            RedirKind.In { .. } => {}
+        }
+    }
+
+    CmdResult {
+        exit_code: res.exit_code
+        stdout: if out_redirected { "" } else { out_text }
+        stderr: if err_redirected { "" } else { err_text }
+        should_exit: res.should_exit
+    }
+}
+
+priv fn ShellState.expand_word(st: ShellState, w: Word) -> str {
+    let out = ""
+    for part in w.parts {
+        match part {
+            WordPart.Literal { text, .. } => out.push(text)
+            WordPart.Var { name, .. } => {
+                if st.vars.lookup(name) is .Some(v) {
+                    out.push(v)
+                }
+            }
+            WordPart.VarDefault { name, fallback, .. } => {
+                match st.vars.lookup(name) {
+                    .Some(v) if !v.is_empty() => out.push(v)
+                    _ => out.push(fallback)
+                }
+            }
+            WordPart.LastStatus { .. } => {
+                std.text.push_i64(mut out, st.last_status.to_i64())
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_assignment(s: str) -> Option<(str, str)> {
+    let eq_idx = try {
+        s.find("=")?
+    } catch {
+        NotFound {} => return .None
+    }
+    if eq_idx == 0 {
+        return .None
+    }
+    if !is_var_start(s.byte(0)) {
+        return .None
+    }
+    for i in 1..eq_idx {
+        if !is_var_char(s.byte(i)) {
+            return .None
+        }
+    }
+    let key = slice_str(s, 0, eq_idx)
+    let val = slice_str(s, eq_idx + 1, s.len())
+    .Some((key, val))
+}

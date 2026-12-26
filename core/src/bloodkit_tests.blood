@@ -1,0 +1,49 @@
+namespace bloodkit
+
+test "echo and quoting" {
+    let r = run(RunRequest { script: "echo 'hello   world' \"foo\"" })
+    assert r.exit_code == 0
+    assert r.stdout == "hello   world foo\n"
+}
+
+test "variables and exit status" {
+    let r = run(RunRequest { script: "X=42; echo \"val=$$X\"; false; echo $$?" })
+    assert r.exit_code == 0
+    assert r.stdout == "val=42\n1\n"
+}
+
+test "pipeline and redirects with changeset" {
+    let r = run(RunRequest {
+        script: "printf 'a\\nb\\nc\\nd\\n' > data.txt && head -n 3 data.txt | tail -n 2 > out.txt && cat out.txt"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "b\nc\n"
+    assert r.changes.len() == 2
+}
+
+test "vfs seed modify and delete diff" {
+    let r = run(RunRequest {
+        script: "echo updated > a.txt && rm b.txt && mkdir -p sub && cp a.txt sub/c.txt"
+        files: [
+            FileEntry { path: "a.txt", content: "old\n" }
+            FileEntry { path: "b.txt", content: "gone\n" }
+        ]
+    })
+    assert r.exit_code == 0
+    assert r.changes.len() == 3
+}
+
+test "short circuit and test builtin" {
+    let r = run(RunRequest {
+        script: "touch x.txt; [ -f x.txt ] && echo yes || echo no"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "yes\n"
+}
+
+test "json roundtrip" {
+    let raw = run_json("{\"script\":\"echo ok\"}")
+    let resp = std.json.decode<RunResponse>(raw)?
+    assert resp.exit_code == 0
+    assert resp.stdout == "ok\n"
+}

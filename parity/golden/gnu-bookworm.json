@@ -1,0 +1,203 @@
+{
+  "oracle": "gnu-bookworm",
+  "versions": {
+    "bash": "GNU bash, version 5.2.15(1)-release (aarch64-unknown-linux-gnu)",
+    "coreutils": "cat (GNU coreutils) 9.1",
+    "sed": "sed (GNU sed) 4.9",
+    "grep": "grep (GNU grep) 3.8",
+    "awk": "GNU Awk 5.2.1, API 3.2, PMA Avon 8-g1, (GNU MPFR 4.2.0, GNU MP 6.2.1)",
+    "jq": "jq-1.6"
+  },
+  "results": [
+    {
+      "name": "echo: basic args and single quotes",
+      "exit_code": 0,
+      "stdout": "hello   world foo\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "echo: -n and -e escapes",
+      "exit_code": 0,
+      "stdout": "a\tb\nc\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "quoting: double quote escapes",
+      "exit_code": 0,
+      "stdout": "a\"b\\c\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "vars: assignment, expansion, default, last status",
+      "exit_code": 0,
+      "stdout": "42 42 fallback\n1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "vars: prefix env assignment scoped to single command",
+      "exit_code": 0,
+      "stdout": "\nafter=\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "lists: && and || short-circuit",
+      "exit_code": 0,
+      "stdout": "ok1\nok2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "pipeline: negation with !",
+      "exit_code": 0,
+      "stdout": "flipped\nflipped2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "pipeline: head | tail | wc -l",
+      "exit_code": 0,
+      "stdout": "2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "redirect: write, append, read",
+      "exit_code": 0,
+      "stdout": "line1\nline2\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "out.txt",
+          "deleted": false,
+          "content": "line1\nline2\n"
+        }
+      ]
+    },
+    {
+      "name": "redirect: stderr to file and 2>&1",
+      "exit_code": 0,
+      "stdout": "rc=1\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "err.txt",
+          "deleted": false,
+          "content": "cat: nonexistent.txt: No such file or directory\n"
+        }
+      ]
+    },
+    {
+      "name": "cat: multiple files and stdin",
+      "exit_code": 0,
+      "stdout": "one two three\nfrom-stdin\nhello world\nsecond line\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "cat: -n line numbering",
+      "exit_code": 0,
+      "stdout": "     1\thello world\n     2\tsecond line\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "vfs: mkdir -p, cd, pwd, ls",
+      "exit_code": 0,
+      "stdout": "c\nx.txt\ny.txt\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "a/b/x.txt",
+          "deleted": false,
+          "content": ""
+        },
+        {
+          "path": "a/b/y.txt",
+          "deleted": false,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "name": "vfs: cp and mv into directory",
+      "exit_code": 0,
+      "stdout": "a.txt\nrenamed.txt\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "dest/a.txt",
+          "deleted": false,
+          "content": "hello world\nsecond line\n"
+        },
+        {
+          "path": "dest/renamed.txt",
+          "deleted": false,
+          "content": "one two three\n"
+        },
+        {
+          "path": "src/b.txt",
+          "deleted": true,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "name": "vfs: rm -f missing and rm -rf dir",
+      "exit_code": 0,
+      "stdout": "notes.txt\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.txt",
+          "deleted": true,
+          "content": ""
+        },
+        {
+          "path": "src/b.txt",
+          "deleted": true,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "name": "wc: -l, -w, -c on stdin",
+      "exit_code": 0,
+      "stdout": "2\n3\n4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "test: file and numeric comparisons",
+      "exit_code": 0,
+      "stdout": "isfile\nisdir\ngt\nmissing\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "test: string comparisons",
+      "exit_code": 0,
+      "stdout": "match\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "exit: early exit with status",
+      "exit_code": 7,
+      "stdout": "before\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "errors: unknown command exits 127",
+      "exit_code": 127,
+      "stdout": "",
+      "stderr": "bash: line 1: definitely_not_a_cmd_xyz: command not found\n",
+      "changes": []
+    }
+  ]
+}

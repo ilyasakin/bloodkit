@@ -1,0 +1,783 @@
+namespace bloodkit
+
+pub fn dispatch_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> CmdResult {
+    match name {
+        "echo" => builtin_echo(args)
+        "printf" => builtin_printf(args)
+        "cat" => builtin_cat(st, args, stdin)
+        "pwd" => CmdResult { exit_code: 0, stdout: "${st.cwd}\n", stderr: "" }
+        "cd" => builtin_cd(mut st, args)
+        "ls" => builtin_ls(st, args)
+        "mkdir" => builtin_mkdir(mut st, args)
+        "touch" => builtin_touch(mut st, args)
+        "rm" => builtin_rm(mut st, args)
+        "cp" => builtin_cp(mut st, args)
+        "mv" => builtin_mv(mut st, args)
+        "head" => builtin_head(st, args, stdin)
+        "tail" => builtin_tail(st, args, stdin)
+        "wc" => builtin_wc(st, args, stdin)
+        "true" | ":" => CmdResult { exit_code: 0, stdout: "", stderr: "" }
+        "false" => CmdResult { exit_code: 1, stdout: "", stderr: "" }
+        "export" => builtin_export(mut st, args)
+        "unset" => builtin_unset(mut st, args)
+        "env" => builtin_env(st)
+        "test" => builtin_test(st, args, false)
+        "[" => builtin_test(st, args, true)
+        "exit" => builtin_exit(st, args)
+        _ => CmdResult {
+            exit_code: 127
+            stdout: ""
+            stderr: "bloodkit: $name: command not found\n"
+        }
+    }
+}
+
+priv fn builtin_echo(args: Vec<str>) -> CmdResult {
+    let newline = true
+    let escapes = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a.len() >= 2 && a.byte(0) == '-' {
+            let valid = true
+            let next_nl = newline
+            let next_esc = escapes
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'n' {
+                    next_nl = false
+                } else if c == 'e' {
+                    next_esc = true
+                } else if c == 'E' {
+                    next_esc = false
+                } else {
+                    valid = false
+                    break
+                }
+            }
+            if valid {
+                newline = next_nl
+                escapes = next_esc
+                idx += 1
+                continue
+            }
+        }
+        break
+    }
+    let out = ""
+    let stop = false
+    for i in idx..args.len() {
+        if i > idx {
+            out.push(" ")
+        }
+        if escapes {
+            let (expanded, hit_c) = expand_escapes(args[i])
+            out.push(expanded)
+            if hit_c {
+                stop = true
+                break
+            }
+        } else {
+            out.push(args[i])
+        }
+    }
+    if newline && !stop {
+        out.push("\n")
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn expand_escapes(s: str) -> (str, bool) {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); i += 2; continue }
+            if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+            if nxt == 'c' { return (b.to_str() ?? "", true) }
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    (b.to_str() ?? "", false)
+}
+
+priv fn builtin_printf(args: Vec<str>) -> CmdResult {
+    if args.is_empty() {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "printf: usage: printf format [arguments]\n" }
+    }
+    let fmt = args[0]
+    let arg_idx: u64 = 1
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = fmt.len()
+    while i < n {
+        let c = fmt.byte(i)
+        if c == '\\' && i + 1 < n {
+            let nxt = fmt.byte(i + 1)
+            if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); i += 2; continue }
+            if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+        }
+        if c == '%' && i + 1 < n {
+            let spec = fmt.byte(i + 1)
+            if spec == '%' {
+                b.push_byte('%')
+                i += 2
+                continue
+            }
+            if spec == 's' {
+                if arg_idx < args.len() {
+                    b.push_str(args[arg_idx])
+                    arg_idx += 1
+                }
+                i += 2
+                continue
+            }
+            if spec == 'd' || spec == 'i' {
+                let raw = if arg_idx < args.len() {
+                    let v = args[arg_idx].clone()
+                    arg_idx += 1
+                    v
+                } else {
+                    "0"
+                }
+                let num = parse_i64_or_zero(raw)
+                b.push_i64(num)
+                i += 2
+                continue
+            }
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    CmdResult { exit_code: 0, stdout: b.to_str() ?? "", stderr: "" }
+}
+
+priv fn builtin_cat(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let number_lines = false
+    let files: Vec<str> = []
+    for a in args {
+        if a == "-n" {
+            number_lines = true
+        } else {
+            files.push(a.clone())
+        }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    if files.is_empty() {
+        out = stdin.clone()
+    } else {
+        for f in files {
+            if f == "-" {
+                out.push(stdin)
+                continue
+            }
+            let abs = st.vfs.resolve(st.cwd, f)
+            let data = try {
+                st.vfs.read_file(abs)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("cat: $f: Is a directory\n")
+                    code = 1
+                    continue
+                }
+                _ => {
+                    err.push("cat: $f: No such file or directory\n")
+                    code = 1
+                    continue
+                }
+            }
+            out.push(data)
+        }
+    }
+    if number_lines {
+        out = add_line_numbers(out)
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn add_line_numbers(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let lines = split_lines_keep_newline(text)
+    let out = ""
+    let ln: u64 = 1
+    for line in lines {
+        let num = std.text.show(ln)
+        if num.len() < 6 {
+            for _ in 0..(6 - num.len()) {
+                out.push(" ")
+            }
+        }
+        out.push(num)
+        out.push("\t")
+        out.push(line)
+        ln += 1
+    }
+    out
+}
+
+priv fn builtin_cd(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let target = if args.is_empty() {
+        st.vars.lookup("HOME") ?? "/"
+    } else if args[0] == "-" {
+        let .Some(old) = st.vars.lookup("OLDPWD") else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "cd: OLDPWD not set\n" }
+        }
+        old
+    } else {
+        args[0].clone()
+    }
+    let abs = st.vfs.resolve(st.cwd, target)
+    if !st.vfs.is_dir(abs) {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cd: $target: No such file or directory\n" }
+    }
+    let old_pwd = st.cwd.clone()
+    st.cwd = abs.clone()
+    st.vars.insert("OLDPWD", old_pwd)
+    st.vars.insert("PWD", abs.clone())
+    let out = if !args.is_empty() && args[0] == "-" { "${abs}\n" } else { "" }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn builtin_ls(st: ShellState, args: Vec<str>) -> CmdResult {
+    let show_all = false
+    let targets: Vec<str> = []
+    for a in args {
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'a' {
+                    show_all = true
+                }
+            }
+        } else {
+            targets.push(a.clone())
+        }
+    }
+    if targets.is_empty() {
+        targets.push(".")
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for t in targets {
+        let abs = st.vfs.resolve(st.cwd, t)
+        if st.vfs.is_file(abs) {
+            out.push(t)
+            out.push("\n")
+            continue
+        }
+        let entries = try {
+            st.vfs.list_dir(abs, show_all)?
+        } catch {
+            _ => {
+                err.push("ls: cannot access '$t': No such file or directory\n")
+                code = 2
+                continue
+            }
+        }
+        if show_all {
+            out.push(".\n..\n")
+        }
+        for e in entries {
+            out.push(e)
+            out.push("\n")
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn builtin_mkdir(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let parents = false
+    let paths: Vec<str> = []
+    for a in args {
+        if a == "-p" {
+            parents = true
+        } else {
+            paths.push(a.clone())
+        }
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mkdir: missing operand\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        try {
+            st.vfs.mkdir(abs, parents)?
+        } catch {
+            VfsError.AlreadyExists { .. } => {
+                err.push("mkdir: cannot create directory '$p': File exists\n")
+                code = 1
+            }
+            _ => {
+                err.push("mkdir: cannot create directory '$p': No such file or directory\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+priv fn builtin_touch(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    if args.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "touch: missing file operand\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for p in args {
+        let abs = st.vfs.resolve(st.cwd, p)
+        if st.vfs.exists(abs) {
+            continue
+        }
+        try {
+            st.vfs.write_file(abs, "")?
+        } catch {
+            _ => {
+                err.push("touch: cannot touch '$p': No such file or directory\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+priv fn builtin_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let recursive = false
+    let force = false
+    let paths: Vec<str> = []
+    for a in args {
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'r' || c == 'R' { recursive = true }
+                if c == 'f' { force = true }
+            }
+        } else {
+            paths.push(a.clone())
+        }
+    }
+    if paths.is_empty() && !force {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "rm: missing operand\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        try {
+            st.vfs.remove(abs, recursive, force)?
+        } catch {
+            VfsError.IsDir { .. } => {
+                err.push("rm: cannot remove '$p': Is a directory\n")
+                code = 1
+            }
+            _ => {
+                err.push("rm: cannot remove '$p': No such file or directory\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+priv fn builtin_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let paths: Vec<str> = []
+    for a in args {
+        if a == "-r" || a == "-R" || a == "-f" {
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.len() < 2 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cp: missing file operand\n" }
+    }
+    let dst_raw = paths[paths.len() - 1].clone()
+    let dst_abs = st.vfs.resolve(st.cwd, dst_raw)
+    let dst_is_dir = st.vfs.is_dir(dst_abs)
+    if paths.len() > 2 && !dst_is_dir {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cp: target '$dst_raw' is not a directory\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for i in 0..(paths.len() - 1) {
+        let src_raw = paths[i]
+        let src_abs = st.vfs.resolve(st.cwd, src_raw)
+        let data = try {
+            st.vfs.read_file(src_abs)?
+        } catch {
+            _ => {
+                err.push("cp: cannot stat '$src_raw': No such file or directory\n")
+                code = 1
+                continue
+            }
+        }
+        let target = if dst_is_dir {
+            normalize_path(dst_abs, base_name(src_abs))
+        } else {
+            dst_abs.clone()
+        }
+        try {
+            st.vfs.write_file(target, data)?
+        } catch {
+            _ => {
+                err.push("cp: cannot create regular file '$dst_raw'\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+priv fn builtin_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let paths: Vec<str> = []
+    for a in args {
+        if a == "-f" {
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.len() < 2 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mv: missing file operand\n" }
+    }
+    let dst_raw = paths[paths.len() - 1].clone()
+    let dst_abs = st.vfs.resolve(st.cwd, dst_raw)
+    let dst_is_dir = st.vfs.is_dir(dst_abs)
+    let err = ""
+    let code: i32 = 0
+    for i in 0..(paths.len() - 1) {
+        let src_raw = paths[i]
+        let src_abs = st.vfs.resolve(st.cwd, src_raw)
+        let data = try {
+            st.vfs.read_file(src_abs)?
+        } catch {
+            _ => {
+                err.push("mv: cannot stat '$src_raw': No such file or directory\n")
+                code = 1
+                continue
+            }
+        }
+        let target = if dst_is_dir {
+            normalize_path(dst_abs, base_name(src_abs))
+        } else {
+            dst_abs.clone()
+        }
+        let wrote = try {
+            st.vfs.write_file(target, data)?
+            true
+        } catch {
+            _ => false
+        }
+        if !wrote {
+            err.push("mv: cannot move '$src_raw' to '$dst_raw'\n")
+            code = 1
+            continue
+        }
+        let _ = try { st.vfs.remove(src_abs, false, true)? } catch { _ => () }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+priv fn builtin_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let count: u64 = 10
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" && i + 1 < args.len() {
+            count = parse_u64_or(args[i + 1], 10)
+            i += 2
+            continue
+        }
+        if a.starts_with("-n") && a.len() > 2 {
+            count = parse_u64_or(slice_str(a, 2, a.len()), 10)
+            i += 1
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9' {
+            count = parse_u64_or(slice_str(a, 1, a.len()), 10)
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    let data = if files.is_empty() {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        try {
+            st.vfs.read_file(abs)?
+        } catch {
+            _ => {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "head: cannot open '${files[0]}' for reading: No such file or directory\n" }
+            }
+        }
+    }
+    let lines = split_lines_keep_newline(data)
+    let out = ""
+    let take = if count < lines.len() { count } else { lines.len() }
+    for idx in 0..take {
+        out.push(lines[idx])
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn builtin_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let count: u64 = 10
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" && i + 1 < args.len() {
+            count = parse_u64_or(args[i + 1], 10)
+            i += 2
+            continue
+        }
+        if a.starts_with("-n") && a.len() > 2 {
+            count = parse_u64_or(slice_str(a, 2, a.len()), 10)
+            i += 1
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9' {
+            count = parse_u64_or(slice_str(a, 1, a.len()), 10)
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    let data = if files.is_empty() {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        try {
+            st.vfs.read_file(abs)?
+        } catch {
+            _ => {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "tail: cannot open '${files[0]}' for reading: No such file or directory\n" }
+            }
+        }
+    }
+    let lines = split_lines_keep_newline(data)
+    let out = ""
+    let start = if lines.len() > count { lines.len() - count } else { 0 }
+    for idx in start..lines.len() {
+        out.push(lines[idx])
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn builtin_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let want_l = false
+    let want_w = false
+    let want_c = false
+    let files: Vec<str> = []
+    for a in args {
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'l' { want_l = true }
+                if c == 'w' { want_w = true }
+                if c == 'c' { want_c = true }
+            }
+        } else {
+            files.push(a.clone())
+        }
+    }
+    let any_flag = want_l || want_w || want_c
+    if !any_flag {
+        want_l = true
+        want_w = true
+        want_c = true
+    }
+    let data = if files.is_empty() {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        try {
+            st.vfs.read_file(abs)?
+        } catch {
+            _ => {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "wc: ${files[0]}: No such file or directory\n" }
+            }
+        }
+    }
+    let lines: u64 = 0
+    let words: u64 = 0
+    let bytes: u64 = data.len()
+    let in_word = false
+    for idx in 0..data.len() {
+        let b = data.byte(idx)
+        if b == '\n' {
+            lines += 1
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words += 1
+        }
+    }
+    let parts: Vec<str> = []
+    if want_l { parts.push(std.text.show(lines)) }
+    if want_w { parts.push(std.text.show(words)) }
+    if want_c { parts.push(std.text.show(bytes)) }
+    let out = std.text.join(parts, " ")
+    if !files.is_empty() {
+        out.push(" ")
+        out.push(files[0])
+    }
+    out.push("\n")
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn builtin_export(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    for a in args {
+        if parse_assignment(a) is .Some((k, v)) {
+            st.vars.insert(k.clone(), v)
+            st.exported.insert(k)
+        } else {
+            st.exported.insert(a.clone())
+        }
+    }
+    CmdResult { exit_code: 0, stdout: "", stderr: "" }
+}
+
+priv fn builtin_unset(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    for a in args {
+        let _ = st.vars.remove(a)
+        let _ = st.exported.remove(a)
+    }
+    CmdResult { exit_code: 0, stdout: "", stderr: "" }
+}
+
+priv fn builtin_env(st: ShellState) -> CmdResult {
+    let keys: Vec<str> = []
+    for k in st.exported.items_view() {
+        if st.vars.contains(k) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let out = ""
+    for k in keys {
+        if st.vars.lookup(k) is .Some(v) {
+            out.push("$k=$v\n")
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn builtin_test(st: ShellState, args: Vec<str>, bracket: bool) -> CmdResult {
+    let expr: Vec<str> = []
+    for a in args {
+        expr.push(a.clone())
+    }
+    if bracket {
+        if expr.is_empty() || expr[expr.len() - 1] != "]" {
+            return CmdResult { exit_code: 2, stdout: "", stderr: "[: missing `]'\n" }
+        }
+        let _ = expr.pop() catch { NotFound {} => "" }
+    }
+    let ok = eval_test_expr(st, expr)
+    CmdResult { exit_code: if ok { 0 } else { 1 }, stdout: "", stderr: "" }
+}
+
+priv fn eval_test_expr(st: ShellState, expr: Vec<str>) -> bool {
+    if expr.is_empty() {
+        return false
+    }
+    if expr[0] == "!" && expr.len() >= 2 {
+        let rest: Vec<str> = []
+        for i in 1..expr.len() {
+            rest.push(expr[i].clone())
+        }
+        return !eval_test_expr(st, rest)
+    }
+    if expr.len() == 1 {
+        return !expr[0].is_empty()
+    }
+    if expr.len() == 2 {
+        let op = expr[0]
+        let val = expr[1]
+        if op == "-z" { return val.is_empty() }
+        if op == "-n" { return !val.is_empty() }
+        let abs = st.vfs.resolve(st.cwd, val)
+        if op == "-e" { return st.vfs.exists(abs) }
+        if op == "-f" { return st.vfs.is_file(abs) }
+        if op == "-d" { return st.vfs.is_dir(abs) }
+        return false
+    }
+    if expr.len() == 3 {
+        let lhs = expr[0]
+        let op = expr[1]
+        let rhs = expr[2]
+        if op == "=" || op == "==" { return lhs == rhs }
+        if op == "!=" { return lhs != rhs }
+        let a = parse_i64_or_zero(lhs)
+        let b = parse_i64_or_zero(rhs)
+        if op == "-eq" { return a == b }
+        if op == "-ne" { return a != b }
+        if op == "-lt" { return a < b }
+        if op == "-le" { return a <= b }
+        if op == "-gt" { return a > b }
+        if op == "-ge" { return a >= b }
+    }
+    false
+}
+
+priv fn builtin_exit(st: ShellState, args: Vec<str>) -> CmdResult {
+    let code = if args.is_empty() {
+        st.last_status
+    } else {
+        let parsed = parse_i64_or_zero(args[0])
+        (parsed % 256).to_i32()
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: "", should_exit: true }
+}
+
+priv fn split_lines_keep_newline(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            lines.push(slice_str(text, start, i + 1))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        lines.push(slice_str(text, start, n))
+    }
+    lines
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fallback
+    }
+}
+
+priv fn parse_i64_or_zero(s: str) -> i64 {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}

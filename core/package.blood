@@ -1,0 +1,5 @@
+Package {
+    name: "bloodkit"
+    version: "0.1.0"
+    caps: []
+}

@@ -1,0 +1,88 @@
+namespace bloodkit
+
+@derive(std.Json)
+pub struct FileEntry {
+    path: str
+    content: str
+}
+
+@derive(std.Json)
+pub struct EnvEntry {
+    key: str
+    value: str
+}
+
+@derive(std.Json)
+pub struct ChangeEntry {
+    path: str
+    deleted: bool = false
+    content: str = ""
+}
+
+@derive(std.Json)
+pub struct RunRequest {
+    script: str
+    stdin: str = ""
+    cwd: str = "/work"
+    files: Vec<FileEntry> = []
+    env: Vec<EnvEntry> = []
+}
+
+@derive(std.Json)
+pub struct RunResponse {
+    exit_code: i32
+    stdout: str
+    stderr: str
+    changes: Vec<ChangeEntry> = []
+}
+
+pub fn run_json(raw: str) -> str {
+    let req = try {
+        std.json.decode<RunRequest>(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            let err_resp = RunResponse {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: invalid JSON request\n"
+            }
+            return std.json.encode(err_resp)
+        }
+    }
+    let resp = run(req)
+    std.json.encode(resp)
+}
+
+pub fn run(req: RunRequest) -> RunResponse {
+    let st = ShellState.new(req.cwd, req.files, req.env)
+    let tokens = try {
+        tokenize(req.script)?
+    } catch {
+        LexError { message } => {
+            return RunResponse {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: syntax error: $message\n"
+            }
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            return RunResponse {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: $message\n"
+            }
+        }
+    }
+    let res = st.eval_program(prog, req.stdin)
+    let changes = st.vfs.diff_changes()
+    RunResponse {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        changes
+    }
+}

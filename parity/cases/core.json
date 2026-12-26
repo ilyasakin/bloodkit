@@ -1,0 +1,112 @@
+{
+  "suite": "core",
+  "files": {
+    "notes.txt": "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+    "src/a.txt": "hello world\nsecond line\n",
+    "src/b.txt": "one two three\n"
+  },
+  "cases": [
+    {
+      "name": "echo: basic args and single quotes",
+      "category": "shell",
+      "script": "echo 'hello   world' foo"
+    },
+    {
+      "name": "echo: -n and -e escapes",
+      "category": "builtins",
+      "script": "echo -n 'a'; echo -e '\\tb\\nc'"
+    },
+    {
+      "name": "quoting: double quote escapes",
+      "category": "shell",
+      "script": "echo \"a\\\"b\\\\c\""
+    },
+    {
+      "name": "vars: assignment, expansion, default, last status",
+      "category": "shell",
+      "script": "X=42; echo \"$X ${X} ${Y:-fallback}\"; false; echo $?"
+    },
+    {
+      "name": "vars: prefix env assignment scoped to single command",
+      "category": "shell",
+      "script": "FOO=bar env | head -n 0; FOO=temp printf '%s\\n' \"$FOO\"; echo \"after=$FOO\""
+    },
+    {
+      "name": "lists: && and || short-circuit",
+      "category": "shell",
+      "script": "true && echo ok1; false && echo bad; false || echo ok2; true || echo bad2"
+    },
+    {
+      "name": "pipeline: negation with !",
+      "category": "shell",
+      "script": "! false && echo flipped; ! true || echo flipped2"
+    },
+    {
+      "name": "pipeline: head | tail | wc -l",
+      "category": "pipeline",
+      "script": "head -n 4 notes.txt | tail -n 2 | wc -l"
+    },
+    {
+      "name": "redirect: write, append, read",
+      "category": "redirect",
+      "script": "echo line1 > out.txt && echo line2 >> out.txt && cat < out.txt"
+    },
+    {
+      "name": "redirect: stderr to file and 2>&1",
+      "category": "redirect",
+      "script": "cat nonexistent.txt 2> err.txt; echo \"rc=$?\""
+    },
+    {
+      "name": "cat: multiple files and stdin",
+      "category": "builtins",
+      "stdin": "from-stdin\n",
+      "script": "cat src/b.txt - src/a.txt"
+    },
+    {
+      "name": "cat: -n line numbering",
+      "category": "builtins",
+      "script": "cat -n src/a.txt"
+    },
+    {
+      "name": "vfs: mkdir -p, cd, pwd, ls",
+      "category": "vfs",
+      "script": "mkdir -p a/b/c && touch a/b/x.txt a/b/y.txt && ls a/b"
+    },
+    {
+      "name": "vfs: cp and mv into directory",
+      "category": "vfs",
+      "script": "mkdir dest && cp src/a.txt dest && mv src/b.txt dest/renamed.txt && ls dest"
+    },
+    {
+      "name": "vfs: rm -f missing and rm -rf dir",
+      "category": "vfs",
+      "script": "rm -f does-not-exist && rm -rf src && ls"
+    },
+    {
+      "name": "wc: -l, -w, -c on stdin",
+      "category": "builtins",
+      "stdin": "one two\nthree four five\n",
+      "script": "wc -l; printf 'a b c\\n' | wc -w; printf 'abcd' | wc -c"
+    },
+    {
+      "name": "test: file and numeric comparisons",
+      "category": "builtins",
+      "script": "[ -f notes.txt ] && echo isfile; [ -d src ] && echo isdir; test 10 -gt 2 && echo gt; [ ! -e missing ] && echo missing"
+    },
+    {
+      "name": "test: string comparisons",
+      "category": "builtins",
+      "script": "A=hi; [ -n \"$A\" ] && [ \"$A\" = hi ] && [ -z \"$B\" ] && echo match"
+    },
+    {
+      "name": "exit: early exit with status",
+      "category": "shell",
+      "script": "echo before; exit 7; echo after"
+    },
+    {
+      "name": "errors: unknown command exits 127",
+      "category": "shell",
+      "script": "definitely_not_a_cmd_xyz"
+    }
+  ]
+}

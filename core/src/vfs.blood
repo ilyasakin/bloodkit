@@ -1,0 +1,325 @@
+namespace bloodkit
+
+pub struct Vfs {
+    files: Map<str, str>
+    dirs: Set<str>
+    initial: Map<str, str>
+    root: str
+}
+
+pub enum VfsError {
+    NotFound { path: str }
+    IsDir { path: str }
+    NotDir { path: str }
+    AlreadyExists { path: str }
+    NotEmpty { path: str }
+}
+
+pub fn Vfs.new(root: str) -> Vfs {
+    let norm_root = normalize_path("/", root)
+    let dirs = Set.new<str>()
+    dirs.insert("/")
+    let parts = split_segments(norm_root)
+    let cur = ""
+    for seg in parts {
+        cur.push("/")
+        cur.push(seg)
+        dirs.insert(cur.clone())
+    }
+    Vfs {
+        files: Map.new<str, str>()
+        dirs: dirs
+        initial: Map.new<str, str>()
+        root: norm_root
+    }
+}
+
+pub fn Vfs.seed_file(mut v: Vfs, rel_or_abs: str, content: str) -> () {
+    let full = normalize_path(v.root, rel_or_abs)
+    v.ensure_parent_dirs(full)
+    v.files.insert(full.clone(), content.clone())
+    v.initial.insert(full, content.clone())
+}
+
+pub fn Vfs.ensure_parent_dirs(mut v: Vfs, abs_path: str) -> () {
+    let parts = split_segments(abs_path)
+    if parts.len() <= 1 {
+        return
+    }
+    let cur = ""
+    for i in 0..(parts.len() - 1) {
+        cur.push("/")
+        cur.push(parts[i])
+        v.dirs.insert(cur.clone())
+    }
+}
+
+pub fn Vfs.resolve(_v: Vfs, cwd: str, path: str) -> str {
+    normalize_path(cwd, path)
+}
+
+pub fn Vfs.exists(v: Vfs, abs_path: str) -> bool {
+    v.files.contains(abs_path) || v.dirs.contains(abs_path)
+}
+
+pub fn Vfs.is_file(v: Vfs, abs_path: str) -> bool {
+    v.files.contains(abs_path)
+}
+
+pub fn Vfs.is_dir(v: Vfs, abs_path: str) -> bool {
+    v.dirs.contains(abs_path)
+}
+
+pub fn Vfs.read_file(v: Vfs, abs_path: str) -> str fails { VfsError } {
+    if v.dirs.contains(abs_path) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let .Some(content) = v.files.lookup(abs_path) else {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    content
+}
+
+pub fn Vfs.write_file(mut v: Vfs, abs_path: str, content: str) -> () fails { VfsError } {
+    if v.dirs.contains(abs_path) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(abs_path)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    v.files.insert(abs_path.clone(), content.clone())
+}
+
+pub fn Vfs.append_file(mut v: Vfs, abs_path: str, chunk: str) -> () fails { VfsError } {
+    if v.dirs.contains(abs_path) {
+        fail VfsError.IsDir { path: abs_path.clone() }
+    }
+    let parent = parent_path(abs_path)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let cur = v.files.lookup(abs_path) ?? ""
+    let next = cur
+    next.push(chunk)
+    v.files.insert(abs_path.clone(), next)
+}
+
+pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsError } {
+    if v.files.contains(abs_path) {
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if v.dirs.contains(abs_path) {
+        if parents {
+            return
+        }
+        fail VfsError.AlreadyExists { path: abs_path.clone() }
+    }
+    if parents {
+        let parts = split_segments(abs_path)
+        let cur = ""
+        for seg in parts {
+            cur.push("/")
+            cur.push(seg)
+            if v.files.contains(cur) {
+                fail VfsError.NotDir { path: cur }
+            }
+            v.dirs.insert(cur.clone())
+        }
+        return
+    }
+    let parent = parent_path(abs_path)
+    if !v.dirs.contains(parent) {
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let _ = v.dirs.insert(abs_path.clone())
+}
+
+pub fn Vfs.remove(mut v: Vfs, abs_path: str, recursive: bool, force: bool) -> () fails { VfsError } {
+    if v.files.contains(abs_path) {
+        let _ = v.files.remove(abs_path)
+        return
+    }
+    if v.dirs.contains(abs_path) {
+        if !recursive {
+            fail VfsError.IsDir { path: abs_path.clone() }
+        }
+        let prefix = if abs_path == "/" { "/" } else { "${abs_path}/" }
+        let files_to_rm: Vec<str> = []
+        for k in v.files.keys_view() {
+            if k.starts_with(prefix) {
+                files_to_rm.push(k.clone())
+            }
+        }
+        for k in files_to_rm {
+            let _ = v.files.remove(k)
+        }
+        let dirs_to_rm: Vec<str> = []
+        for d in v.dirs.items_view() {
+            if d == abs_path || d.starts_with(prefix) {
+                if d != "/" {
+                    dirs_to_rm.push(d.clone())
+                }
+            }
+        }
+        for d in dirs_to_rm {
+            let _ = v.dirs.remove(d)
+        }
+        return
+    }
+    if force {
+        return
+    }
+    fail VfsError.NotFound { path: abs_path.clone() }
+}
+
+pub fn Vfs.list_dir(v: Vfs, abs_path: str, include_hidden: bool) -> Vec<str> fails { VfsError } {
+    if !v.dirs.contains(abs_path) {
+        if v.files.contains(abs_path) {
+            fail VfsError.NotDir { path: abs_path.clone() }
+        }
+        fail VfsError.NotFound { path: abs_path.clone() }
+    }
+    let prefix = if abs_path == "/" { "/" } else { "${abs_path}/" }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) {
+            let rest = slice_str(k, prefix.len(), k.len())
+            if !rest.contains("/") && !rest.is_empty() {
+                if include_hidden || !rest.starts_with(".") {
+                    if seen.insert(rest.clone()) {
+                        out.push(rest)
+                    }
+                }
+            }
+        }
+    }
+    for d in v.dirs.items_view() {
+        if d.starts_with(prefix) {
+            let rest = slice_str(d, prefix.len(), d.len())
+            if !rest.contains("/") && !rest.is_empty() {
+                if include_hidden || !rest.starts_with(".") {
+                    if seen.insert(rest.clone()) {
+                        out.push(rest)
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Vfs.diff_changes(v: Vfs) -> Vec<ChangeEntry> {
+    let prefix = if v.root == "/" { "/" } else { "${v.root}/" }
+    let keys: Vec<str> = []
+    let seen = Set.new<str>()
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    for k in v.initial.keys_view() {
+        if k.starts_with(prefix) && seen.insert(k.clone()) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+    let changes: Vec<ChangeEntry> = []
+    for k in keys {
+        let rel = slice_str(k, prefix.len(), k.len())
+        let now = v.files.lookup(k)
+        let before = v.initial.lookup(k)
+        match (before, now) {
+            (.None, .Some(c)) => {
+                changes.push(ChangeEntry { path: rel, deleted: false, content: c })
+            }
+            (.Some(old), .Some(c)) => {
+                if old != c {
+                    changes.push(ChangeEntry { path: rel, deleted: false, content: c })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: rel, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    changes
+}
+
+pub fn normalize_path(cwd: str, input: str) -> str {
+    let combined = if input.starts_with("/") {
+        input.clone()
+    } else if cwd == "/" {
+        "/${input}"
+    } else {
+        "${cwd}/${input}"
+    }
+    let raw_segs = split_segments(combined)
+    let stack: Vec<str> = []
+    for seg in raw_segs {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !stack.is_empty() {
+                let _ = stack.pop() catch { NotFound {} => "" }
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.is_empty() {
+        return "/"
+    }
+    let out = ""
+    for seg in stack {
+        out.push("/")
+        out.push(seg)
+    }
+    out
+}
+
+pub fn parent_path(abs_path: str) -> str {
+    let parts = split_segments(abs_path)
+    if parts.len() <= 1 {
+        return "/"
+    }
+    let out = ""
+    for i in 0..(parts.len() - 1) {
+        out.push("/")
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn base_name(abs_path: str) -> str {
+    let parts = split_segments(abs_path)
+    if parts.is_empty() {
+        return "/"
+    }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn split_segments(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = p.split("/")
+    for seg in parts {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+pub fn slice_str(s: str, start: u64, end: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0 })
+    let lo = if start > s.len() { s.len() } else { start }
+    let hi = if end > s.len() { s.len() } else { end }
+    for i in lo..hi {
+        b.push_byte(s.byte(i))
+    }
+    b.to_str() ?? ""
+}

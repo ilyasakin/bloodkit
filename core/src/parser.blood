@@ -1,0 +1,208 @@
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub enum ListOp {
+    Seq
+    And
+    Or
+}
+
+pub enum RedirKind {
+    Out { target: Word }
+    Append { target: Word }
+    In { target: Word }
+    ErrOut { target: Word }
+    ErrAppend { target: Word }
+    ErrToOut
+}
+
+pub struct SimpleCommand {
+    words: Vec<Word>
+    redirs: Vec<RedirKind>
+}
+
+pub struct Pipeline {
+    negated: bool
+    commands: Vec<SimpleCommand>
+}
+
+pub struct ListNode {
+    op: ListOp
+    pipeline: Pipeline
+}
+
+pub struct Program {
+    items: Vec<ListNode>
+}
+
+pub struct ParseError {
+    message: str
+}
+
+struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+pub fn parse(tokens: Vec<Token>) -> Program fails { ParseError } {
+    let p = Parser { tokens: tokens.clone(), pos: 0 }
+    p.parse_program()?
+}
+
+priv fn Parser.peek_is_eof(p: Parser) -> bool {
+    if p.pos >= p.tokens.len() {
+        return true
+    }
+    p.tokens[p.pos] is Token.Eof
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) -> () {
+    while p.pos < p.tokens.len() {
+        if p.tokens[p.pos] is Token.Newline {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.parse_program(mut p: Parser) -> Program fails { ParseError } {
+    let items: Vec<ListNode> = []
+    p.skip_newlines()
+    if p.peek_is_eof() {
+        return Program { items }
+    }
+    let first = p.parse_pipeline()?
+    items.push(ListNode { op: ListOp.Seq, pipeline: first })
+    while !p.peek_is_eof() {
+        let tok = p.tokens[p.pos].clone()
+        match tok {
+            Token.Semi | Token.Newline => {
+                p.pos += 1
+                p.skip_newlines()
+                if p.peek_is_eof() {
+                    break
+                }
+                let next_pl = p.parse_pipeline()?
+                items.push(ListNode { op: ListOp.Seq, pipeline: next_pl })
+            }
+            Token.AndIf => {
+                p.pos += 1
+                p.skip_newlines()
+                if p.peek_is_eof() {
+                    fail ParseError { message: "syntax error near unexpected token `&&'" }
+                }
+                let next_pl = p.parse_pipeline()?
+                items.push(ListNode { op: ListOp.And, pipeline: next_pl })
+            }
+            Token.OrIf => {
+                p.pos += 1
+                p.skip_newlines()
+                if p.peek_is_eof() {
+                    fail ParseError { message: "syntax error near unexpected token `||'" }
+                }
+                let next_pl = p.parse_pipeline()?
+                items.push(ListNode { op: ListOp.Or, pipeline: next_pl })
+            }
+            Token.Eof => break
+            _ => {
+                fail ParseError { message: "unexpected token in list" }
+            }
+        }
+    }
+    Program { items }
+}
+
+priv fn Parser.parse_pipeline(mut p: Parser) -> Pipeline fails { ParseError } {
+    let negated = false
+    if p.pos < p.tokens.len() {
+        if p.tokens[p.pos] is Token.Word { word } {
+            if is_plain_bang(word) {
+                negated = true
+                p.pos += 1
+            }
+        }
+    }
+    let commands: Vec<SimpleCommand> = []
+    let first = p.parse_simple_command()?
+    commands.push(first)
+    while p.pos < p.tokens.len() && p.tokens[p.pos] is Token.Pipe {
+        p.pos += 1
+        p.skip_newlines()
+        let cmd = p.parse_simple_command()?
+        commands.push(cmd)
+    }
+    Pipeline { negated, commands }
+}
+
+priv fn Parser.parse_simple_command(mut p: Parser) -> SimpleCommand fails { ParseError } {
+    let words: Vec<Word> = []
+    let redirs: Vec<RedirKind> = []
+    while p.pos < p.tokens.len() {
+        let tok = p.tokens[p.pos].clone()
+        match tok {
+            Token.Word { word } => {
+                words.push(word)
+                p.pos += 1
+            }
+            Token.RedirOut => {
+                p.pos += 1
+                let target = p.expect_word(">")?
+                redirs.push(RedirKind.Out { target })
+            }
+            Token.RedirAppend => {
+                p.pos += 1
+                let target = p.expect_word(">>")?
+                redirs.push(RedirKind.Append { target })
+            }
+            Token.RedirIn => {
+                p.pos += 1
+                let target = p.expect_word("<")?
+                redirs.push(RedirKind.In { target })
+            }
+            Token.RedirErrOut => {
+                p.pos += 1
+                let target = p.expect_word("2>")?
+                redirs.push(RedirKind.ErrOut { target })
+            }
+            Token.RedirErrAppend => {
+                p.pos += 1
+                let target = p.expect_word("2>>")?
+                redirs.push(RedirKind.ErrAppend { target })
+            }
+            Token.RedirErrToOut => {
+                p.pos += 1
+                redirs.push(RedirKind.ErrToOut)
+            }
+            _ => break
+        }
+    }
+    if words.is_empty() && redirs.is_empty() {
+        fail ParseError { message: "syntax error: expected command" }
+    }
+    SimpleCommand { words, redirs }
+}
+
+priv fn Parser.expect_word(mut p: Parser, op: str) -> Word fails { ParseError } {
+    if p.pos >= p.tokens.len() {
+        fail ParseError { message: "syntax error near `$op'" }
+    }
+    let tok = p.tokens[p.pos].clone()
+    match tok {
+        Token.Word { word } => {
+            p.pos += 1
+            word
+        }
+        _ => fail ParseError { message: "syntax error near `$op'" }
+    }
+}
+
+priv fn is_plain_bang(w: Word) -> bool {
+    if w.parts.len() != 1 {
+        return false
+    }
+    match w.parts[0] {
+        WordPart.Literal { text, quoted } => !quoted && text == "!"
+        _ => false
+    }
+}
