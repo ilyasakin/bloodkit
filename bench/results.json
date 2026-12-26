@@ -1,8 +1,8 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "system": {
     "date": "2026-12-26",
-    "timestamp": "2026-12-26T03:38:12.640Z",
+    "timestamp": "2026-12-26T04:52:14.486Z",
     "os": "macOS 27.2.1 (arm64)",
     "platform": "darwin",
     "arch": "arm64",
@@ -11,9 +11,27 @@
     "memoryGiB": 36,
     "nodeVersion": "v24.24.0",
     "bloodVersion": "blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)",
+    "bloodkitVersion": "1.0.0",
     "bashPath": "/opt/homebrew/bin/bash",
     "bashVersion": "GNU bash, version 5.3.20(1)-release (aarch64-apple-darwin27.0.0)",
-    "bashkitPath": null
+    "competitors": {
+      "justBash": {
+        "version": "3.6.5",
+        "license": "Apache-2.0",
+        "path": "/tmp/bloodkit-bench-deps/node_modules/just-bash"
+      },
+      "bashkitNapi": {
+        "version": "0.25.0",
+        "license": "MIT",
+        "path": "/tmp/bloodkit-bench-deps/node_modules/@everruns/bashkit"
+      },
+      "bashkitWasm": {
+        "version": "0.25.0",
+        "license": "MIT",
+        "path": "/tmp/bloodkit-bench-deps/node_modules/@everruns/bashkit-wasm"
+      },
+      "bashkitCli": null
+    }
   },
   "config": {
     "coldRuns": 20,
@@ -26,6 +44,7 @@
         "rawBytes": 1314533,
         "gzipBytes": 765495,
         "brotliBytes": 599833,
+        "brotliQuality": 11,
         "rawHuman": "1.25 MiB",
         "gzipHuman": "747.6 KiB",
         "brotliHuman": "585.8 KiB"
@@ -34,6 +53,7 @@
         "rawBytes": 1587868,
         "gzipBytes": 593073,
         "brotliBytes": 437699,
+        "brotliQuality": 11,
         "rawHuman": "1.51 MiB",
         "gzipHuman": "579.2 KiB",
         "brotliHuman": "427.4 KiB"
@@ -42,136 +62,324 @@
         "rawBytes": 1314910,
         "gzipBytes": 773012,
         "brotliBytes": 605507,
+        "brotliQuality": 11,
         "rawHuman": "1.25 MiB",
         "gzipHuman": "754.9 KiB",
         "brotliHuman": "591.3 KiB"
       }
     },
     "wasmImports": 0,
-    "wasmExports": 12
+    "wasmExports": 12,
+    "competitors": {
+      "justBash": {
+        "version": "3.6.5",
+        "browserBundle": {
+          "rawBytes": 1314287,
+          "gzipBytes": 371596,
+          "brotliBytes": 302495,
+          "brotliQuality": 11,
+          "rawHuman": "1.25 MiB",
+          "gzipHuman": "362.9 KiB",
+          "brotliHuman": "295.4 KiB"
+        },
+        "nodeBundle": {
+          "rawBytes": 554074,
+          "gzipBytes": 148988,
+          "brotliBytes": 121326,
+          "brotliQuality": 11,
+          "rawHuman": "541.1 KiB",
+          "gzipHuman": "145.5 KiB",
+          "brotliHuman": "118.5 KiB"
+        },
+        "packageDiskBytes": 22310150,
+        "packageDiskHuman": "21.28 MiB"
+      },
+      "bashkitWasm": {
+        "version": "0.25.0",
+        "wasmBinary": {
+          "rawBytes": 7896439,
+          "gzipBytes": 3143686,
+          "brotliBytes": 2535837,
+          "brotliQuality": 9,
+          "rawHuman": "7.53 MiB",
+          "gzipHuman": "3.00 MiB",
+          "brotliHuman": "2.42 MiB"
+        },
+        "jsGlue": {
+          "rawBytes": 71478,
+          "gzipBytes": 9809,
+          "brotliBytes": 8433,
+          "brotliQuality": 11,
+          "rawHuman": "69.8 KiB",
+          "gzipHuman": "9.6 KiB",
+          "brotliHuman": "8.2 KiB"
+        },
+        "wasmImports": 75,
+        "wasmExports": 84,
+        "packageDiskBytes": 21956101,
+        "packageDiskHuman": "20.94 MiB"
+      },
+      "bashkitNapi": {
+        "version": "0.25.0",
+        "platformAddonName": "bashkit.darwin-arm64.node",
+        "platformAddonBytes": 41933280,
+        "platformAddonHuman": "39.99 MiB",
+        "packageDiskBytes": 240486368,
+        "packageDiskHuman": "229.35 MiB"
+      }
+    }
   },
   "coldStart": {
     "bloodkitWasmColdCompileAndRun": {
       "runs": 5,
-      "minMs": 13.438,
-      "medianMs": 13.701,
-      "meanMs": 15.555,
-      "p95Ms": 21.104,
-      "maxMs": 21.104
+      "minMs": 14.101,
+      "medianMs": 14.989,
+      "meanMs": 14.813,
+      "p95Ms": 15.262,
+      "maxMs": 15.262
     },
     "bloodkitWasmInstantiateAndRun": {
       "runs": 20,
       "minMs": 0.072,
-      "medianMs": 0.079,
-      "meanMs": 0.154,
-      "p95Ms": 0.615,
-      "maxMs": 0.626
+      "medianMs": 0.162,
+      "meanMs": 0.251,
+      "p95Ms": 0.305,
+      "maxMs": 1.821
     },
     "bloodkitNativeJsonStdio": {
       "runs": 20,
-      "minMs": 2.076,
-      "medianMs": 2.371,
-      "meanMs": 2.478,
-      "p95Ms": 3.166,
-      "maxMs": 3.192
+      "minMs": 2.25,
+      "medianMs": 2.791,
+      "meanMs": 2.861,
+      "p95Ms": 3.452,
+      "maxMs": 3.75
     },
     "bloodkitNativeCli": {
       "runs": 20,
-      "minMs": 2.303,
-      "medianMs": 2.676,
-      "meanMs": 2.937,
-      "p95Ms": 3.816,
-      "maxMs": 5.428
+      "minMs": 2.434,
+      "medianMs": 3.012,
+      "meanMs": 3.12,
+      "p95Ms": 4.425,
+      "maxMs": 5.209
     },
+    "justBashColdImportAndRun": {
+      "runs": 5,
+      "minMs": 85.522,
+      "medianMs": 88.73,
+      "meanMs": 88.883,
+      "p95Ms": 92.049,
+      "maxMs": 92.049
+    },
+    "justBashFreshInstance": {
+      "runs": 20,
+      "minMs": 1.139,
+      "medianMs": 1.687,
+      "meanMs": 1.779,
+      "p95Ms": 2.482,
+      "maxMs": 3.126
+    },
+    "bashkitNapiColdImportAndRun": {
+      "runs": 5,
+      "minMs": 7.819,
+      "medianMs": 8.388,
+      "meanMs": 16.446,
+      "p95Ms": 46.801,
+      "maxMs": 46.801
+    },
+    "bashkitNapiFreshInstance": {
+      "runs": 20,
+      "minMs": 0.088,
+      "medianMs": 0.107,
+      "meanMs": 0.128,
+      "p95Ms": 0.236,
+      "maxMs": 0.3
+    },
+    "bashkitWasmColdInitAndRun": {
+      "runs": 5,
+      "minMs": 42.637,
+      "medianMs": 43.797,
+      "meanMs": 44.149,
+      "p95Ms": 47.539,
+      "maxMs": 47.539
+    },
+    "bashkitWasmFreshInstance": {
+      "runs": 20,
+      "minMs": 0.092,
+      "medianMs": 0.176,
+      "meanMs": 0.234,
+      "p95Ms": 0.351,
+      "maxMs": 1.099
+    },
+    "bashkitCli": null,
     "systemBashCli": {
       "runs": 20,
-      "minMs": 6.181,
-      "medianMs": 7.136,
-      "meanMs": 7.251,
-      "p95Ms": 8.301,
-      "maxMs": 9.891
-    },
-    "bashkitCli": null
+      "minMs": 6.197,
+      "medianMs": 7.469,
+      "meanMs": 8.386,
+      "p95Ms": 14.388,
+      "maxMs": 15.443
+    }
   },
   "warmLatency": {
+    "bloodkitWasmSession": {
+      "runs": 100,
+      "minMs": 0.015,
+      "medianMs": 0.018,
+      "meanMs": 0.027,
+      "p95Ms": 0.064,
+      "maxMs": 0.137
+    },
     "bloodkitWasmInProcess": {
       "runs": 100,
       "minMs": 0.019,
-      "medianMs": 0.025,
-      "meanMs": 0.059,
-      "p95Ms": 0.09,
-      "maxMs": 2.046
+      "medianMs": 0.02,
+      "meanMs": 0.025,
+      "p95Ms": 0.054,
+      "maxMs": 0.107
     },
     "bloodkitNativeSessionNdjson": {
       "runs": 100,
-      "minMs": 0.016,
-      "medianMs": 0.02,
-      "meanMs": 0.023,
-      "p95Ms": 0.044,
-      "maxMs": 0.121
+      "minMs": 0.02,
+      "medianMs": 0.046,
+      "meanMs": 0.053,
+      "p95Ms": 0.104,
+      "maxMs": 0.148
     },
     "bloodkitNativeJsonStdio": {
       "runs": 100,
-      "minMs": 1.944,
-      "medianMs": 2.737,
-      "meanMs": 2.908,
-      "p95Ms": 4.215,
-      "maxMs": 4.985
+      "minMs": 2.27,
+      "medianMs": 3.155,
+      "meanMs": 3.218,
+      "p95Ms": 4.364,
+      "maxMs": 5.671
+    },
+    "justBashInProcess": {
+      "runs": 100,
+      "minMs": 0.493,
+      "medianMs": 0.629,
+      "meanMs": 0.699,
+      "p95Ms": 1.156,
+      "maxMs": 2.215
+    },
+    "bashkitNapiInProcess": {
+      "runs": 100,
+      "minMs": 0.011,
+      "medianMs": 0.012,
+      "meanMs": 0.013,
+      "p95Ms": 0.017,
+      "maxMs": 0.039
+    },
+    "bashkitWasmInProcess": {
+      "runs": 100,
+      "minMs": 0.03,
+      "medianMs": 0.052,
+      "meanMs": 0.071,
+      "p95Ms": 0.136,
+      "maxMs": 1.006
     },
     "systemBashCli": {
       "runs": 100,
-      "minMs": 5.907,
-      "medianMs": 7.29,
-      "meanMs": 7.686,
-      "p95Ms": 10.913,
-      "maxMs": 15.515
+      "minMs": 6.397,
+      "medianMs": 7.139,
+      "meanMs": 7.327,
+      "p95Ms": 8.549,
+      "maxMs": 11.056
     }
   },
   "agentLoop": {
     "commandsCount": 100,
-    "bloodkitWasm": {
+    "bloodkitNativeSessionNdjson": {
       "commands": 100,
-      "totalMs": 27.69,
-      "opsPerSec": 3611.2,
+      "totalMs": 8.43,
+      "opsPerSec": 11862.2
+    },
+    "bloodkitWasmSession": {
+      "commands": 100,
+      "totalMs": 19.77,
+      "opsPerSec": 5057.4,
+      "wasmLinearMemoryBeforeBytes": 1114112,
+      "wasmLinearMemoryAfterBytes": 1507328
+    },
+    "bloodkitWasmStateless": {
+      "commands": 100,
+      "totalMs": 13.79,
+      "opsPerSec": 7253.9,
       "wasmLinearMemoryBeforeBytes": 1114112,
       "wasmLinearMemoryAfterBytes": 1441792
     },
-    "bloodkitNativeSessionNdjson": {
-      "commands": 100,
-      "totalMs": 10.93,
-      "opsPerSec": 9145.1
-    },
     "bloodkitNativeJsonStdio": {
       "commands": 100,
-      "totalMs": 344.46,
-      "opsPerSec": 290.3
+      "totalMs": 285.22,
+      "opsPerSec": 350.6
+    },
+    "justBash": {
+      "version": "3.6.5",
+      "commands": 100,
+      "totalMs": 150.26,
+      "opsPerSec": 665.5
+    },
+    "bashkitNapi": {
+      "version": "0.25.0",
+      "commands": 100,
+      "totalMs": 39.19,
+      "opsPerSec": 2551.4
+    },
+    "bashkitWasm": {
+      "version": "0.25.0",
+      "commands": 100,
+      "asyncFallbacks": 10,
+      "totalMs": 83,
+      "opsPerSec": 1204.8
     },
     "systemBash": {
       "commands": 100,
-      "totalMs": 1585.88,
-      "opsPerSec": 63.1
+      "totalMs": 1409.77,
+      "opsPerSec": 70.9
     }
   },
   "memory": {
     "bloodkitNativeJsonStdioPeakRss": {
-      "bytes": 2834432,
-      "mib": 2.7
+      "bytes": 2850816,
+      "mib": 2.72
     },
     "bloodkitNativeCliPeakRss": {
-      "bytes": 2965504,
-      "mib": 2.83
+      "bytes": 2981888,
+      "mib": 2.84
     },
     "systemBashCliPeakRss": {
-      "bytes": 6897664,
-      "mib": 6.58
+      "bytes": 6914048,
+      "mib": 6.59
+    },
+    "bashkitCliPeakRss": null,
+    "nodeBaselinePeakRss": {
+      "bytes": 44433408,
+      "mib": 42.38
+    },
+    "bloodkitWasmNodePeakRss": {
+      "bytes": 59506688,
+      "mib": 56.75
+    },
+    "justBashNodePeakRss": {
+      "bytes": 85278720,
+      "mib": 81.33
+    },
+    "bashkitNapiNodePeakRss": {
+      "bytes": 59162624,
+      "mib": 56.42
+    },
+    "bashkitWasmNodePeakRss": {
+      "bytes": 89178112,
+      "mib": 85.05
     },
     "bloodkitWasm": {
       "linearMemoryInitialBytes": 1114112,
       "linearMemoryAfterCommandBytes": 1441792,
-      "linearMemoryAfter100CmdLoopBytes": 1441792,
-      "linearMemoryAfter100CmdLoopMiB": 1.38,
-      "nodeHeapUsedDeltaKiB": 85.3,
-      "nodeProcessRssMiB": 174.14
+      "linearMemoryAfter100CmdSessionBytes": 1507328,
+      "linearMemoryAfter100CmdSessionMiB": 1.44,
+      "linearMemoryAfter100CmdStatelessBytes": 1441792,
+      "linearMemoryAfter100CmdStatelessMiB": 1.38,
+      "nodeHeapUsedDeltaKiB": 85.1,
+      "nodeProcessRssMiB": 306.13
     }
   }
 }

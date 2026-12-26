@@ -148,52 +148,97 @@ Run the C ABI smoke test:
 ./sdk/c/test.sh
 ```
 
-## Benchmarks
+## Head-to-Head Benchmarks
 
-Reproduce locally after `./scripts/build.sh --release`:
+Reproduce locally after `./scripts/build.sh --release --emit-c`:
 
 ```sh
+# Optional: install competitor packages in an isolated temp folder outside the repo
+mkdir -p /tmp/bloodkit-bench-deps && (cd /tmp/bloodkit-bench-deps && npm init -y && npm install just-bash @everruns/bashkit @everruns/bashkit-wasm)
+
+# Run the full head-to-head suite and refresh bench/results.json
 node bench/run.mjs
 ```
 
-_Measured on 2026-12-26 · Apple M3 Pro (11 cores, 36 GiB RAM) · macOS 27.2.1 (arm64) · Node v24.24.0 · `blood 0.0.23` (`--release --opt z --lto full`). Raw machine-readable results are stored in [`bench/results.json`](bench/results.json)._
+_Measured on 2026-12-26 · Apple M3 Pro (11 cores, 36 GiB RAM) · macOS 27.2.1 (arm64) · Node v24.24.0 · `blood 0.0.23` (`--release --opt z --lto full`)._
+_Verified engines: `bloodkit v1.0.0` · `just-bash@3.6.5` (Apache-2.0) · `@everruns/bashkit@0.25.0` (MIT, native Rust NAPI-RS) · `@everruns/bashkit-wasm@0.25.0` (MIT, Rust `wasm-bindgen`) · `GNU bash 5.3.20`. Raw JSON results live in [`bench/results.json`](bench/results.json) (see [`bench/README.md`](bench/README.md) for methodology; every command in every engine asserts exit code `0` and verified outputs)._
 
-### Binary Footprint
+### 1. 100-Command AI Agent Edit Loop (`find`, `grep`, `sed -i`, `awk`, `jq`, `sort|uniq`, `diff -u`)
 
-| Artifact | Raw | Gzip (-9) | Brotli (q11) | Host Imports |
-|---|---:|---:|---:|---:|
-| `dist/bloodkit` | 1.25 MiB | 747.6 KiB | 585.8 KiB | — |
-| `dist/bloodkit.wasm` | 1.51 MiB | 579.2 KiB | 427.4 KiB | **0** (12 exports) |
-| `dist/libbloodkit.dylib` | 1.25 MiB | 754.9 KiB | 591.3 KiB | — |
+10 cycles of 10 identical coding-agent commands over the exact same 8-file workspace (`src/`, `config/app.json`, `data/metrics.csv`, `logs/app.log`):
 
-### Cold Start & Warm Single-Command Latency
-
-| Runtime | Cold Start Median | Cold Start p95 | Warm Median (100 runs) | Warm p95 |
-|---|---:|---:|---:|---:|
-| **bloodkit Wasm** (fresh sandbox instance) | **0.079 ms** | **0.615 ms** | **0.025 ms** | **0.090 ms** |
-| **bloodkit Wasm** (uncached compile + 1st run) | 13.7 ms | 21.1 ms | — | — |
-| **bloodkit Native** (`--session-ndjson`) | 2.37 ms | 3.17 ms | **0.020 ms** | **0.044 ms** |
-| **bloodkit Native** (`--json-stdio`) | 2.37 ms | 3.17 ms | 2.74 ms | 4.21 ms |
-| **bloodkit Native** (`-c`) | 2.68 ms | 3.82 ms | — | — |
-| System `bash -c` | 7.14 ms | 8.30 ms | 7.29 ms | 10.9 ms |
-
-### 100-Command AI Agent Edit Loop (`find`, `grep`, `sed -i`, `awk`, `jq`, `sort|uniq`, `diff -u`)
-
-| Runtime | Total (100 cmds) | Throughput | Speedup vs System `bash` |
+| Engine | Total (100 cmds) | Throughput | Speedup vs System `bash` |
 |---|---:|---:|---:|
-| **bloodkit Wasm** (in-memory VFS) | **27.7 ms** | **3,611.2 ops/s** | **57.27×** |
-| **bloodkit Native** (`--session-ndjson`) | **10.9 ms** | **9,145.1 ops/s** | **145.09×** |
-| **bloodkit Native** (`--json-stdio`, process/cmd) | 344.5 ms | 290.3 ops/s | 4.60× |
-| System `bash` (disk temp workspace) | 1,585.9 ms | 63.1 ops/s | 1.00× |
+| **bloodkit Native** (`--session-ndjson`) | **8.43 ms** | **11,862.2 ops/s** | **167.23×** |
+| **bloodkit Wasm** (stateless `run_json`, 0 imports) | **13.8 ms** | **7,253.9 ops/s** | **102.23×** |
+| **bloodkit Wasm** (`WasmBloodkitSession`, 0 imports) | **19.8 ms** | **5,057.4 ops/s** | **71.31×** |
+| `@everruns/bashkit@0.25.0` (Native Rust NAPI-RS) | 39.2 ms | 2,551.4 ops/s | 35.97× |
+| `@everruns/bashkit-wasm@0.25.0` (Rust Wasm) | 83.0 ms | 1,204.8 ops/s | 16.99× |
+| `just-bash@3.6.5` (TypeScript / Node) | 150.3 ms | 665.5 ops/s | 9.38× |
+| **bloodkit Native** (`--json-stdio`, process/cmd) | 285.2 ms | 350.6 ops/s | 4.94× |
+| System `GNU bash 5.3.20` (disk temp workspace) | 1,409.8 ms | 70.9 ops/s | 1.00× |
 
-### Peak Memory Footprint
+### 2. Cold Start & Warm Single-Command Latency
+
+| Engine | Fresh Sandbox / Spawn Median | Cold Load + 1st Run (Fresh Isolate) | Warm Median (100 runs) | Warm p95 |
+|---|---:|---:|---:|---:|
+| **bloodkit Wasm** (`WasmBloodkitSession`, 0 imports) | **0.162 ms** | **15.0 ms** | **0.018 ms** | **0.064 ms** |
+| **bloodkit Wasm** (stateless `run_json`) | **0.162 ms** | **15.0 ms** | 0.020 ms | 0.054 ms |
+| **bloodkit Native** (`--session-ndjson`) | 2.79 ms | 2.79 ms | 0.046 ms | 0.104 ms |
+| **bloodkit Native** (`--json-stdio`, process/cmd) | 2.79 ms | 2.79 ms | 3.15 ms | 4.36 ms |
+| `@everruns/bashkit@0.25.0` (Native Rust NAPI-RS) | **0.107 ms** | **8.39 ms** | **0.012 ms** | **0.017 ms** |
+| `@everruns/bashkit-wasm@0.25.0` (Rust Wasm) | 0.176 ms | 43.8 ms | 0.052 ms | 0.136 ms |
+| `just-bash@3.6.5` (TypeScript / Node) | 1.69 ms | 88.7 ms | 0.629 ms | 1.16 ms |
+| System `GNU bash -c` | 7.47 ms | 7.47 ms | 7.14 ms | 8.55 ms |
+
+### 3. Artifact & Bundle Footprint
+
+| Artifact / Runtime | Raw | Gzip (-9) | Brotli | Wasm Host Imports |
+|---|---:|---:|---:|---:|
+| **bloodkit** `dist/bloodkit` (Native CLI) | **1.25 MiB** | 747.6 KiB | 585.8 KiB | — |
+| **bloodkit** `dist/bloodkit.wasm` | **1.51 MiB** | 579.2 KiB | **427.4 KiB** | **0** (12 exports) |
+| **bloodkit** `dist/libbloodkit.dylib` (C ABI) | **1.25 MiB** | 754.9 KiB | 591.3 KiB | — |
+| `just-bash@3.6.5` browser bundle (`pkg: 21.28 MiB`) | 1.25 MiB | 362.9 KiB | **295.4 KiB** | JS runtime (no Wasm) |
+| `@everruns/bashkit-wasm@0.25.0` `.wasm` (`pkg: 20.94 MiB`) | 7.53 MiB | 3.00 MiB | 2.42 MiB | 75 (84 exports, JS-only) |
+| `@everruns/bashkit@0.25.0` `darwin-arm64.node` (`pkg: 229.35 MiB`) | 39.99 MiB | — | — | Native NAPI-RS addon |
+
+### 4. Peak Memory Footprint
 
 | Target | Metric | Value |
 |---|---|---:|
-| **bloodkit Native** (`--json-stdio`) | Peak RSS | **2.70 MiB** |
-| **bloodkit Native** (`-c`) | Peak RSS | **2.83 MiB** |
-| **bloodkit Wasm** (after 100-cmd loop) | Wasm Linear Memory | **1.38 MiB** (`1,441,792 B`) |
-| System `bash -c` | Peak RSS | 6.58 MiB |
+| **bloodkit Native** (`--json-stdio`, standalone) | Peak RSS | **2.72 MiB** |
+| **bloodkit Native** (`-c`, standalone) | Peak RSS | **2.84 MiB** |
+| **bloodkit Wasm** (after 100-cmd session loop) | Wasm Linear Memory | **1.44 MiB** (`1,507,328 B`) |
+| System `GNU bash -c` (standalone) | Peak RSS | 6.59 MiB |
+| Node.js `v24.24.0` empty process (baseline) | Peak RSS | 42.38 MiB |
+| `@everruns/bashkit@0.25.0` inside Node.js (fresh isolate) | Peak RSS | 56.42 MiB |
+| **bloodkit Wasm** inside Node.js (fresh isolate) | Peak RSS | 56.75 MiB |
+| `just-bash@3.6.5` inside Node.js (fresh isolate) | Peak RSS | 81.33 MiB |
+| `@everruns/bashkit-wasm@0.25.0` inside Node.js (fresh isolate) | Peak RSS | 85.05 MiB |
+
+## Feature Comparison (`bloodkit` vs `just-bash` vs `bashkit` vs Docker + GNU Bash)
+
+| Dimension | `bloodkit v1.0.0` | `just-bash@3.6.5` (Vercel Labs) | `bashkit@0.25.0` (Everruns) | Docker + GNU Bash |
+|---|---|---|---|---|
+| **Language & License** | Pure Blood (`caps: []`) | TypeScript (Apache-2.0) | Rust (MIT) | C / Linux container (GPL-3.0) |
+| **Syscall / Capability Isolation** | **Compile-time `caps: []` proof** (`0` Wasm host imports; core cannot link host I/O) | Host JS/V8 realm (no VM isolation; scoped `DefenseInDepthBox` hardening) | Rust in-process sandbox (no `fork`/`exec`; Wasm build has 75 `wasm-bindgen` JS imports) | OS kernel namespaces, cgroups, seccomp/AppArmor |
+| **Native Binary** | **1.25 MiB** standalone CLI (`dist/bloodkit`) | Node.js CLI wrapper (`just-bash`) | Rust CLI (`bashkit-cli`) / `39.99 MiB` NAPI-RS addon | Full container image (~50–100+ MiB) |
+| **Zero-Import Browser Wasm** | **Yes** — `1.51 MiB` (`427.4 KiB` brotli), **`0` imports** (browsers, Node, Wasmtime, Wasmer, Edge) | Pure JS browser bundle (`1.25 MiB` / `295.4 KiB` brotli; Node-only extras disabled) | `7.53 MiB` (`2.42 MiB` brotli), **75 imports** (`wasm-bindgen` JS hosts only; no Wasmtime/Wasmer) | No |
+| **C ABI & Multi-Language Embedding** | **Yes** — C ABI cdylib (`libbloodkit.{dylib,so}` + `bloodkit.h` for C/C++/Rust/Go/Python) + zero-dep JS/TS SDK | JavaScript / TypeScript only | Rust crate, PyO3 Python, NAPI-RS JS/TS, Browser Wasm | Docker Engine API / CLI |
+| **GNU Bookworm Differential Parity** | **371/371 (100.0%)** across 9 suites + **4,000+ seeded fuzz** runs + byte-identical `Native === Wasm` | Broad compatibility suite (minor GNU divergences e.g. `grep -rn` paths, `uniq -c` padding; no `patch`) | POSIX 1003.1-2024 + extensive Rust test suite | Reference GNU oracle itself |
+| **Built-in Tools** | ~80 shell/text/VFS/data tools (`grep`, `sed`, `awk`, `jq`, `patch`, `find`, `diff`, `date`, `sha256sum`, `mktemp`, `sort`, `uniq`, `xargs`, `comm`, `paste`, `xxd`, `od`, `tree`, `stat`, …) | 60+ tools (`grep`, `rg`, `sed`, `awk`, `jq`, `yq`, `xan`, `tar`, `gzip`, `curl`, optional Node `python3`/`js-exec`/`sqlite3`; no `patch`) | **200+ tools** (`grep`, `sed`, `awk`, `jq`, `yq`, `patch`, `tar`, `curl`/`wget`, optional Monty/CPython, ZapCode TS, Turso SQLite, Git, `vi`/`less`) | Full Linux distro userspace & package manager |
+| **Binary-Safe VFS & Symlinks** | In-memory binary-safe VFS + virtual symlinks (`ln -s`, `readlink`, `realpath`) | `InMemoryFs`, `OverlayFs`, `ReadWriteFs`, `MountableFs` + symlinks & hard links | `InMemoryFs`, `OverlayFs`, `MountableFs`, `LazyFs`, `RealFs` + symlinks | Full POSIX filesystem / overlay2 |
+| **GuardFS / Policy / Resource Limits** | `SandboxLimits` (steps/loops/depth/regex/output/VFS) + `GuardPolicy` read-only paths & command allow/deny lists + `SecureMap` HashDoS protection | `normal`/`hardened` execution limits + URL/HTTP allowlists + `DefenseInDepthBox` | Command/loop/memory/timeout/parser-fuel caps + URL allowlists + pre-exec script analysis | cgroups, seccomp, read-only mounts, network namespaces |
+| **Persistent Sessions & ChangeSet Diffs** | **Persistent `Session`** (`cwd`, env, vars, functions, arrays, VFS) + per-command & cumulative structured **ChangeSet diffs** | Shared VFS across `exec()` calls (shell state resets per call; no built-in per-call ChangeSet diff) | Persistent shell & VFS state + full binary snapshot / diff / checkout APIs | Stateful container (`docker diff` externally) |
+| **Cold Start (Fresh Sandbox)** | **0.162 ms** Wasm / 2.79 ms Native (`15.0 ms` uncached Wasm compile) | 1.69 ms fresh `Bash` (`88.7 ms` cold `import`) | **0.107 ms** NAPI-RS / 0.176 ms Wasm (`8.39 ms` / `43.8 ms` cold load) | ~100–500 ms container start (`7.47 ms` bare host `bash`) |
+| **100-Cmd Agent Edit Loop** | **8.43 ms** Native / **19.8 ms** Wasm Session (`13.8 ms` Wasm stateless) | 150.3 ms | 39.2 ms NAPI-RS / 83.0 ms Wasm | 1,409.8 ms (bare host `bash` on disk) |
+
+### Where Each Tool Shines
+
+- **Choose `bloodkit`** when you want **compile-time proven zero host syscalls (`caps: []`, `0` Wasm host imports)**, the **fastest 100-command agent edit loop** in both Native (`8.43 ms`) and Wasm (`19.8 ms`), a **tiny `427.4 KiB` brotli Wasm / `1.25 MiB` native footprint**, **100% verified GNU Bookworm differential parity** with byte-identical `Native === Wasm` determinism, built-in **per-command ChangeSet diffs**, or polyglot embedding via a **C ABI**.
+- **Choose `just-bash`** when you are deep in the **TypeScript / Vercel AI SDK** ecosystem (`bash-tool`, `@vercel/sandbox`-compatible API), need **AST transform plugins**, custom TypeScript commands via `defineCommand`, optional Node-side `python3` / `js-exec` / `sqlite3`, or the smallest pure-JS brotli browser bundle (`295.4 KiB`).
+- **Choose `bashkit`** when you want a **Rust-native crate** with **200+ built-ins** (including allowlisted `curl`/`wget`, `yq`, `tar`, Git, interactive `vi` terminal, and embedded Python/TS/SQLite runtimes), live `LazyFs`/`RealFs` mounts, official PyO3 Python / AI SDK adapters, or the lowest single-command NAPI-RS micro-latency (`0.012 ms`).
+- **Choose Docker + GNU Bash** when agents must run **arbitrary untrusted native binaries**, compilers, language package managers (`pip`, `npm`, `cargo`), or full Linux kernel features.
 
 ## GNU Bookworm Differential Parity
 
