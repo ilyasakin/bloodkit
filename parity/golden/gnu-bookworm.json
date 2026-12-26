@@ -3,14 +3,221 @@
   "versions": {
     "bash": "GNU bash, version 5.2.15(1)-release (aarch64-unknown-linux-gnu)",
     "coreutils": "cat (GNU coreutils) 9.1",
-    "sed": "sed (GNU sed) 4.9",
+    "diff": "diff (GNU diffutils) 3.8",
+    "find": "find (GNU findutils) 4.9.0",
     "grep": "grep (GNU grep) 3.8",
+    "sed": "sed (GNU sed) 4.9",
     "awk": "GNU Awk 5.2.1, API 3.2, PMA Avon 8-g1, (GNU MPFR 4.2.0, GNU MP 6.2.1)",
     "jq": "jq-1.6"
   },
   "results": [
     {
+      "name": "agent: find + grep -l + sed -i codebase refactor",
+      "suite": "agent-loops",
+      "category": "refactor",
+      "exit_code": 0,
+      "stdout": "updated:repo/src/client.rs\nupdated:repo/src/main.rs\nrepo/src/client.rs:3:    let fallback = \"new.api.prod\";\nrepo/src/main.rs:3:    let host = \"new.api.prod\";\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "repo/src/client.rs",
+          "deleted": false,
+          "content": "// FIXME: retry logic\nfn connect(h: &str) {\n    let fallback = \"new.api.prod\";\n    send(h, fallback);\n}\n"
+        },
+        {
+          "path": "repo/src/main.rs",
+          "deleted": false,
+          "content": "// TODO: add timeout\nfn main() {\n    let host = \"new.api.prod\";\n    connect(host);\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: log analysis top errors pipeline",
+      "suite": "agent-loops",
+      "category": "analytics",
+      "exit_code": 0,
+      "stdout": "      3 auth:token_expired\n      2 db:conn_refused\n      1 net:timeout\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: JSON config mutation with jq and verification",
+      "suite": "agent-loops",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "production retries=5 cache=true\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "config/settings.json",
+          "deleted": false,
+          "content": "{\n  \"env\": \"production\",\n  \"retries\": 5,\n  \"features\": {\n    \"cache\": true,\n    \"metrics\": true\n  },\n  \"deps\": [\n    {\n      \"name\": \"core\",\n      \"ver\": \"1.2\"\n    },\n    {\n      \"name\": \"cli\",\n      \"ver\": \"0.9\"\n    },\n    {\n      \"name\": \"wasm\",\n      \"ver\": \"1.0\"\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: shell function traversing files and aggregating stats",
+      "suite": "agent-loops",
+      "category": "analysis",
+      "exit_code": 0,
+      "stdout": "files=3 lines=12\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: diff -u verifying patch before and after",
+      "suite": "agent-loops",
+      "category": "verify",
+      "exit_code": 0,
+      "stdout": "changed_rc=1\n@@ -1,5 +1,5 @@\n // TODO: add timeout\n fn main() {\n-    let host = \"old.api.local\";\n+    let host = \"v2.api.prod\";\n     connect(host);\n }\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "repo/src/main.rs",
+          "deleted": false,
+          "content": "// TODO: add timeout\nfn main() {\n    let host = \"v2.api.prod\";\n    connect(host);\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: CSV ETL filter, sort by latency, and tee report",
+      "suite": "agent-loops",
+      "category": "analytics",
+      "exit_code": 0,
+      "stdout": "4\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "out/slow.csv",
+          "deleted": false,
+          "content": "ingest,520,err\nbilling,450,err\ncheckout,310,ok\nauth,120,ok\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: batch generate modules with for + heredoc + grep check",
+      "suite": "agent-loops",
+      "category": "codegen",
+      "exit_code": 0,
+      "stdout": "gen/auth.txt:2:status=ready\ngen/cache.txt:2:status=ready\ngen/queue.txt:2:status=ready\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "gen/auth.txt",
+          "deleted": false,
+          "content": "module=auth\nstatus=ready\n"
+        },
+        {
+          "path": "gen/cache.txt",
+          "deleted": false,
+          "content": "module=cache\nstatus=ready\n"
+        },
+        {
+          "path": "gen/queue.txt",
+          "deleted": false,
+          "content": "module=queue\nstatus=ready\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: dependency audit jq + while read + case classification",
+      "suite": "agent-loops",
+      "category": "audit",
+      "exit_code": 0,
+      "stdout": "stable:core@1.2\npre-1.0:cli@0.9\nstable:wasm@1.0\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: collect TODO/FIXME annotations formatted via sed",
+      "suite": "agent-loops",
+      "category": "audit",
+      "exit_code": 0,
+      "stdout": "[repo/src/client.rs:1] FIXME: retry logic\n[repo/src/main.rs:1] TODO: add timeout\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: safe backup, conditional patch, and rollback on failure",
+      "suite": "agent-loops",
+      "category": "verify",
+      "exit_code": 0,
+      "stdout": "rolled_back\n1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: multi-file report via brace redirect and awk totals",
+      "suite": "agent-loops",
+      "category": "reporting",
+      "exit_code": 0,
+      "stdout": "=== SUMMARY ===\ncount=5 sum=1485\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "report.txt",
+          "deleted": false,
+          "content": "=== SUMMARY ===\ncount=5 sum=1485\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: env file parser skipping comments with parameter expansion",
+      "suite": "agent-loops",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "app_name=bloodkit\napp_port=9000\napp_mode=sandbox\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "agent: normalize tags and diff against allowlist via comm",
+      "suite": "agent-loops",
+      "category": "analytics",
+      "exit_code": 0,
+      "stdout": "allowed:\nalpha\nbeta\ngamma\nextra:\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "allow.txt",
+          "deleted": false,
+          "content": "alpha\nbeta\ngamma\n"
+        },
+        {
+          "path": "norm.txt",
+          "deleted": false,
+          "content": "alpha\nbeta\ndelta\nepsilon\ngamma\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: base64 artifact encode/decode roundtrip via xargs",
+      "suite": "agent-loops",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "alpha -> YWxwaGE= -> alpha\nbeta -> YmV0YQ== -> beta\ngamma -> Z2FtbWE= -> gamma\ntag:alpha\ntag:beta\ntag:gamma\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "artifacts/tags.txt",
+          "deleted": false,
+          "content": "tag:alpha\ntag:beta\ntag:gamma\n"
+        }
+      ]
+    },
+    {
+      "name": "agent: strict mode set -euo pipefail CI validation script",
+      "suite": "agent-loops",
+      "category": "verify",
+      "exit_code": 0,
+      "stdout": "verified files=3 errors=6\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
       "name": "echo: basic args and single quotes",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "hello   world foo\n",
       "stderr": "",
@@ -18,6 +225,8 @@
     },
     {
       "name": "echo: -n and -e escapes",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "a\tb\nc\n",
       "stderr": "",
@@ -25,6 +234,8 @@
     },
     {
       "name": "quoting: double quote escapes",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "a\"b\\c\n",
       "stderr": "",
@@ -32,6 +243,8 @@
     },
     {
       "name": "vars: assignment, expansion, default, last status",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "42 42 fallback\n1\n",
       "stderr": "",
@@ -39,6 +252,8 @@
     },
     {
       "name": "vars: prefix env assignment scoped to single command",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "\nafter=\n",
       "stderr": "",
@@ -46,6 +261,8 @@
     },
     {
       "name": "lists: && and || short-circuit",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "ok1\nok2\n",
       "stderr": "",
@@ -53,6 +270,8 @@
     },
     {
       "name": "pipeline: negation with !",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 0,
       "stdout": "flipped\nflipped2\n",
       "stderr": "",
@@ -60,6 +279,8 @@
     },
     {
       "name": "pipeline: head | tail | wc -l",
+      "suite": "core",
+      "category": "pipeline",
       "exit_code": 0,
       "stdout": "2\n",
       "stderr": "",
@@ -67,6 +288,8 @@
     },
     {
       "name": "redirect: write, append, read",
+      "suite": "core",
+      "category": "redirect",
       "exit_code": 0,
       "stdout": "line1\nline2\n",
       "stderr": "",
@@ -80,6 +303,8 @@
     },
     {
       "name": "redirect: stderr to file and 2>&1",
+      "suite": "core",
+      "category": "redirect",
       "exit_code": 0,
       "stdout": "rc=1\n",
       "stderr": "",
@@ -93,6 +318,8 @@
     },
     {
       "name": "cat: multiple files and stdin",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "one two three\nfrom-stdin\nhello world\nsecond line\n",
       "stderr": "",
@@ -100,6 +327,8 @@
     },
     {
       "name": "cat: -n line numbering",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "     1\thello world\n     2\tsecond line\n",
       "stderr": "",
@@ -107,6 +336,8 @@
     },
     {
       "name": "vfs: mkdir -p, cd, pwd, ls",
+      "suite": "core",
+      "category": "vfs",
       "exit_code": 0,
       "stdout": "c\nx.txt\ny.txt\n",
       "stderr": "",
@@ -125,6 +356,8 @@
     },
     {
       "name": "vfs: cp and mv into directory",
+      "suite": "core",
+      "category": "vfs",
       "exit_code": 0,
       "stdout": "a.txt\nrenamed.txt\n",
       "stderr": "",
@@ -148,6 +381,8 @@
     },
     {
       "name": "vfs: rm -f missing and rm -rf dir",
+      "suite": "core",
+      "category": "vfs",
       "exit_code": 0,
       "stdout": "notes.txt\n",
       "stderr": "",
@@ -166,6 +401,8 @@
     },
     {
       "name": "wc: -l, -w, -c on stdin",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "2\n3\n4\n",
       "stderr": "",
@@ -173,6 +410,8 @@
     },
     {
       "name": "test: file and numeric comparisons",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "isfile\nisdir\ngt\nmissing\n",
       "stderr": "",
@@ -180,6 +419,8 @@
     },
     {
       "name": "test: string comparisons",
+      "suite": "core",
+      "category": "builtins",
       "exit_code": 0,
       "stdout": "match\n",
       "stderr": "",
@@ -187,6 +428,8 @@
     },
     {
       "name": "exit: early exit with status",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 7,
       "stdout": "before\n",
       "stderr": "",
@@ -194,10 +437,1376 @@
     },
     {
       "name": "errors: unknown command exits 127",
+      "suite": "core",
+      "category": "shell",
       "exit_code": 127,
       "stdout": "",
       "stderr": "bash: line 1: definitely_not_a_cmd_xyz: command not found\n",
       "changes": []
+    },
+    {
+      "name": "core: cd and pwd relative navigation",
+      "suite": "core",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "/work\n/work/src\n/work\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "core: export, unset, and empty var",
+      "suite": "core",
+      "category": "shell",
+      "exit_code": 0,
+      "stdout": "1:val\n2:\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "core: comments, colon noop, and multiline script",
+      "suite": "core",
+      "category": "shell",
+      "exit_code": 0,
+      "stdout": "first\nsecond\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "core: printf basic strings and integers",
+      "suite": "core",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "count=42\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "core: multi-stage pipeline with stdin and exit code",
+      "suite": "core",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "l2\nl3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: arithmetic precedence, parens, and modulo",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "14 20 3 2 32\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: arithmetic ternary and comparisons",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "100 1 1 1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: arithmetic bitwise operators",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "2 7 5 16 8\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: arithmetic assignments and pre/post inc/dec",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "8 8\n8 9\n10 10\n9 9\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: arithmetic hex, octal, and negative numbers",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "24 -15 -5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: (( ... )) command exit status",
+      "suite": "expansions",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "zero\nfour\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: nested command substitution $(...)",
+      "suite": "expansions",
+      "category": "cmdsub",
+      "exit_code": 0,
+      "stdout": "inner:deep\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: command substitution strips trailing newlines",
+      "suite": "expansions",
+      "category": "cmdsub",
+      "exit_code": 0,
+      "stdout": "[hi]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: backtick command substitution",
+      "suite": "expansions",
+      "category": "cmdsub",
+      "exit_code": 0,
+      "stdout": "words=3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: ${var:-def} vs ${var-def}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "d1|d2|d3|\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: ${var:=def} assigns when unset or empty",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "init\nA=init\ninit\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: ${var:+alt} and ${var+alt}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "alt1|||alt4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: ${#var} string length",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "8 0 0\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: prefix strip ${var#p} and ${var##p}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "usr/local/bin/bloodkit\nbloodkit\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: suffix strip ${var%p} and ${var%%p}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "archive.tar\narchive\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: pattern replace ${var/a/b} and ${var//a/b}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "bonana\nbonono\nbnn\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: anchored replace ${var/#p/r} and ${var/%p/r}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "HEAD_bar_foo\nfoo_bar_TAIL\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: substring slicing ${var:off:len}",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "cdefghij\ncdef\nhij\nbcdefgh\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: case conversion ^ ^^ , ,,",
+      "suite": "expansions",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "Hello World\nHELLO WORLD\nhELLO World\nhello world\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: indexed array init, index, length, append",
+      "suite": "expansions",
+      "category": "arrays",
+      "exit_code": 0,
+      "stdout": "len=3 idx1=beta\nlen=5 all=alpha BETA gamma delta epsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: quoted \"${arr[@]}\" preserves whitespace",
+      "suite": "expansions",
+      "category": "arrays",
+      "exit_code": 0,
+      "stdout": "<one two>\n<three>\n<four  five>\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: array indices ${!arr[@]}",
+      "suite": "expansions",
+      "category": "arrays",
+      "exit_code": 0,
+      "stdout": "0 1 2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: brace expansion comma list with affix",
+      "suite": "expansions",
+      "category": "braces",
+      "exit_code": 0,
+      "stdout": "pre_a_post pre_b_post pre_c_post\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: brace expansion numeric and char ranges",
+      "suite": "expansions",
+      "category": "braces",
+      "exit_code": 0,
+      "stdout": "1 2 3 4 5\n1 3 5 7 9\na b c d e\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: cartesian brace expansion",
+      "suite": "expansions",
+      "category": "braces",
+      "exit_code": 0,
+      "stdout": "x1 x2 y1 y2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: glob * matches sorted filenames",
+      "suite": "expansions",
+      "category": "glob",
+      "exit_code": 0,
+      "stdout": "a.txt b.txt c.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: glob ? matches single character",
+      "suite": "expansions",
+      "category": "glob",
+      "exit_code": 0,
+      "stdout": "file1.log file2.log\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: glob character class [ab] and negation [!a]",
+      "suite": "expansions",
+      "category": "glob",
+      "exit_code": 0,
+      "stdout": "a.txt b.txt\nb.txt c.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: unmatched glob stays literal and quoted glob does not expand",
+      "suite": "expansions",
+      "category": "glob",
+      "exit_code": 0,
+      "stdout": "*.nomatch\n*.txt\n*.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: ANSI-C quoting $'...'",
+      "suite": "expansions",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "line1\tcol2\nline2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: \"$@\" preserves empty and spaced arguments",
+      "suite": "expansions",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "n=3\n[a b]\n[]\n[c]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expansions: IFS word splitting on unquoted variable",
+      "suite": "expansions",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "color=red\ncolor=green\ncolor=blue\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: if/elif/else/fi branching",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "zero\nsmall\nlarge\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: nested if with pipeline condition",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "matched\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: for loop word list and empty list",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "red,green,blue,\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: C-style for loop",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "15\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: while loop with counter",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "w=1\nw=2\nw=3\nw=4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: until loop",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "u=3\nu=2\nu=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: break and continue in loops",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "1\n3\n4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: nested loop break 2",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "1x\n1y\n1z\n2x\n2y\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: case statement patterns and alternation",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "doc:foo.txt\ndoc:bar.md\nscript:baz.sh\nother:other\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: case with character class and ?",
+      "suite": "shell",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "lower-digit:a1\nlower-digit:b2\nany-digit:Z9\nnone:xy\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: function declaration, args, and return code",
+      "suite": "shell",
+      "category": "functions",
+      "exit_code": 0,
+      "stdout": "argc=2 a1=hello a2=world\nrc=3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: function keyword syntax and local scoping",
+      "suite": "shell",
+      "category": "functions",
+      "exit_code": 0,
+      "stdout": "in=inner\nout=outer\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: function positional args beyond $9 and shift",
+      "suite": "shell",
+      "category": "functions",
+      "exit_code": 0,
+      "stdout": "1=a 10=j count=11\nafter=c count=9\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: recursive function factorial",
+      "suite": "shell",
+      "category": "functions",
+      "exit_code": 0,
+      "stdout": "720\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: subshell isolates variables and cwd",
+      "suite": "shell",
+      "category": "subshell",
+      "exit_code": 0,
+      "stdout": "sub:child:/work/sub\nparent:parent:/work\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: subshell exit status propagation",
+      "suite": "shell",
+      "category": "subshell",
+      "exit_code": 0,
+      "stdout": "inside\nrc=42\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: brace group shares state and redirects output",
+      "suite": "shell",
+      "category": "subshell",
+      "exit_code": 0,
+      "stdout": "X=after\none\ntwo\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "grouped.txt",
+          "deleted": false,
+          "content": "one\ntwo\n"
+        }
+      ]
+    },
+    {
+      "name": "shell: [[ ]] glob matching and negation",
+      "suite": "shell",
+      "category": "conditionals",
+      "exit_code": 0,
+      "stdout": "glob-ok\nneq-ok\nnonempty-ok\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: [[ ]] regex matching with =~",
+      "suite": "shell",
+      "category": "conditionals",
+      "exit_code": 0,
+      "stdout": "regex-ok\nregex-miss\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: [[ ]] numeric and string ordering",
+      "suite": "shell",
+      "category": "conditionals",
+      "exit_code": 0,
+      "stdout": "num-ok\nlt-ok\ngt-ok\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: [ ] compound -a, -o, -s, and grouping",
+      "suite": "shell",
+      "category": "conditionals",
+      "exit_code": 0,
+      "stdout": "size-ok\ngroup-ok\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: read -r preserves backslashes",
+      "suite": "shell",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "a\\nb\\tc\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: while read -r loop from file",
+      "suite": "shell",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "1:alpha\n2:beta\n3:gamma\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: read -r with custom IFS",
+      "suite": "shell",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "host=localhost\nport=8080\nmode=prod\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: set -e exits on unhandled failure",
+      "suite": "shell",
+      "category": "options",
+      "exit_code": 1,
+      "stdout": "step1\nrecovered\nstep2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: set -o pipefail propagates failing stage",
+      "suite": "shell",
+      "category": "options",
+      "exit_code": 0,
+      "stdout": "default=0\npipefail=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: set -- replaces positional parameters",
+      "suite": "shell",
+      "category": "options",
+      "exit_code": 0,
+      "stdout": "count=3\n[one]\n[two three]\n[four]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: eval constructs and executes command",
+      "suite": "shell",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "hello_eval\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: source and dot execute file in current shell",
+      "suite": "shell",
+      "category": "builtins",
+      "exit_code": 0,
+      "stdout": "Hello, world!\nHello, bloodkit!\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: unquoted heredoc expands variables and commands",
+      "suite": "shell",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "hello bloodkit\nsum=5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: single-quoted heredoc suppresses expansion",
+      "suite": "shell",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "literal $NAME $((1+1))\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: <<-EOF heredoc strips leading tabs",
+      "suite": "shell",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "indented1\nindented2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: here-string <<< literal and expanded",
+      "suite": "shell",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "3\nplain text\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "shell: redirections 2>&1, &>, and /dev/null",
+      "suite": "shell",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "out1\nerr1\nout2\nerr2\nrc=1\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "combined.txt",
+          "deleted": false,
+          "content": "out1\nerr1\n"
+        },
+        {
+          "path": "combined2.txt",
+          "deleted": false,
+          "content": "out2\nerr2\n"
+        }
+      ]
+    },
+    {
+      "name": "shell: compound redirect on for loop",
+      "suite": "shell",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "item:a\nitem:b\nitem:c\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "items.txt",
+          "deleted": false,
+          "content": "item:a\nitem:b\nitem:c\n"
+        }
+      ]
+    },
+    {
+      "name": "shell: pipeline into while read loop",
+      "suite": "shell",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "val=20\nval=40\nval=60\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: basic match and exit codes 0 and 1",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2026-01-01 ERROR timeout db\n2026-01-01 ERROR conn reset\nrc1=0\nrc2=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -i case-insensitive and -n line numbers",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "1:2026-01-01 INFO boot ok\n4:2026-01-01 info retry ok\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -v invert match and -c count",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "4\n2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -E extended regex alternation and quantifiers",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2026-01-01 WARN disk 80%\n2026-01-01 ERROR timeout db\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -F fixed string treats metacharacters literally",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "a.b\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -w whole word and -o only matching",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "cat\nthe cat sat\n---\nINFO\nWARN\nERROR\nERROR\nDEBUG\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -l files with matches across multiple files",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "dir/a.txt\ndir/b.txt\ndir/c.md\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -r recursive with sorted output",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "dir/a.txt:1:alpha needle one\ndir/b.txt:2:delta needle two\ndir/c.md:1:markdown needle three\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -r with --include glob filter",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "dir/a.txt:alpha needle one\ndir/b.txt:delta needle two\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -m max count",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2026-01-01 ERROR timeout db\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: -A, -B, -C context lines",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2026-01-01 WARN disk 80%\n2026-01-01 ERROR timeout db\n---\n2026-01-01 ERROR conn reset\n2026-01-01 DEBUG trace end\n---\n2026-01-01 info retry ok\n2026-01-01 ERROR conn reset\n2026-01-01 DEBUG trace end\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "grep: multiple -e patterns",
+      "suite": "text",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2026-01-01 WARN disk 80%\n2026-01-01 DEBUG trace end\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: basic s/// and s///g substitution",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "baz bar foo\nbaz bar baz\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: custom delimiter and & whole match",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "[/usr/bin]/app\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: -E capture group backreference \\1",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alice (eng): 30\nbob (ops): 25\ncarol (eng): 35\ndave (sales): 25\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: -n quiet with p and line ranges",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "2026-01-01 WARN disk 80%\n2026-01-01 ERROR timeout db\n2026-01-01 info retry ok\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: d delete by line number and regex address",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "2026-01-01 WARN disk 80%\n2026-01-01 ERROR timeout db\n2026-01-01 info retry ok\n2026-01-01 ERROR conn reset\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: multiple -e expressions",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "hi bloodkit\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: y/// character transliteration",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "XYZ123\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sed: -i in-place edit updates VFS file",
+      "suite": "text",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha FOUND one\nbeta\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "dir/a.txt",
+          "deleted": false,
+          "content": "alpha FOUND one\nbeta\n"
+        }
+      ]
+    },
+    {
+      "name": "awk: -F separator, $1/$NF, and NR",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "1:alice->eng\n2:bob->ops\n3:carol->eng\n4:dave->sales\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: BEGIN, END, and numeric aggregation",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "n=4 sum=115\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: -v variable and conditional filter",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "alice 30\ncarol 35\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: regex pattern matching",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "timeout db\nconn reset\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: associative array frequency count",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "eng 2\nops 1\nsales 1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: printf formatting",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "alice  030\nbob    025\ncarol  035\ndave   025\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "awk: gsub, split, tolower, and length",
+      "suite": "text",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "Foo_Bar_Baz 3 bar 11\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: -r raw field extraction and length",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "bloodkit\n3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: .[] with select and map",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"grep\",\"sed\"]\n[120,95,210]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: keys and object/array construction",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"items\",\"project\",\"tags\",\"version\"]\n{\"name\":\"bloodkit\",\"ntags\":3}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: sort_by and reverse",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"sed\",\"grep\",\"awk\"]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: group_by and length",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[{\"ok\":false,\"count\":1},{\"ok\":true,\"count\":2}]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: to_entries and from_entries",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\"b\":20,\"a\":10}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: alternative // and if/then/else/end",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\"missing\":\"fallback\",\"v\":\"new\"}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: -s slurp and -S sort keys",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"a\",\"b\",\"c\"]\n{\"a\":2,\"m\":3,\"z\":1}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "jq: pretty-print 2-space default formatting",
+      "suite": "text",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sort: basic lexicographic and -r reverse",
+      "suite": "text",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "alpha\nbeta\ndelta\n---\ndelta\nbeta\nalpha\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sort: -n numeric and -u unique",
+      "suite": "text",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "1\n2\n2\n10\n20\n30\n---\n1\n2\n10\n20\n30\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "sort: -t delimiter and -k field key",
+      "suite": "text",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "bob,25,ops\ndave,25,sales\nalice,30,eng\ncarol,35,eng\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "uniq: -c counts, -d duplicates, -u uniques",
+      "suite": "text",
+      "category": "uniq",
+      "exit_code": 0,
+      "stdout": "      2 apple\n      1 banana\n      1 Banana\n      3 cherry\n      1 date\n---\napple\ncherry\n---\nbanana\nBanana\ndate\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "uniq: -i case-insensitive deduplication",
+      "suite": "text",
+      "category": "uniq",
+      "exit_code": 0,
+      "stdout": "apple\nbanana\ncherry\ndate\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "cut: -d delimiter, -f fields, and -s suppress",
+      "suite": "text",
+      "category": "cut",
+      "exit_code": 0,
+      "stdout": "alice,eng\nbob,ops\ncarol,eng\ndave,sales\n---\nb\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "cut: -c character ranges",
+      "suite": "text",
+      "category": "cut",
+      "exit_code": 0,
+      "stdout": "abcf\n1236\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "tr: translate ranges and POSIX classes",
+      "suite": "text",
+      "category": "tr",
+      "exit_code": 0,
+      "stdout": "HELLO WORLD 123\nABCXYZ\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "tr: -d delete, -s squeeze, and -c complement",
+      "suite": "text",
+      "category": "tr",
+      "exit_code": 0,
+      "stdout": "abc\na b\t\tc\n123\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "text: rev and paste (-d and -s)",
+      "suite": "text",
+      "category": "text",
+      "exit_code": 0,
+      "stdout": "olleh\ndlrow\n---\na:1\nb:2\nc:3\n---\na,b,c\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "text: nl and fold (-w and -s)",
+      "suite": "text",
+      "category": "text",
+      "exit_code": 0,
+      "stdout": "     1\talpha\n     2\tbeta\n     3\tdelta\n---\none two \nthree \nfour five\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "text: comm set operations",
+      "suite": "text",
+      "category": "text",
+      "exit_code": 0,
+      "stdout": "beta\ndelta\n---\nalpha\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "l.s",
+          "deleted": false,
+          "content": "alpha\nbeta\ndelta\n"
+        },
+        {
+          "path": "r.s",
+          "deleted": false,
+          "content": "beta\ndelta\ngamma\n"
+        }
+      ]
+    },
+    {
+      "name": "diff: -q status and diff -u hunks",
+      "suite": "text",
+      "category": "diff",
+      "exit_code": 0,
+      "stdout": "same=0\ndiff=1\n@@ -1,4 +1,5 @@\n line1\n-line2\n+line2-edited\n line3\n line4\n+line5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "find: -name and -type f|d sorted",
+      "suite": "vfs",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "tree/a.txt\ntree/sub/b.txt\ntree/sub/deep/d.txt\n---\ntree\ntree/sub\ntree/sub/deep\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "find: -maxdepth and -not -name",
+      "suite": "vfs",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "tree/a.txt\ntree/sub/b.txt\ntree/sub/c.log\n---\ntree/a.txt\ntree/sub/b.txt\ntree/sub/deep/d.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "find: -path glob filter",
+      "suite": "vfs",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "tree/sub/b.txt\ntree/sub/c.log\ntree/sub/deep/d.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "find: -exec runs command per file",
+      "suite": "vfs",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "1 tree/sub/b.txt\n2 tree/a.txt\n3 tree/sub/deep/d.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "xargs: default echo and -n batching",
+      "suite": "vfs",
+      "category": "xargs",
+      "exit_code": 0,
+      "stdout": "a b c d e\n1 2\n3 4\n5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "xargs: -I placeholder and -r skip empty",
+      "suite": "vfs",
+      "category": "xargs",
+      "exit_code": 0,
+      "stdout": "item=foo\nitem=bar\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "tee: write and -a append preserving stdout",
+      "suite": "vfs",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "hello\nworld\nhello\nworld\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "out.txt",
+          "deleted": false,
+          "content": "hello\nworld\n"
+        }
+      ]
+    },
+    {
+      "name": "seq: basic, step, -s separator, and -w zero-pad",
+      "suite": "vfs",
+      "category": "misc",
+      "exit_code": 0,
+      "stdout": "1\n2\n3\n4\n---\n2,4,6,8\n---\n08\n09\n10\n11\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "path: basename with suffix and dirname",
+      "suite": "vfs",
+      "category": "path",
+      "exit_code": 0,
+      "stdout": "file.tar\nc\n/a/b\n.\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "path: realpath resolves relative segments",
+      "suite": "vfs",
+      "category": "path",
+      "exit_code": 0,
+      "stdout": "/work/tree/a.txt\n/work/tree/a.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "stat: -c %s and %F on file and directory",
+      "suite": "vfs",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "11 regular file\ndirectory\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "ls: -a, -1, -r, and -R",
+      "suite": "vfs",
+      "category": "ls",
+      "exit_code": 0,
+      "stdout": ".\n..\n.secret\nvisible.txt\n---\nsub\na.txt\n---\ntree:\na.txt\nsub\n\ntree/sub:\nb.txt\nc.log\ndeep\n\ntree/sub/deep:\nd.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "cat: -n, -b, and -s squeeze blank lines",
+      "suite": "vfs",
+      "category": "cat",
+      "exit_code": 0,
+      "stdout": "     1\tfirst\n\n\n     2\tsecond\n\n     3\tthird\n---\nfirst\n\nsecond\n\nthird\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "head and tail: -n +2 and multiple file headers",
+      "suite": "vfs",
+      "category": "head-tail",
+      "exit_code": 0,
+      "stdout": "three\nfour\nfive\n---\n==> five.txt <==\none\n\n==> two.txt <==\nalpha\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "wc: -l, -w, -c across multiple files with total",
+      "suite": "vfs",
+      "category": "wc",
+      "exit_code": 0,
+      "stdout": " 5 five.txt\n 2 two.txt\n 7 total\n 5 five.txt\n 2 two.txt\n 7 total\n24 five.txt\n11 two.txt\n35 total\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "vfs: cp -r directory tree",
+      "suite": "vfs",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "copied_sub/b.txt\ncopied_sub/c.log\ncopied_sub/deep/d.txt\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "copied_sub/b.txt",
+          "deleted": false,
+          "content": "hello\n"
+        },
+        {
+          "path": "copied_sub/c.log",
+          "deleted": false,
+          "content": "log entry\n"
+        },
+        {
+          "path": "copied_sub/deep/d.txt",
+          "deleted": false,
+          "content": "deep1\ndeep2\ndeep3\n"
+        }
+      ]
+    },
+    {
+      "name": "vfs: mv directory and rm -rf",
+      "suite": "vfs",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "ok\ngone\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "base64: encode and -d decode roundtrip",
+      "suite": "vfs",
+      "category": "misc",
+      "exit_code": 0,
+      "stdout": "Ymxvb2RraXQgdjAuNSE=\nbloodkit v0.5!\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "printf: width, zero-pad, precision, and format reuse",
+      "suite": "vfs",
+      "category": "misc",
+      "exit_code": 0,
+      "stdout": "a      0007 ff\nb      0042 10\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "expr: arithmetic, length, substr, and comparison",
+      "suite": "vfs",
+      "category": "misc",
+      "exit_code": 0,
+      "stdout": "42\n8\nblood\n1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "tac: reverse line order",
+      "suite": "vfs",
+      "category": "misc",
+      "exit_code": 0,
+      "stdout": "five\nfour\nthree\ntwo\none\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "vfs: mkdir -p idempotent and touch creates empty files",
+      "suite": "vfs",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "0\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "p/q/r/empty.txt",
+          "deleted": false,
+          "content": ""
+        }
+      ]
     }
   ]
 }

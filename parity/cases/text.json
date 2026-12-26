@@ -1,0 +1,268 @@
+{
+  "suite": "text",
+  "files": {
+    "log.txt": "2026-01-01 INFO boot ok\n2026-01-01 WARN disk 80%\n2026-01-01 ERROR timeout db\n2026-01-01 info retry ok\n2026-01-01 ERROR conn reset\n2026-01-01 DEBUG trace end\n",
+    "words.txt": "cat\ncatalog\nthe cat sat\nCAT\ndog\n",
+    "dir/a.txt": "alpha needle one\nbeta\n",
+    "dir/b.txt": "gamma\ndelta needle two\n",
+    "dir/c.md": "markdown needle three\n",
+    "csv.txt": "alice,30,eng\nbob,25,ops\ncarol,35,eng\ndave,25,sales\n",
+    "nums.txt": "10\n2\n30\n1\n20\n2\n",
+    "dups.txt": "apple\napple\nbanana\nBanana\ncherry\ncherry\ncherry\ndate\n",
+    "data.json": "{\"project\":\"bloodkit\",\"version\":5,\"tags\":[\"wasm\",\"bash\",\"pure\"],\"items\":[{\"name\":\"grep\",\"lines\":120,\"ok\":true},{\"name\":\"sed\",\"lines\":95,\"ok\":true},{\"name\":\"awk\",\"lines\":210,\"ok\":false}]}\n",
+    "stream.jsonl": "{\"k\":\"b\",\"v\":2}\n{\"k\":\"a\",\"v\":1}\n{\"k\":\"c\",\"v\":3}\n",
+    "left.txt": "alpha\nbeta\ndelta\n",
+    "right.txt": "beta\ngamma\ndelta\n",
+    "v1.txt": "line1\nline2\nline3\nline4\n",
+    "v2.txt": "line1\nline2-edited\nline3\nline4\nline5\n",
+    "col1.txt": "a\nb\nc\n",
+    "col2.txt": "1\n2\n3\n"
+  },
+  "cases": [
+    {
+      "name": "grep: basic match and exit codes 0 and 1",
+      "category": "grep",
+      "script": "grep ERROR log.txt\necho \"rc1=$?\"\ngrep NOMATCH log.txt\necho \"rc2=$?\""
+    },
+    {
+      "name": "grep: -i case-insensitive and -n line numbers",
+      "category": "grep",
+      "script": "grep -in info log.txt"
+    },
+    {
+      "name": "grep: -v invert match and -c count",
+      "category": "grep",
+      "script": "grep -vc ERROR log.txt\ngrep -c ERROR log.txt"
+    },
+    {
+      "name": "grep: -E extended regex alternation and quantifiers",
+      "category": "grep",
+      "script": "grep -E '(WARN|ERROR).* (db|80%)' log.txt"
+    },
+    {
+      "name": "grep: -F fixed string treats metacharacters literally",
+      "category": "grep",
+      "script": "printf 'a.b\\naxb\\na*b\\n' | grep -F 'a.b'"
+    },
+    {
+      "name": "grep: -w whole word and -o only matching",
+      "category": "grep",
+      "script": "grep -w cat words.txt\necho '---'\ngrep -Eo '[A-Z]{4,5}' log.txt"
+    },
+    {
+      "name": "grep: -l files with matches across multiple files",
+      "category": "grep",
+      "script": "grep -l needle dir/a.txt dir/b.txt dir/c.md"
+    },
+    {
+      "name": "grep: -r recursive with sorted output",
+      "category": "grep",
+      "script": "grep -rn needle dir | sort"
+    },
+    {
+      "name": "grep: -r with --include glob filter",
+      "category": "grep",
+      "script": "grep -r --include='*.txt' needle dir | sort"
+    },
+    {
+      "name": "grep: -m max count",
+      "category": "grep",
+      "script": "grep -m 1 ERROR log.txt"
+    },
+    {
+      "name": "grep: -A, -B, -C context lines",
+      "category": "grep",
+      "script": "grep -A 1 WARN log.txt\necho '---'\ngrep -B 1 DEBUG log.txt\necho '---'\ngrep -C 1 'conn reset' log.txt"
+    },
+    {
+      "name": "grep: multiple -e patterns",
+      "category": "grep",
+      "script": "grep -e WARN -e DEBUG log.txt"
+    },
+    {
+      "name": "sed: basic s/// and s///g substitution",
+      "category": "sed",
+      "script": "printf 'foo bar foo\\n' | sed 's/foo/baz/'\nprintf 'foo bar foo\\n' | sed 's/foo/baz/g'"
+    },
+    {
+      "name": "sed: custom delimiter and & whole match",
+      "category": "sed",
+      "script": "printf '/usr/bin/app\\n' | sed 's|/usr/bin|[&]|'"
+    },
+    {
+      "name": "sed: -E capture group backreference \\1",
+      "category": "sed",
+      "script": "sed -E 's/^([^,]+),([0-9]+),(.*)$/\\1 (\\3): \\2/' csv.txt"
+    },
+    {
+      "name": "sed: -n quiet with p and line ranges",
+      "category": "sed",
+      "script": "sed -n '2,4p' log.txt"
+    },
+    {
+      "name": "sed: d delete by line number and regex address",
+      "category": "sed",
+      "script": "sed '/INFO/d; /DEBUG/d' log.txt"
+    },
+    {
+      "name": "sed: multiple -e expressions",
+      "category": "sed",
+      "script": "printf 'hello world\\n' | sed -e 's/hello/hi/' -e 's/world/bloodkit/'"
+    },
+    {
+      "name": "sed: y/// character transliteration",
+      "category": "sed",
+      "script": "printf 'abc123\\n' | sed 'y/abc/XYZ/'"
+    },
+    {
+      "name": "sed: -i in-place edit updates VFS file",
+      "category": "sed",
+      "script": "sed -i 's/needle/FOUND/g' dir/a.txt\ncat dir/a.txt"
+    },
+    {
+      "name": "awk: -F separator, $1/$NF, and NR",
+      "category": "awk",
+      "script": "awk -F, '{ print NR \":\" $1 \"->\" $NF }' csv.txt"
+    },
+    {
+      "name": "awk: BEGIN, END, and numeric aggregation",
+      "category": "awk",
+      "script": "awk -F, 'BEGIN { sum=0; n=0 } { sum += $2; n++ } END { print \"n=\" n \" sum=\" sum }' csv.txt"
+    },
+    {
+      "name": "awk: -v variable and conditional filter",
+      "category": "awk",
+      "script": "awk -F, -v min=30 '$2 >= min { print $1, $2 }' csv.txt"
+    },
+    {
+      "name": "awk: regex pattern matching",
+      "category": "awk",
+      "script": "awk '/ERROR/ { print $3, $4 }' log.txt"
+    },
+    {
+      "name": "awk: associative array frequency count",
+      "category": "awk",
+      "script": "awk -F, '{ cnt[$3]++ } END { for (k in cnt) print k, cnt[k] }' csv.txt | sort"
+    },
+    {
+      "name": "awk: printf formatting",
+      "category": "awk",
+      "script": "awk -F, '{ printf \"%-6s %03d\\n\", $1, $2 }' csv.txt"
+    },
+    {
+      "name": "awk: gsub, split, tolower, and length",
+      "category": "awk",
+      "script": "printf 'Foo-Bar-Baz\\n' | awk '{ gsub(/-/, \"_\"); n=split(tolower($0), a, \"_\"); print $0, n, a[2], length($0) }'"
+    },
+    {
+      "name": "jq: -r raw field extraction and length",
+      "category": "jq",
+      "script": "jq -r '.project' data.json\njq '.tags | length' data.json"
+    },
+    {
+      "name": "jq: .[] with select and map",
+      "category": "jq",
+      "script": "jq -c '[.items[] | select(.ok) | .name]' data.json\njq -c '.items | map(.lines)' data.json"
+    },
+    {
+      "name": "jq: keys and object/array construction",
+      "category": "jq",
+      "script": "jq -c 'keys' data.json\njq -c '{name: .project, ntags: (.tags | length)}' data.json"
+    },
+    {
+      "name": "jq: sort_by and reverse",
+      "category": "jq",
+      "script": "jq -c '[.items | sort_by(.lines)[] | .name]' data.json"
+    },
+    {
+      "name": "jq: group_by and length",
+      "category": "jq",
+      "script": "jq -c '.items | group_by(.ok) | map({ok: .[0].ok, count: length})' data.json"
+    },
+    {
+      "name": "jq: to_entries and from_entries",
+      "category": "jq",
+      "script": "printf '{\"b\":2,\"a\":1}\\n' | jq -c 'to_entries | map({key: .key, value: (.value * 10)}) | from_entries'"
+    },
+    {
+      "name": "jq: alternative // and if/then/else/end",
+      "category": "jq",
+      "script": "jq -c '{missing: (.nope // \"fallback\"), v: (if .version > 3 then \"new\" else \"old\" end)}' data.json"
+    },
+    {
+      "name": "jq: -s slurp and -S sort keys",
+      "category": "jq",
+      "script": "jq -sc 'sort_by(.v) | map(.k)' stream.jsonl\nprintf '{\"z\":1,\"a\":2,\"m\":3}\\n' | jq -Sc ."
+    },
+    {
+      "name": "jq: pretty-print 2-space default formatting",
+      "category": "jq",
+      "script": "printf '{\"a\":1,\"b\":[2,3]}\\n' | jq ."
+    },
+    {
+      "name": "sort: basic lexicographic and -r reverse",
+      "category": "sort",
+      "script": "sort left.txt\necho '---'\nsort -r left.txt"
+    },
+    {
+      "name": "sort: -n numeric and -u unique",
+      "category": "sort",
+      "script": "sort -n nums.txt\necho '---'\nsort -nu nums.txt"
+    },
+    {
+      "name": "sort: -t delimiter and -k field key",
+      "category": "sort",
+      "script": "sort -t, -k2,2n -k1,1 csv.txt"
+    },
+    {
+      "name": "uniq: -c counts, -d duplicates, -u uniques",
+      "category": "uniq",
+      "script": "uniq -c dups.txt\necho '---'\nuniq -d dups.txt\necho '---'\nuniq -u dups.txt"
+    },
+    {
+      "name": "uniq: -i case-insensitive deduplication",
+      "category": "uniq",
+      "script": "uniq -i dups.txt"
+    },
+    {
+      "name": "cut: -d delimiter, -f fields, and -s suppress",
+      "category": "cut",
+      "script": "cut -d, -f1,3 csv.txt\necho '---'\nprintf 'no-delim\\na:b:c\\n' | cut -d: -f2 -s"
+    },
+    {
+      "name": "cut: -c character ranges",
+      "category": "cut",
+      "script": "printf 'abcdefg\\n1234567\\n' | cut -c 1-3,6"
+    },
+    {
+      "name": "tr: translate ranges and POSIX classes",
+      "category": "tr",
+      "script": "printf 'Hello World 123\\n' | tr '[:lower:]' '[:upper:]'\nprintf 'abcxyz\\n' | tr 'a-z' 'A-Z'"
+    },
+    {
+      "name": "tr: -d delete, -s squeeze, and -c complement",
+      "category": "tr",
+      "script": "printf 'a1b2c3\\n' | tr -d '0-9'\nprintf 'a   b\\t\\tc\\n' | tr -s ' '\nprintf 'abc123def' | tr -cd '0-9'; echo ''"
+    },
+    {
+      "name": "text: rev and paste (-d and -s)",
+      "category": "text",
+      "script": "printf 'hello\\nworld\\n' | rev\necho '---'\npaste -d: col1.txt col2.txt\necho '---'\npaste -s -d, col1.txt"
+    },
+    {
+      "name": "text: nl and fold (-w and -s)",
+      "category": "text",
+      "script": "nl left.txt\necho '---'\nprintf 'one two three four five\\n' | fold -s -w 10"
+    },
+    {
+      "name": "text: comm set operations",
+      "category": "text",
+      "script": "sort left.txt > l.s && sort right.txt > r.s\ncomm -12 l.s r.s\necho '---'\ncomm -23 l.s r.s"
+    },
+    {
+      "name": "diff: -q status and diff -u hunks",
+      "category": "diff",
+      "script": "diff -q v1.txt v1.txt; echo \"same=$?\"\ndiff -q v1.txt v2.txt >/dev/null; echo \"diff=$?\"\ndiff -u v1.txt v2.txt | tail -n +3"
+    }
+  ]
+}
