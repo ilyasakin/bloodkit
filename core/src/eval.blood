@@ -7,6 +7,62 @@ pub struct CmdResult {
     should_exit: bool = false
 }
 
+struct SavedVar {
+    scalar: Option<str>
+    array: Option<Map<u64, str>>
+    was_exported: bool
+    was_int: bool
+}
+
+struct StdinBuf {
+    data: str
+    pos: u64
+}
+
+priv fn StdinBuf.remaining(sb: StdinBuf) -> str {
+    if sb.pos >= sb.data.len() {
+        return ""
+    }
+    slice_str(sb.data, sb.pos, sb.data.len())
+}
+
+@derive(Copy)
+enum FlowKind {
+    None
+    Break { levels: u64 }
+    Continue { levels: u64 }
+    Return { code: i32 }
+    Exit { code: i32 }
+}
+
+struct EvalResult {
+    exit_code: i32
+    stdout: str
+    stderr: str
+    flow: FlowKind
+}
+
+priv fn EvalResult.ok(stdout: str) -> EvalResult {
+    EvalResult { exit_code: 0, stdout: stdout.clone(), stderr: "", flow: FlowKind.None }
+}
+
+priv fn EvalResult.code(exit_code: i32) -> EvalResult {
+    EvalResult { exit_code, stdout: "", stderr: "", flow: FlowKind.None }
+}
+
+priv fn EvalResult.err(exit_code: i32, stderr: str) -> EvalResult {
+    EvalResult { exit_code, stdout: "", stderr: stderr.clone(), flow: FlowKind.None }
+}
+
+priv fn EvalResult.from_cmd(res: CmdResult) -> EvalResult {
+    let flow = if res.should_exit {
+        FlowKind.Exit { code: res.exit_code }
+    } else {
+        FlowKind.None
+    }
+    EvalResult { exit_code: res.exit_code, stdout: res.stdout.clone(), stderr: res.stderr.clone(), flow }
+}
+
 pub struct ShellState {
     vfs: Vfs
     cwd: str
@@ -15,6 +71,22 @@ pub struct ShellState {
     last_status: i32
     steps: u64
     max_steps: u64
+    arrays: Map<str, Map<u64, str>>
+    int_vars: Set<str>
+    functions: Map<str, Command>
+    pos_params: Vec<str>
+    script_name: str
+    local_frames: Vec<Map<str, SavedVar>>
+    call_depth: u64
+    loop_depth: u64
+    opt_errexit: bool
+    opt_nounset: bool
+    opt_pipefail: bool
+    opt_noglob: bool
+    shopt_nullglob: bool
+    shopt_dotglob: bool
+    shopt_nocasematch: bool
+    bash_rematch: Vec<str>
 }
 
 pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> ShellState {
@@ -39,15 +111,80 @@ pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> Sh
         last_status: 0
         steps: 0
         max_steps: 100000
+        arrays: Map.new<str, Map<u64, str>>()
+        int_vars: Set.new<str>()
+        functions: Map.new<str, Command>()
+        pos_params: []
+        script_name: "bash"
+        local_frames: []
+        call_depth: 0
+        loop_depth: 0
+        opt_errexit: false
+        opt_nounset: false
+        opt_pipefail: false
+        opt_noglob: false
+        shopt_nullglob: false
+        shopt_dotglob: false
+        shopt_nocasematch: false
+        bash_rematch: []
     }
 }
 
+priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
+    // Move VFS into subshell (shared filesystem semantics, zero VFS clone!)
+    let vfs = std.mem.replace(mut st.vfs, Vfs.new("/"))
+    ShellState {
+        vfs
+        cwd: st.cwd.clone()
+        vars: st.vars.clone()
+        exported: st.exported.clone()
+        last_status: st.last_status
+        steps: st.steps
+        max_steps: st.max_steps
+        arrays: st.arrays.clone()
+        int_vars: st.int_vars.clone()
+        functions: st.functions.clone()
+        pos_params: st.pos_params.clone()
+        script_name: st.script_name.clone()
+        local_frames: []
+        call_depth: st.call_depth
+        loop_depth: 0
+        opt_errexit: st.opt_errexit
+        opt_nounset: st.opt_nounset
+        opt_pipefail: st.opt_pipefail
+        opt_noglob: st.opt_noglob
+        shopt_nullglob: st.shopt_nullglob
+        shopt_dotglob: st.shopt_dotglob
+        shopt_nocasematch: st.shopt_nocasematch
+        bash_rematch: st.bash_rematch.clone()
+    }
+}
+
+priv fn ShellState.restore_vfs_from_subshell(mut st: ShellState, mut sub: ShellState) -> () {
+    st.vfs = std.mem.replace(mut sub.vfs, Vfs.new("/"))
+    st.steps = sub.steps
+}
+
 pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) -> CmdResult {
+    let sb = StdinBuf { data: stdin.clone(), pos: 0 }
+    let res = st.eval_list(prog, mut sb, false)
+    let should_exit = res.flow is FlowKind.Exit { .. }
+    CmdResult {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        should_exit
+    }
+}
+
+priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
     let total_out = ""
     let total_err = ""
     let status: i32 = 0
-    for item in prog.items {
-        let should_run = match item.op {
+    let count = prog.items.len()
+    for idx in 0..count {
+        let op = prog.items[idx].op
+        let should_run = match op {
             ListOp.Seq => true
             ListOp.And => status == 0
             ListOp.Or => status != 0
@@ -55,137 +192,862 @@ pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) ->
         if !should_run {
             continue
         }
-        let res = st.eval_pipeline(item.pipeline, stdin)
+        let next_is_bool = if idx + 1 < count {
+            match prog.items[idx + 1].op {
+                ListOp.And | ListOp.Or => true
+                ListOp.Seq => false
+            }
+        } else {
+            false
+        }
+        let pl = prog.items[idx].pipeline.clone()
+        let pl_negated = pl.negated
+        let res = st.eval_pipeline(pl, mut sb, in_cond || next_is_bool)
         total_out.push(res.stdout)
         total_err.push(res.stderr)
         status = res.exit_code
         st.last_status = status
-        if res.should_exit {
-            return CmdResult {
+        match res.flow {
+            FlowKind.None => {}
+            _ => {
+                return EvalResult {
+                    exit_code: status
+                    stdout: total_out
+                    stderr: total_err
+                    flow: res.flow
+                }
+            }
+        }
+        if st.opt_errexit && status != 0 && !in_cond && !next_is_bool && !pl_negated {
+            return EvalResult {
                 exit_code: status
                 stdout: total_out
                 stderr: total_err
-                should_exit: true
+                flow: FlowKind.Exit { code: status }
             }
         }
     }
-    CmdResult {
+    EvalResult {
         exit_code: status
         stdout: total_out
         stderr: total_err
+        flow: FlowKind.None
     }
 }
 
-priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, stdin: str) -> CmdResult {
-    let cur_in = stdin.clone()
-    let combined_err = ""
-    let last_res = CmdResult { exit_code: 0, stdout: "", stderr: "" }
+priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
     let count = pl.commands.len()
+    if count == 0 {
+        return EvalResult.code(0)
+    }
+    if count == 1 {
+        let res = st.eval_command(pl.commands[0].clone(), mut sb, in_cond || pl.negated)
+        let final_code = if pl.negated {
+            if res.exit_code == 0 { 1 } else { 0 }
+        } else {
+            res.exit_code
+        }
+        return EvalResult {
+            exit_code: final_code
+            stdout: res.stdout
+            stderr: res.stderr
+            flow: res.flow
+        }
+    }
+
+    // Multi-stage pipeline: each stage runs in a subshell (shared VFS, isolated vars/cwd)
+    let cur_in = sb.remaining()
+    let combined_err = ""
+    let last_out = ""
+    let last_code: i32 = 0
+    let pipefail_code: i32 = 0
     for idx in 0..count {
         st.steps += 1
         if st.steps > st.max_steps {
             combined_err.push("bloodkit: execution step limit exceeded\n")
-            return CmdResult { exit_code: 126, stdout: "", stderr: combined_err, should_exit: true }
+            return EvalResult {
+                exit_code: 126
+                stdout: ""
+                stderr: combined_err
+                flow: FlowKind.Exit { code: 126 }
+            }
         }
-        let res = st.eval_simple_command(pl.commands[idx], cur_in)
-        combined_err.push(res.stderr)
-        cur_in = res.stdout.clone()
-        last_res = res
-        if last_res.should_exit && count == 1 {
-            break
+        let sub_st = st.clone_for_subshell()
+        let stage_sb = StdinBuf { data: cur_in.clone(), pos: 0 }
+        let res = sub_st.eval_command(pl.commands[idx].clone(), mut stage_sb, in_cond || pl.negated)
+        st.restore_vfs_from_subshell(mut sub_st)
+
+        let pipe_err = idx < pl.pipe_stderr.len() && pl.pipe_stderr[idx]
+        if pipe_err {
+            let merged = res.stdout.clone()
+            merged.push(res.stderr)
+            cur_in = merged
+        } else {
+            combined_err.push(res.stderr)
+            cur_in = res.stdout.clone()
+        }
+        last_out = res.stdout
+        last_code = res.exit_code
+        if last_code != 0 {
+            pipefail_code = last_code
         }
     }
+    let raw_code = if st.opt_pipefail { pipefail_code } else { last_code }
     let final_code = if pl.negated {
-        if last_res.exit_code == 0 { 1 } else { 0 }
+        if raw_code == 0 { 1 } else { 0 }
     } else {
-        last_res.exit_code
+        raw_code
     }
-    CmdResult {
+    EvalResult {
         exit_code: final_code
-        stdout: last_res.stdout
+        stdout: last_out
         stderr: combined_err
-        should_exit: last_res.should_exit && count == 1
+        flow: FlowKind.None
     }
 }
 
-priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, stdin: str) -> CmdResult {
-    let raw_words: Vec<str> = []
-    for w in cmd.words {
-        raw_words.push(st.expand_word(w))
+priv fn ShellState.eval_command(mut st: ShellState, cmd: Command, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
+    st.steps += 1
+    if st.steps > st.max_steps {
+        return EvalResult {
+            exit_code: 126
+            stdout: ""
+            stderr: "bloodkit: execution step limit exceeded\n"
+            flow: FlowKind.Exit { code: 126 }
+        }
     }
+    match cmd {
+        Command.Simple { cmd: simple } => st.eval_simple_command(simple, mut sb)
+        Command.Subshell { body, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_subshell(body.clone(), mut b) })
+        Command.BraceGroup { body, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_list(body.clone(), mut b, in_cond) })
+        Command.If { branches, else_body, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_if(branches.clone(), else_body.clone(), mut b, in_cond) })
+        Command.ForIn { var_name, words, body, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_for_in(var_name.clone(), words.clone(), body.clone(), mut b, in_cond) })
+        Command.ForArith { init, cond, step, body, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_for_arith(init.clone(), cond.clone(), step.clone(), body.clone(), mut b, in_cond) })
+        Command.While { cond, body, until, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_while(cond.clone(), body.clone(), until, mut b, in_cond) })
+        Command.Case { word, items, redirs } => st.eval_with_redirs(redirs, mut sb, { s, b => s.eval_case(word.clone(), items.clone(), mut b, in_cond) })
+        Command.FuncDef { name, body } => {
+            st.functions.insert(name.clone(), body.clone())
+            EvalResult.code(0)
+        }
+        Command.ArithCmd { expr, redirs } => st.eval_with_redirs(redirs, mut sb, { s, _b => s.eval_arith_cmd(expr.clone()) })
+        Command.CondCmd { expr, redirs } => st.eval_with_redirs(redirs, mut sb, { s, _b => s.eval_cond_cmd(expr.clone()) })
+    }
+}
 
-    // Split leading NAME=VALUE assignments from argv
-    let assigns: Vec<(str, str)> = []
-    let arg_start: u64 = 0
-    while arg_start < raw_words.len() {
-        let candidate = raw_words[arg_start]
-        if parse_assignment(candidate) is .Some((k, v)) {
-            assigns.push((k, v))
-            arg_start += 1
-        } else {
-            break
+priv fn ShellState.eval_with_redirs(
+    mut st: ShellState,
+    redirs: Vec<RedirKind>,
+    mut sb: StdinBuf,
+    run_body: (mut ShellState, mut StdinBuf) -> EvalResult
+) -> EvalResult {
+    if redirs.is_empty() {
+        return run_body(mut st, mut sb)
+    }
+    let exp_err = ""
+    let in_opt = st.resolve_input_redirs(redirs, mut exp_err)
+    let inner_res = match in_opt {
+        .Err(err_res) => return err_res
+        .Ok(.Some(new_in)) => {
+            let local_sb = StdinBuf { data: new_in, pos: 0 }
+            run_body(mut st, mut local_sb)
+        }
+        .Ok(.None) => run_body(mut st, mut sb)
+    }
+    let merged_err = exp_err
+    merged_err.push(inner_res.stderr)
+    let pre = EvalResult {
+        exit_code: inner_res.exit_code
+        stdout: inner_res.stdout
+        stderr: merged_err
+        flow: inner_res.flow
+    }
+    st.apply_output_redirs(redirs, pre)
+}
+
+priv fn ShellState.eval_subshell(mut st: ShellState, body: Program, mut sb: StdinBuf) -> EvalResult {
+    let sub_st = st.clone_for_subshell()
+    let res = sub_st.eval_list(body, mut sb, false)
+    st.restore_vfs_from_subshell(mut sub_st)
+    let flow = match res.flow {
+        FlowKind.Exit { .. } => FlowKind.None
+        other => other
+    }
+    EvalResult {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        flow
+    }
+}
+
+priv fn ShellState.eval_if(
+    mut st: ShellState,
+    branches: Vec<IfBranch>,
+    else_body: Option<Program>,
+    mut sb: StdinBuf,
+    in_cond: bool
+) -> EvalResult {
+    let total_out = ""
+    let total_err = ""
+    for br in branches {
+        let cres = st.eval_list(br.cond, mut sb, true)
+        total_out.push(cres.stdout)
+        total_err.push(cres.stderr)
+        st.last_status = cres.exit_code
+        if !(cres.flow is FlowKind.None) {
+            return EvalResult {
+                exit_code: cres.exit_code
+                stdout: total_out
+                stderr: total_err
+                flow: cres.flow
+            }
+        }
+        if cres.exit_code == 0 {
+            let bres = st.eval_list(br.body, mut sb, in_cond)
+            total_out.push(bres.stdout)
+            total_err.push(bres.stderr)
+            return EvalResult {
+                exit_code: bres.exit_code
+                stdout: total_out
+                stderr: total_err
+                flow: bres.flow
+            }
+        }
+    }
+    if else_body is .Some(eb) {
+        let eres = st.eval_list(eb, mut sb, in_cond)
+        total_out.push(eres.stdout)
+        total_err.push(eres.stderr)
+        return EvalResult {
+            exit_code: eres.exit_code
+            stdout: total_out
+            stderr: total_err
+            flow: eres.flow
+        }
+    }
+    EvalResult {
+        exit_code: 0
+        stdout: total_out
+        stderr: total_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_for_in(
+    mut st: ShellState,
+    var_name: str,
+    words: Option<Vec<Word>>,
+    body: Program,
+    mut sb: StdinBuf,
+    in_cond: bool
+) -> EvalResult {
+    let exp_err = ""
+    let exp_abort = false
+    let items: Vec<str> = []
+    match words {
+        .None => {
+            for p in st.pos_params {
+                items.push(p.clone())
+            }
+        }
+        .Some(ws) => {
+            for w in ws {
+                let expanded = st.expand_words(w, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                }
+                for item in expanded {
+                    items.push(item.clone())
+                }
+            }
         }
     }
 
-    let argv: Vec<str> = []
-    for i in arg_start..raw_words.len() {
-        argv.push(raw_words[i].clone())
+    let total_out = ""
+    let total_err = exp_err
+    let last_code: i32 = 0
+    st.loop_depth += 1
+    for item in items {
+        st.steps += 1
+        if st.steps > st.max_steps {
+            st.loop_depth -= 1
+            total_err.push("bloodkit: execution step limit exceeded\n")
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        st.set_scalar(var_name, item)
+        let bres = st.eval_list(body, mut sb, in_cond)
+        total_out.push(bres.stdout)
+        total_err.push(bres.stderr)
+        last_code = bres.exit_code
+        st.last_status = last_code
+        match bres.flow {
+            FlowKind.None => {}
+            FlowKind.Break { levels } => {
+                if levels <= 1 {
+                    last_code = 0
+                    break
+                }
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: 0
+                    stdout: total_out
+                    stderr: total_err
+                    flow: FlowKind.Break { levels: levels - 1 }
+                }
+            }
+            FlowKind.Continue { levels } => {
+                if levels <= 1 {
+                    continue
+                }
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: 0
+                    stdout: total_out
+                    stderr: total_err
+                    flow: FlowKind.Continue { levels: levels - 1 }
+                }
+            }
+            other => {
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: last_code
+                    stdout: total_out
+                    stderr: total_err
+                    flow: other
+                }
+            }
+        }
+    }
+    st.loop_depth -= 1
+    EvalResult {
+        exit_code: last_code
+        stdout: total_out
+        stderr: total_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_for_arith(
+    mut st: ShellState,
+    init: str,
+    cond: str,
+    step: str,
+    body: Program,
+    mut sb: StdinBuf,
+    in_cond: bool
+) -> EvalResult {
+    let total_out = ""
+    let total_err = ""
+    let init_trim = init.trim()
+    if !init_trim.is_empty() {
+        match st.eval_arith_str(init_trim, mut total_err) {
+            .Err(msg) => {
+                total_err.push("bloodkit: $msg\n")
+                return EvalResult.err(1, total_err)
+            }
+            .Ok(_) => {}
+        }
     }
 
-    // Resolve input redirections before running command
-    let effective_in = stdin.clone()
-    for r in cmd.redirs {
-        match r {
-            RedirKind.In { target } => {
-                let name = st.expand_word(target)
-                let abs = st.vfs.resolve(st.cwd, name)
-                let content = try {
-                    st.vfs.read_file(abs)?
-                } catch {
-                    VfsError.NotFound { .. } => {
-                        return CmdResult {
-                            exit_code: 1
-                            stdout: ""
-                            stderr: "bloodkit: $name: No such file or directory\n"
-                        }
-                    }
-                    VfsError.IsDir { .. } => {
-                        return CmdResult {
-                            exit_code: 1
-                            stdout: ""
-                            stderr: "bloodkit: $name: Is a directory\n"
-                        }
-                    }
-                    _ => {
-                        return CmdResult {
-                            exit_code: 1
-                            stdout: ""
-                            stderr: "bloodkit: $name: cannot read file\n"
-                        }
+    let cond_trim = cond.trim()
+    let step_trim = step.trim()
+    let last_code: i32 = 0
+    st.loop_depth += 1
+    while true {
+        st.steps += 1
+        if st.steps > st.max_steps {
+            st.loop_depth -= 1
+            total_err.push("bloodkit: execution step limit exceeded\n")
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        if !cond_trim.is_empty() {
+            match st.eval_arith_str(cond_trim, mut total_err) {
+                .Err(msg) => {
+                    st.loop_depth -= 1
+                    total_err.push("bloodkit: $msg\n")
+                    return EvalResult.err(1, total_err)
+                }
+                .Ok(val) => {
+                    if val == 0 {
+                        break
                     }
                 }
-                effective_in = content
             }
-            _ => {}
+        }
+        let bres = st.eval_list(body, mut sb, in_cond)
+        total_out.push(bres.stdout)
+        total_err.push(bres.stderr)
+        last_code = bres.exit_code
+        st.last_status = last_code
+        match bres.flow {
+            FlowKind.None => {}
+            FlowKind.Break { levels } => {
+                if levels <= 1 {
+                    last_code = 0
+                    break
+                }
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: 0
+                    stdout: total_out
+                    stderr: total_err
+                    flow: FlowKind.Break { levels: levels - 1 }
+                }
+            }
+            FlowKind.Continue { levels } => {
+                if levels > 1 {
+                    st.loop_depth -= 1
+                    return EvalResult {
+                        exit_code: 0
+                        stdout: total_out
+                        stderr: total_err
+                        flow: FlowKind.Continue { levels: levels - 1 }
+                    }
+                }
+            }
+            other => {
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: last_code
+                    stdout: total_out
+                    stderr: total_err
+                    flow: other
+                }
+            }
+        }
+        if !step_trim.is_empty() {
+            match st.eval_arith_str(step_trim, mut total_err) {
+                .Err(msg) => {
+                    st.loop_depth -= 1
+                    total_err.push("bloodkit: $msg\n")
+                    return EvalResult.err(1, total_err)
+                }
+                .Ok(_) => {}
+            }
+        }
+    }
+    st.loop_depth -= 1
+    EvalResult {
+        exit_code: last_code
+        stdout: total_out
+        stderr: total_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_while(
+    mut st: ShellState,
+    cond: Program,
+    body: Program,
+    until: bool,
+    mut sb: StdinBuf,
+    in_cond: bool
+) -> EvalResult {
+    let total_out = ""
+    let total_err = ""
+    let last_code: i32 = 0
+    st.loop_depth += 1
+    while true {
+        st.steps += 1
+        if st.steps > st.max_steps {
+            st.loop_depth -= 1
+            total_err.push("bloodkit: execution step limit exceeded\n")
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        let cres = st.eval_list(cond, mut sb, true)
+        total_out.push(cres.stdout)
+        total_err.push(cres.stderr)
+        st.last_status = cres.exit_code
+        if !(cres.flow is FlowKind.None) {
+            st.loop_depth -= 1
+            return EvalResult {
+                exit_code: cres.exit_code
+                stdout: total_out
+                stderr: total_err
+                flow: cres.flow
+            }
+        }
+        let keep_going = if until { cres.exit_code != 0 } else { cres.exit_code == 0 }
+        if !keep_going {
+            break
+        }
+        let bres = st.eval_list(body, mut sb, in_cond)
+        total_out.push(bres.stdout)
+        total_err.push(bres.stderr)
+        last_code = bres.exit_code
+        st.last_status = last_code
+        match bres.flow {
+            FlowKind.None => {}
+            FlowKind.Break { levels } => {
+                if levels <= 1 {
+                    last_code = 0
+                    break
+                }
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: 0
+                    stdout: total_out
+                    stderr: total_err
+                    flow: FlowKind.Break { levels: levels - 1 }
+                }
+            }
+            FlowKind.Continue { levels } => {
+                if levels <= 1 {
+                    continue
+                }
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: 0
+                    stdout: total_out
+                    stderr: total_err
+                    flow: FlowKind.Continue { levels: levels - 1 }
+                }
+            }
+            other => {
+                st.loop_depth -= 1
+                return EvalResult {
+                    exit_code: last_code
+                    stdout: total_out
+                    stderr: total_err
+                    flow: other
+                }
+            }
+        }
+    }
+    st.loop_depth -= 1
+    EvalResult {
+        exit_code: last_code
+        stdout: total_out
+        stderr: total_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_case(
+    mut st: ShellState,
+    word: Word,
+    items: Vec<CaseItem>,
+    mut sb: StdinBuf,
+    in_cond: bool
+) -> EvalResult {
+    let exp_err = ""
+    let exp_abort = false
+    let target = st.expand_word_single(word, mut exp_err, mut exp_abort)
+    if exp_abort {
+        return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+    }
+    let total_out = ""
+    let total_err = exp_err
+    let last_code: i32 = 0
+    let fallthrough = false
+    for item in items {
+        let matched = if fallthrough {
+            true
+        } else {
+            for pat_w in item.patterns {
+                let pat = st.expand_word_glob_pat(pat_w, mut total_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 1 } }
+                }
+                if glob_match_units(pat, target, st.shopt_nocasematch) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if matched {
+            let bres = st.eval_list(item.body, mut sb, in_cond)
+            total_out.push(bres.stdout)
+            total_err.push(bres.stderr)
+            last_code = bres.exit_code
+            st.last_status = last_code
+            if !(bres.flow is FlowKind.None) {
+                return EvalResult {
+                    exit_code: last_code
+                    stdout: total_out
+                    stderr: total_err
+                    flow: bres.flow
+                }
+            }
+            match item.term {
+                CaseTerm.Break => break
+                CaseTerm.Fallthrough => {
+                    fallthrough = true
+                }
+                CaseTerm.ContinueTest => {
+                    fallthrough = false
+                }
+            }
+        }
+    }
+    EvalResult {
+        exit_code: last_code
+        stdout: total_out
+        stderr: total_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_arith_cmd(mut st: ShellState, expr: str) -> EvalResult {
+    let err = ""
+    match st.eval_arith_str(expr, mut err) {
+        .Ok(val) => EvalResult {
+            exit_code: if val != 0 { 0 } else { 1 }
+            stdout: ""
+            stderr: err
+            flow: FlowKind.None
+        }
+        .Err(msg) => {
+            err.push("bloodkit: $msg\n")
+            EvalResult.err(1, err)
+        }
+    }
+}
+
+priv fn ShellState.eval_cond_cmd(mut st: ShellState, expr: CondExpr) -> EvalResult {
+    let exp_err = ""
+    let exp_abort = false
+    let ok = st.eval_cond_expr(expr, mut exp_err, mut exp_abort)
+    if exp_abort {
+        return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+    }
+    EvalResult {
+        exit_code: if ok { 0 } else { 1 }
+        stdout: ""
+        stderr: exp_err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_cond_expr(mut st: ShellState, expr: CondExpr, mut exp_err: str, mut exp_abort: bool) -> bool {
+    match expr {
+        CondExpr.Not { inner } => !st.eval_cond_expr(inner, mut exp_err, mut exp_abort)
+        CondExpr.And { lhs, rhs } => {
+            if !st.eval_cond_expr(lhs, mut exp_err, mut exp_abort) {
+                return false
+            }
+            if exp_abort { return false }
+            st.eval_cond_expr(rhs, mut exp_err, mut exp_abort)
+        }
+        CondExpr.Or { lhs, rhs } => {
+            if st.eval_cond_expr(lhs, mut exp_err, mut exp_abort) {
+                return true
+            }
+            if exp_abort { return false }
+            st.eval_cond_expr(rhs, mut exp_err, mut exp_abort)
+        }
+        CondExpr.WordTest { word } => {
+            let val = st.expand_word_single(word, mut exp_err, mut exp_abort)
+            !val.is_empty()
+        }
+        CondExpr.Unary { op, operand } => {
+            let val = st.expand_word_single(operand, mut exp_err, mut exp_abort)
+            if exp_abort { return false }
+            st.eval_unary_test(op, val)
+        }
+        CondExpr.Binary { lhs, op, rhs } => {
+            let lval = st.expand_word_single(lhs, mut exp_err, mut exp_abort)
+            if exp_abort { return false }
+            if op == "==" || op == "=" {
+                let pat = st.expand_word_glob_pat(rhs, mut exp_err, mut exp_abort)
+                if exp_abort { return false }
+                return glob_match_units(pat, lval, st.shopt_nocasematch)
+            }
+            if op == "!=" {
+                let pat = st.expand_word_glob_pat(rhs, mut exp_err, mut exp_abort)
+                if exp_abort { return false }
+                return !glob_match_units(pat, lval, st.shopt_nocasematch)
+            }
+            if op == "=~" {
+                let re_pat = st.expand_word_regex(rhs, mut exp_err, mut exp_abort)
+                if exp_abort { return false }
+                return st.eval_regex_match(re_pat, lval)
+            }
+            let rval = st.expand_word_single(rhs, mut exp_err, mut exp_abort)
+            if exp_abort { return false }
+            if op == "<" { return lval < rval }
+            if op == ">" { return lval > rval }
+            if op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" || op == "-ge" {
+                let a = match st.eval_arith_str(lval, mut exp_err) {
+                    .Ok(n) => n
+                    .Err(_) => 0
+                }
+                let b = match st.eval_arith_str(rval, mut exp_err) {
+                    .Ok(n) => n
+                    .Err(_) => 0
+                }
+                if op == "-eq" { return a == b }
+                if op == "-ne" { return a != b }
+                if op == "-lt" { return a < b }
+                if op == "-le" { return a <= b }
+                if op == "-gt" { return a > b }
+                if op == "-ge" { return a >= b }
+            }
+            false
+        }
+    }
+}
+
+priv fn ShellState.eval_unary_test(st: ShellState, op: str, val: str) -> bool {
+    if op == "-z" { return val.is_empty() }
+    if op == "-n" { return !val.is_empty() }
+    if op == "-v" {
+        return st.vars.contains(val) || st.arrays.contains(val)
+    }
+    let abs = st.vfs.resolve(st.cwd, val)
+    if op == "-e" || op == "-a" { return st.vfs.exists(abs) }
+    if op == "-f" { return st.vfs.is_file(abs) }
+    if op == "-d" { return st.vfs.is_dir(abs) }
+    if op == "-s" {
+        return match st.vfs.file_size(abs) {
+            .Some(sz) => sz > 0
+            .None => false
+        }
+    }
+    if op == "-r" || op == "-w" { return st.vfs.exists(abs) }
+    if op == "-x" { return st.vfs.is_dir(abs) }
+    false
+}
+
+// =========================================================================
+// Simple Command Evaluation
+// =========================================================================
+
+enum LeadingAssign {
+    Scalar { name: str, append: bool, word: Word }
+    ArrayElem { name: str, index_raw: str, append: bool, word: Word }
+    ArrayLit { name: str, append: bool, elements: Vec<Word> }
+}
+
+priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, mut sb: StdinBuf) -> EvalResult {
+    // Separate leading assignment tokens from command args
+    let assigns: Vec<LeadingAssign> = []
+    let arg_start: u64 = 0
+    while arg_start < cmd.args.len() {
+        match cmd.args[arg_start] {
+            CmdArg.ArrayAssignArg { name, append, elements } => {
+                assigns.push(LeadingAssign.ArrayLit { name: name.clone(), append, elements: elements.clone() })
+                arg_start += 1
+            }
+            CmdArg.WordArg { word } => {
+                if try_split_word_assignment(word) is .Some(a) {
+                    assigns.push(a)
+                    arg_start += 1
+                } else {
+                    break
+                }
+            }
         }
     }
 
+    let exp_err = ""
+    let exp_abort = false
+    let cmd_sub_status: Option<i32> = .None
+
     // Assignment-only statement (no command)
-    if argv.is_empty() {
-        for (k, v) in assigns {
-            st.vars.insert(k.clone(), v.clone())
+    if arg_start >= cmd.args.len() {
+        let in_check = st.resolve_input_redirs(cmd.redirs, mut exp_err)
+        if in_check is .Err(err_res) {
+            return err_res
         }
-        return st.apply_output_redirs(cmd.redirs, CmdResult { exit_code: 0, stdout: "", stderr: "" })
+        for a in assigns {
+            let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut cmd_sub_status)
+            if exp_abort || !ok {
+                return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+            }
+        }
+        let code = cmd_sub_status ?? 0
+        return st.apply_output_redirs(
+            cmd.redirs,
+            EvalResult { exit_code: code, stdout: "", stderr: exp_err, flow: FlowKind.None }
+        )
+    }
+
+    // Check if first command arg is a declaration builtin (`local`, `declare`, `typeset`, `export`)
+    let first_is_decl = match cmd.args[arg_start] {
+        CmdArg.WordArg { word } => {
+            match unquoted_literal_text(word) {
+                .Some(s) => s == "local" || s == "declare" || s == "typeset" || s == "export"
+                .None => false
+            }
+        }
+        _ => false
+    }
+
+    if first_is_decl && assigns.is_empty() {
+        let decl_name = match cmd.args[arg_start] {
+            CmdArg.WordArg { word } => unquoted_literal_text(word) ?? ""
+            _ => ""
+        }
+        let rest_args: Vec<CmdArg> = []
+        for i in (arg_start + 1)..cmd.args.len() {
+            rest_args.push(cmd.args[i].clone())
+        }
+        return st.eval_with_redirs(cmd.redirs, mut sb, { s, _b => s.eval_decl_builtin(decl_name.clone(), rest_args.clone()) })
+    }
+
+    // Expand command words
+    let argv: Vec<str> = []
+    for i in arg_start..cmd.args.len() {
+        match cmd.args[i] {
+            CmdArg.WordArg { word } => {
+                let words = st.expand_words(word, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                }
+                for w in words {
+                    argv.push(w.clone())
+                }
+            }
+            CmdArg.ArrayAssignArg { name, .. } => {
+                exp_err.push("bloodkit: syntax error near `$name=(...)'\n")
+                return EvalResult.err(2, exp_err)
+            }
+        }
+    }
+
+    // If all command words expanded to empty (e.g. `$empty`), behave like assignment-only
+    if argv.is_empty() {
+        let in_check = st.resolve_input_redirs(cmd.redirs, mut exp_err)
+        if in_check is .Err(err_res) {
+            return err_res
+        }
+        for a in assigns {
+            let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut cmd_sub_status)
+            if exp_abort || !ok {
+                return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+            }
+        }
+        let code = cmd_sub_status ?? 0
+        return st.apply_output_redirs(
+            cmd.redirs,
+            EvalResult { exit_code: code, stdout: "", stderr: exp_err, flow: FlowKind.None }
+        )
+    }
+
+    // Resolve input redirections
+    let redir_in_res = st.resolve_input_redirs(cmd.redirs, mut exp_err)
+    let redir_in_opt = match redir_in_res {
+        .Err(err_res) => return err_res
+        .Ok(opt) => opt
     }
 
     // Temporarily apply prefix env assignments for this command
-    let saved_vars: Vec<(str, Option<str>, bool)> = []
-    for (k, v) in assigns {
-        let prev = st.vars.lookup(k)
-        let was_exp = st.exported.contains(k)
-        saved_vars.push((k.clone(), prev, was_exp))
-        st.vars.insert(k.clone(), v.clone())
-        let _ = st.exported.insert(k.clone())
+    let saved_vars: Vec<(str, SavedVar)> = []
+    for a in assigns {
+        let var_name = match a {
+            LeadingAssign.Scalar { name, .. } => name.clone()
+            LeadingAssign.ArrayElem { name, .. } => name.clone()
+            LeadingAssign.ArrayLit { name, .. } => name.clone()
+        }
+        saved_vars.push((var_name.clone(), st.snapshot_var(var_name)))
+        let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut cmd_sub_status)
+        if exp_abort || !ok {
+            st.restore_saved_vars(saved_vars)
+            return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+        }
+        let _ = st.exported.insert(var_name)
     }
 
     let cmd_name = argv[0].clone()
@@ -193,142 +1055,759 @@ priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, s
     for i in 1..argv.len() {
         args.push(argv[i].clone())
     }
-    let res = dispatch_builtin(mut st, cmd_name, args, effective_in)
+
+    let exec_res = match redir_in_opt {
+        .Some(new_in) => {
+            let local_sb = StdinBuf { data: new_in, pos: 0 }
+            st.dispatch_command(cmd_name, args, mut local_sb, false)
+        }
+        .None => st.dispatch_command(cmd_name, args, mut sb, false)
+    }
 
     // Restore prefix env assignments
-    for (k, prev, was_exp) in saved_vars {
-        match prev {
-            .Some(old_v) => st.vars.insert(k.clone(), old_v.clone())
-            .None => {
-                let _ = st.vars.remove(k.clone())
-            }
-        }
-        if !was_exp {
-            let _ = st.exported.remove(k)
+    st.restore_saved_vars(saved_vars)
+
+    let merged_err = exp_err
+    merged_err.push(exec_res.stderr)
+    let combined = EvalResult {
+        exit_code: exec_res.exit_code
+        stdout: exec_res.stdout
+        stderr: merged_err
+        flow: exec_res.flow
+    }
+    st.apply_output_redirs(cmd.redirs, combined)
+}
+
+priv fn ShellState.dispatch_command(
+    mut st: ShellState,
+    cmd_name: str,
+    args: Vec<str>,
+    mut sb: StdinBuf,
+    bypass_funcs: bool
+) -> EvalResult {
+    // 1. User-defined shell functions
+    if !bypass_funcs {
+        if st.functions.lookup(cmd_name) is .Some(func_body) {
+            return st.eval_function_call(func_body, args, mut sb)
         }
     }
 
-    st.apply_output_redirs(cmd.redirs, res)
+    // 2. Shell-state builtins handled directly in eval.blood
+    match cmd_name {
+        "true" | ":" => return EvalResult.code(0)
+        "false" => return EvalResult.code(1)
+        "exit" => return st.builtin_exit_eval(args)
+        "return" => return st.builtin_return(args)
+        "break" => return st.builtin_break(args)
+        "continue" => return st.builtin_continue(args)
+        "shift" => return st.builtin_shift(args)
+        "set" => return st.builtin_set(args)
+        "shopt" => return st.builtin_shopt(args)
+        "read" => return st.builtin_read(args, mut sb)
+        "eval" => return st.builtin_eval(args, mut sb)
+        "source" | "." => return st.builtin_source(args, mut sb)
+        "let" => return st.builtin_let(args)
+        "export" => return st.builtin_export_str(args)
+        "unset" => return st.builtin_unset_eval(args)
+        "local" => return st.builtin_local_str(args)
+        "declare" | "typeset" => return st.builtin_declare_str(args)
+        "type" => return st.builtin_type(args)
+        "command" => return st.builtin_command(args, mut sb)
+        "test" => return st.builtin_test_eval(args, false)
+        "[" => return st.builtin_test_eval(args, true)
+        _ => {}
+    }
+
+    // 3. Fall through to dispatch_builtin
+    let stdin_str = sb.remaining()
+    if consumes_all_stdin(cmd_name, args) {
+        sb.pos = sb.data.len()
+    }
+    let res = dispatch_builtin(mut st, cmd_name, args, stdin_str)
+    EvalResult.from_cmd(res)
 }
 
-priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind>, res: CmdResult) -> CmdResult {
-    let out_text = res.stdout.clone()
-    let err_text = res.stderr.clone()
-    let out_redirected = false
-    let err_redirected = false
+priv fn consumes_all_stdin(cmd_name: str, args: Vec<str>) -> bool {
+    if cmd_name != "cat" {
+        return false
+    }
+    let has_file = false
+    for a in args {
+        if a == "-" {
+            return true
+        }
+        if !a.starts_with("-") {
+            has_file = true
+        }
+    }
+    !has_file
+}
+
+priv fn ShellState.eval_function_call(
+    mut st: ShellState,
+    func_body: Command,
+    args: Vec<str>,
+    mut sb: StdinBuf
+) -> EvalResult {
+    if st.call_depth >= 64 {
+        return EvalResult.err(1, "bloodkit: maximum function recursion depth exceeded\n")
+    }
+    let saved_params = std.mem.replace(mut st.pos_params, move args.clone())
+    let saved_loop_depth = st.loop_depth
+    st.loop_depth = 0
+    st.local_frames.push(Map.new<str, SavedVar>())
+    st.call_depth += 1
+
+    let res = st.eval_command(func_body, mut sb, false)
+
+    st.call_depth -= 1
+    st.loop_depth = saved_loop_depth
+    st.pos_params = saved_params
+    st.pop_local_frame()
+
+    match res.flow {
+        FlowKind.Return { code } => EvalResult {
+            exit_code: code
+            stdout: res.stdout
+            stderr: res.stderr
+            flow: FlowKind.None
+        }
+        _ => res
+    }
+}
+
+priv fn ShellState.pop_local_frame(mut st: ShellState) -> () {
+    if st.local_frames.is_empty() {
+        return
+    }
+    let last_idx = st.local_frames.len() - 1
+    let frame = st.local_frames[last_idx].clone()
+    st.local_frames.truncate(last_idx)
+    for k in frame.keys_view() {
+        if frame.lookup(k) is .Some(sv) {
+            st.restore_var(k, sv)
+        }
+    }
+}
+
+// =========================================================================
+// Redirections
+// =========================================================================
+
+enum FdTarget {
+    TermOut
+    TermErr
+    FileWrite { path: str }
+    FileAppend { path: str }
+    Null
+}
+
+priv fn ShellState.resolve_input_redirs(
+    mut st: ShellState,
+    redirs: Vec<RedirKind>,
+    mut exp_err: str
+) -> Result<Option<str>, EvalResult> {
+    let result: Option<str> = .None
+    let exp_abort = false
+    for r in redirs {
+        match r {
+            RedirKind.In { target } => {
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return .Err(EvalResult { exit_code: 1, stdout: "", stderr: exp_err.clone(), flow: FlowKind.Exit { code: 1 } })
+                }
+                if name == "/dev/null" {
+                    result = .Some("")
+                    continue
+                }
+                let abs = st.vfs.resolve(st.cwd, name)
+                let content = try {
+                    st.vfs.read_file(abs)?
+                } catch {
+                    VfsError.NotFound { .. } => {
+                        return .Err(EvalResult.err(1, "bloodkit: $name: No such file or directory\n"))
+                    }
+                    VfsError.IsDir { .. } => {
+                        return .Err(EvalResult.err(1, "bloodkit: $name: Is a directory\n"))
+                    }
+                    VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        return .Err(EvalResult.err(1, "bloodkit: $name: cannot read file\n"))
+                    }
+                }
+                result = .Some(content)
+            }
+            RedirKind.HereDoc { body, quoted, .. } => {
+                if quoted {
+                    result = .Some(body.clone())
+                } else {
+                    let parts = try {
+                        lex_heredoc_parts(body)?
+                    } catch {
+                        LexError { message } => {
+                            return .Err(EvalResult.err(2, "bloodkit: $message\n"))
+                        }
+                    }
+                    let expanded = st.expand_word_single(Word { parts }, mut exp_err, mut exp_abort)
+                    if exp_abort {
+                        return .Err(EvalResult { exit_code: 1, stdout: "", stderr: exp_err.clone(), flow: FlowKind.Exit { code: 1 } })
+                    }
+                    result = .Some(expanded)
+                }
+            }
+            RedirKind.HereString { word } => {
+                let val = st.expand_word_single(word, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return .Err(EvalResult { exit_code: 1, stdout: "", stderr: exp_err.clone(), flow: FlowKind.Exit { code: 1 } })
+                }
+                let hs = val
+                hs.push("\n")
+                result = .Some(hs)
+            }
+            _ => {}
+        }
+    }
+    .Ok(result)
+}
+
+priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind>, res: EvalResult) -> EvalResult {
+    let fd1 = FdTarget.TermOut
+    let fd2 = FdTarget.TermErr
+    let exp_err = ""
+    let exp_abort = false
 
     for r in redirs {
         match r {
-            RedirKind.ErrToOut => {
-                out_text.push(err_text)
-                err_text = ""
-            }
             RedirKind.Out { target } => {
-                let name = st.expand_word(target)
-                let abs = st.vfs.resolve(st.cwd, name)
-                let ok = try {
-                    st.vfs.write_file(abs, out_text.clone())?
-                    true
-                } catch {
-                    _ => false
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
-                if !ok {
-                    return CmdResult {
-                        exit_code: 1
-                        stdout: ""
-                        stderr: "bloodkit: $name: No such file or directory\n"
+                if name == "/dev/null" {
+                    fd1 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.truncate_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
+                    fd1 = FdTarget.FileWrite { path: abs }
                 }
-                out_redirected = true
             }
             RedirKind.Append { target } => {
-                let name = st.expand_word(target)
-                let abs = st.vfs.resolve(st.cwd, name)
-                let ok = try {
-                    st.vfs.append_file(abs, out_text.clone())?
-                    true
-                } catch {
-                    _ => false
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
-                if !ok {
-                    return CmdResult {
-                        exit_code: 1
-                        stdout: ""
-                        stderr: "bloodkit: $name: No such file or directory\n"
+                if name == "/dev/null" {
+                    fd1 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.touch_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
+                    fd1 = FdTarget.FileAppend { path: abs }
                 }
-                out_redirected = true
             }
             RedirKind.ErrOut { target } => {
-                let name = st.expand_word(target)
-                let abs = st.vfs.resolve(st.cwd, name)
-                let ok = try {
-                    st.vfs.write_file(abs, err_text.clone())?
-                    true
-                } catch {
-                    _ => false
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
-                if !ok {
-                    return CmdResult {
-                        exit_code: 1
-                        stdout: if out_redirected { "" } else { out_text }
-                        stderr: "bloodkit: $name: No such file or directory\n"
+                if name == "/dev/null" {
+                    fd2 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.truncate_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
+                    fd2 = FdTarget.FileWrite { path: abs }
                 }
-                err_redirected = true
             }
             RedirKind.ErrAppend { target } => {
-                let name = st.expand_word(target)
-                let abs = st.vfs.resolve(st.cwd, name)
-                let ok = try {
-                    st.vfs.append_file(abs, err_text.clone())?
-                    true
-                } catch {
-                    _ => false
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                 }
-                if !ok {
-                    return CmdResult {
-                        exit_code: 1
-                        stdout: if out_redirected { "" } else { out_text }
-                        stderr: "bloodkit: $name: No such file or directory\n"
+                if name == "/dev/null" {
+                    fd2 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.touch_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
+                    fd2 = FdTarget.FileAppend { path: abs }
                 }
-                err_redirected = true
             }
-            RedirKind.In { .. } => {}
+            RedirKind.BothOut { target } => {
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                }
+                if name == "/dev/null" {
+                    fd1 = FdTarget.Null
+                    fd2 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.truncate_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                    }
+                    fd1 = FdTarget.FileWrite { path: abs.clone() }
+                    fd2 = FdTarget.FileWrite { path: abs }
+                }
+            }
+            RedirKind.BothAppend { target } => {
+                let name = st.expand_word_single(target, mut exp_err, mut exp_abort)
+                if exp_abort {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                }
+                if name == "/dev/null" {
+                    fd1 = FdTarget.Null
+                    fd2 = FdTarget.Null
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, name)
+                    if !st.touch_vfs_file(abs) {
+                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                    }
+                    fd1 = FdTarget.FileAppend { path: abs.clone() }
+                    fd2 = FdTarget.FileAppend { path: abs }
+                }
+            }
+            RedirKind.ErrToOut => {
+                fd2 = fd1.clone()
+            }
+            RedirKind.OutToErr => {
+                fd1 = fd2.clone()
+            }
+            RedirKind.In { .. } | RedirKind.HereDoc { .. } | RedirKind.HereString { .. } => {}
         }
     }
 
-    CmdResult {
+    let term_out = ""
+    let term_err = exp_err
+
+    // Deliver stdout to fd1
+    match fd1 {
+        FdTarget.TermOut => term_out.push(res.stdout)
+        FdTarget.TermErr => term_err.push(res.stdout)
+        FdTarget.Null => {}
+        FdTarget.FileWrite { path } | FdTarget.FileAppend { path } => {
+            if !res.stdout.is_empty() {
+                let _ = st.append_vfs_file(path, res.stdout)
+            }
+        }
+    }
+
+    // Deliver stderr to fd2
+    match fd2 {
+        FdTarget.TermOut => term_out.push(res.stderr)
+        FdTarget.TermErr => term_err.push(res.stderr)
+        FdTarget.Null => {}
+        FdTarget.FileWrite { path } | FdTarget.FileAppend { path } => {
+            if !res.stderr.is_empty() {
+                let _ = st.append_vfs_file(path, res.stderr)
+            }
+        }
+    }
+
+    EvalResult {
         exit_code: res.exit_code
-        stdout: if out_redirected { "" } else { out_text }
-        stderr: if err_redirected { "" } else { err_text }
-        should_exit: res.should_exit
+        stdout: term_out
+        stderr: term_err
+        flow: res.flow
     }
 }
 
-priv fn ShellState.expand_word(st: ShellState, w: Word) -> str {
-    let out = ""
-    for part in w.parts {
-        match part {
-            WordPart.Literal { text, .. } => out.push(text)
-            WordPart.Var { name, .. } => {
-                if st.vars.lookup(name) is .Some(v) {
-                    out.push(v)
-                }
-            }
-            WordPart.VarDefault { name, fallback, .. } => {
-                match st.vars.lookup(name) {
-                    .Some(v) if !v.is_empty() => out.push(v)
-                    _ => out.push(fallback)
-                }
-            }
-            WordPart.LastStatus { .. } => {
-                std.text.push_i64(mut out, st.last_status.to_i64())
-            }
+priv fn ShellState.truncate_vfs_file(mut st: ShellState, abs: str) -> bool {
+    try {
+        st.vfs.write_file(abs, "")?
+        true
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } |
+            VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+}
+
+priv fn ShellState.touch_vfs_file(mut st: ShellState, abs: str) -> bool {
+    try {
+        st.vfs.append_file(abs, "")?
+        true
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } |
+            VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+}
+
+priv fn ShellState.append_vfs_file(mut st: ShellState, abs: str, chunk: str) -> bool {
+    try {
+        st.vfs.append_file(abs, chunk)?
+        true
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } |
+            VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+}
+
+// =========================================================================
+// Variable & Array Helpers
+// =========================================================================
+
+priv fn ShellState.snapshot_var(st: ShellState, name: str) -> SavedVar {
+    SavedVar {
+        scalar: st.vars.lookup(name)
+        array: st.arrays.lookup(name)
+        was_exported: st.exported.contains(name)
+        was_int: st.int_vars.contains(name)
+    }
+}
+
+priv fn ShellState.restore_var(mut st: ShellState, name: str, sv: SavedVar) -> () {
+    match sv.scalar {
+        .Some(v) => st.vars.insert(name.clone(), v.clone())
+        .None => { let _ = st.vars.remove(name) }
+    }
+    match sv.array {
+        .Some(a) => st.arrays.insert(name.clone(), a.clone())
+        .None => { let _ = st.arrays.remove(name) }
+    }
+    if sv.was_exported {
+        let _ = st.exported.insert(name.clone())
+    } else {
+        let _ = st.exported.remove(name)
+    }
+    if sv.was_int {
+        let _ = st.int_vars.insert(name.clone())
+    } else {
+        let _ = st.int_vars.remove(name)
+    }
+}
+
+priv fn ShellState.restore_saved_vars(mut st: ShellState, saved: Vec<(str, SavedVar)>) -> () {
+    let i = saved.len()
+    while i > 0 {
+        i -= 1
+        let (k, sv) = saved[i].clone()
+        st.restore_var(k, sv)
+    }
+}
+
+priv fn ShellState.save_local_if_needed(mut st: ShellState, name: str) -> () {
+    if st.local_frames.is_empty() {
+        return
+    }
+    let top = st.local_frames.len() - 1
+    if !st.local_frames[top].contains(name) {
+        let snap = st.snapshot_var(name)
+        st.local_frames[top].insert(name.clone(), snap)
+    }
+}
+
+priv fn ShellState.get_scalar(st: ShellState, name: str) -> Option<str> {
+    if st.vars.lookup(name) is .Some(v) {
+        return .Some(v)
+    }
+    if st.arrays.lookup(name) is .Some(arr) {
+        return arr.lookup(0)
+    }
+    .None
+}
+
+priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
+    let val = if st.int_vars.contains(name) {
+        let err = ""
+        match st.eval_arith_str(raw_val, mut err) {
+            .Ok(n) => i64_to_str(n)
+            .Err(_) => "0"
+        }
+    } else {
+        raw_val.clone()
+    }
+    if st.arrays.lookup(name) is .Some(arr) {
+        arr.insert(0, val)
+        st.arrays.insert(name.clone(), arr)
+        return
+    }
+    st.vars.insert(name.clone(), val)
+}
+
+priv fn ShellState.append_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
+    if st.int_vars.contains(name) {
+        let cur = st.get_scalar(name) ?? "0"
+        let err = ""
+        let a = match st.eval_arith_str(cur, mut err) { .Ok(n) => n, .Err(_) => 0 }
+        let b = match st.eval_arith_str(raw_val, mut err) { .Ok(n) => n, .Err(_) => 0 }
+        st.set_scalar(name, i64_to_str(wrap_add(a, b)))
+        return
+    }
+    let cur = st.get_scalar(name) ?? ""
+    cur.push(raw_val)
+    st.set_scalar(name, cur)
+}
+
+priv fn ShellState.get_array_elem(st: ShellState, name: str, idx: i64) -> Option<str> {
+    if name == "BASH_REMATCH" {
+        let resolved = if idx < 0 {
+            let n = st.bash_rematch.len().to_i64()
+            n + idx
+        } else {
+            idx
+        }
+        if resolved < 0 || resolved.to_u64() >= st.bash_rematch.len() {
+            return .None
+        }
+        return .Some(st.bash_rematch[resolved.to_u64()].clone())
+    }
+    if st.arrays.lookup(name) is .Some(arr) {
+        let key = resolve_array_index(arr, idx)
+        let .Some(k) = key else { return .None }
+        return arr.lookup(k)
+    }
+    if idx == 0 || idx == -1 {
+        return st.vars.lookup(name)
+    }
+    .None
+}
+
+priv fn resolve_array_index(arr: Map<u64, str>, idx: i64) -> Option<u64> {
+    if idx >= 0 {
+        return .Some(idx.to_u64())
+    }
+    if arr.len() == 0 {
+        return .None
+    }
+    let max_k: u64 = 0
+    for k in arr.keys_view() {
+        if k > max_k {
+            max_k = k
         }
     }
-    out
+    let target = (max_k.to_i64() + 1) + idx
+    if target < 0 {
+        return .None
+    }
+    .Some(target.to_u64())
+}
+
+priv fn ShellState.set_array_elem(mut st: ShellState, name: str, idx: i64, val: str, append: bool) -> () {
+    let arr = match st.arrays.lookup(name) {
+        .Some(a) => a
+        .None => {
+            let fresh = Map.new<u64, str>()
+            if st.vars.lookup(name) is .Some(old) {
+                fresh.insert(0, old)
+                let _ = st.vars.remove(name)
+            }
+            fresh
+        }
+    }
+    let key = match resolve_array_index(arr, idx) {
+        .Some(k) => k
+        .None => 0
+    }
+    let final_val = if append {
+        let prev = arr.lookup(key) ?? ""
+        if st.int_vars.contains(name) {
+            let err = ""
+            let a = match st.eval_arith_str(prev, mut err) { .Ok(n) => n, .Err(_) => 0 }
+            let b = match st.eval_arith_str(val, mut err) { .Ok(n) => n, .Err(_) => 0 }
+            i64_to_str(wrap_add(a, b))
+        } else {
+            prev.push(val)
+            prev
+        }
+    } else if st.int_vars.contains(name) {
+        let err = ""
+        match st.eval_arith_str(val, mut err) {
+            .Ok(n) => i64_to_str(n)
+            .Err(_) => "0"
+        }
+    } else {
+        val.clone()
+    }
+    arr.insert(key, final_val)
+    st.arrays.insert(name.clone(), arr)
+}
+
+priv fn ShellState.get_array_all(st: ShellState, name: str) -> Vec<str> {
+    if name == "BASH_REMATCH" {
+        return st.bash_rematch.clone()
+    }
+    if st.arrays.lookup(name) is .Some(arr) {
+        let keys = sorted_u64_keys(arr)
+        let out: Vec<str> = []
+        for k in keys {
+            if arr.lookup(k) is .Some(v) {
+                out.push(v)
+            }
+        }
+        return out
+    }
+    if st.vars.lookup(name) is .Some(v) {
+        return [v]
+    }
+    []
+}
+
+priv fn ShellState.get_array_keys(st: ShellState, name: str) -> Vec<str> {
+    if name == "BASH_REMATCH" {
+        let out: Vec<str> = []
+        for i in 0..st.bash_rematch.len() {
+            out.push(std.text.show(i))
+        }
+        return out
+    }
+    if st.arrays.lookup(name) is .Some(arr) {
+        let keys = sorted_u64_keys(arr)
+        let out: Vec<str> = []
+        for k in keys {
+            out.push(std.text.show(k))
+        }
+        return out
+    }
+    if st.vars.contains(name) {
+        return ["0"]
+    }
+    []
+}
+
+priv fn sorted_u64_keys(m: Map<u64, str>) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for k in m.keys_view() {
+        keys.push(k)
+    }
+    keys.sort()
+    keys
+}
+
+priv fn try_split_word_assignment(w: Word) -> Option<LeadingAssign> {
+    if w.parts.is_empty() {
+        return .None
+    }
+    // Assignment name + '=' must be in the first unquoted literal part
+    let first_text = match w.parts[0] {
+        WordPart.Literal { text, quoted } => {
+            if quoted { return .None }
+            text.clone()
+        }
+        _ => return .None
+    }
+    let eq_idx = try {
+        first_text.find("=")?
+    } catch {
+        NotFound {} => return .None
+    }
+    if eq_idx == 0 {
+        return .None
+    }
+    let append = eq_idx >= 2 && first_text.byte(eq_idx - 1) == '+'
+    let lhs_end = if append { eq_idx - 1 } else { eq_idx }
+    let lhs = slice_str(first_text, 0, lhs_end)
+
+    // Build RHS word from remainder of part 0 + remaining parts
+    let rhs_parts: Vec<WordPart> = []
+    let rem = slice_str(first_text, eq_idx + 1, first_text.len())
+    if !rem.is_empty() {
+        if rem == "~" || rem.starts_with("~/") {
+            rhs_parts.push(WordPart.Tilde { user: "" })
+            if rem.len() > 1 {
+                rhs_parts.push(WordPart.Literal { text: slice_str(rem, 1, rem.len()), quoted: false })
+            }
+        } else {
+            rhs_parts.push(WordPart.Literal { text: rem, quoted: false })
+        }
+    }
+    for i in 1..w.parts.len() {
+        rhs_parts.push(w.parts[i].clone())
+    }
+    let rhs_word = Word { parts: rhs_parts }
+
+    // Check `name[idx]=val`
+    if lhs.ends_with("]") {
+        let lb = try {
+            lhs.find("[")?
+        } catch {
+            NotFound {} => return .None
+        }
+        let arr_name = slice_str(lhs, 0, lb)
+        let idx_raw = slice_str(lhs, lb + 1, lhs.len() - 1)
+        if !is_valid_var_name(arr_name) {
+            return .None
+        }
+        return .Some(LeadingAssign.ArrayElem { name: arr_name, index_raw: idx_raw, append, word: rhs_word })
+    }
+
+    if !is_valid_var_name(lhs) {
+        return .None
+    }
+    .Some(LeadingAssign.Scalar { name: lhs, append, word: rhs_word })
+}
+
+priv fn ShellState.apply_assignment(
+    mut st: ShellState,
+    a: LeadingAssign,
+    mut exp_err: str,
+    mut exp_abort: bool,
+    mut cmd_sub_status: Option<i32>
+) -> bool {
+    match a {
+        LeadingAssign.Scalar { name, append, word } => {
+            let val = st.expand_word_single_tracking(word, mut exp_err, mut exp_abort, mut cmd_sub_status)
+            if exp_abort { return false }
+            if append {
+                st.append_scalar(name, val)
+            } else {
+                st.set_scalar(name, val)
+            }
+            true
+        }
+        LeadingAssign.ArrayElem { name, index_raw, append, word } => {
+            let idx = match st.eval_arith_str(index_raw, mut exp_err) {
+                .Ok(n) => n
+                .Err(msg) => {
+                    exp_err.push("bloodkit: $msg\n")
+                    return false
+                }
+            }
+            let val = st.expand_word_single_tracking(word, mut exp_err, mut exp_abort, mut cmd_sub_status)
+            if exp_abort { return false }
+            st.set_array_elem(name, idx, val, append)
+            true
+        }
+        LeadingAssign.ArrayLit { name, append, elements } => {
+            let arr = if append {
+                match st.arrays.lookup(name) {
+                    .Some(existing) => existing
+                    .None => {
+                        let fresh = Map.new<u64, str>()
+                        if st.vars.lookup(name) is .Some(old) {
+                            fresh.insert(0, old)
+                            let _ = st.vars.remove(name)
+                        }
+                        fresh
+                    }
+                }
+            } else {
+                let _ = st.vars.remove(name)
+                Map.new<u64, str>()
+            }
+            let next_idx: u64 = 0
+            if append && arr.len() > 0 {
+                let max_k: u64 = 0
+                for k in arr.keys_view() {
+                    if k > max_k { max_k = k }
+                }
+                next_idx = max_k + 1
+            }
+            for elem_w in elements {
+                let expanded = st.expand_words(elem_w, mut exp_err, mut exp_abort)
+                if exp_abort { return false }
+                for item in expanded {
+                    arr.insert(next_idx, item.clone())
+                    next_idx += 1
+                }
+            }
+            st.arrays.insert(name.clone(), arr)
+            true
+        }
+    }
 }
 
 pub fn parse_assignment(s: str) -> Option<(str, str)> {
@@ -351,4 +1830,3766 @@ pub fn parse_assignment(s: str) -> Option<(str, str)> {
     let key = slice_str(s, 0, eq_idx)
     let val = slice_str(s, eq_idx + 1, s.len())
     .Some((key, val))
+}
+
+// =========================================================================
+// Word Expansion Pipeline
+// =========================================================================
+
+struct ExpSeg {
+    text: str
+    quoted: bool
+    from_exp: bool
+    is_boundary: bool
+}
+
+priv fn ShellState.expand_words(mut st: ShellState, w: Word, mut exp_err: str, mut exp_abort: bool) -> Vec<str> {
+    // Stage 1: Brace expansion on unquoted literals
+    let brace_words = expand_braces_word(w)
+    let out: Vec<str> = []
+    for bw in brace_words {
+        let expanded = st.expand_one_word_multi(bw, mut exp_err, mut exp_abort)
+        if exp_abort { return [] }
+        for item in expanded {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+priv fn ShellState.expand_one_word_multi(mut st: ShellState, w: Word, mut exp_err: str, mut exp_abort: bool) -> Vec<str> {
+    let segs: Vec<ExpSeg> = []
+    let had_quoted = false
+
+    for part in w.parts {
+        match part {
+            WordPart.Literal { text, quoted } => {
+                if quoted { had_quoted = true }
+                segs.push(ExpSeg { text: text.clone(), quoted, from_exp: false, is_boundary: false })
+            }
+            WordPart.Tilde { .. } => {
+                let home = st.vars.lookup("HOME") ?? "~"
+                segs.push(ExpSeg { text: home, quoted: true, from_exp: false, is_boundary: false })
+            }
+            WordPart.CmdSub { script, quoted } => {
+                if quoted { had_quoted = true }
+                let (val, _) = st.eval_cmd_sub(script, mut exp_err)
+                segs.push(ExpSeg { text: val, quoted, from_exp: true, is_boundary: false })
+            }
+            WordPart.Arith { expr, quoted } => {
+                if quoted { had_quoted = true }
+                let val = match st.eval_arith_str(expr, mut exp_err) {
+                    .Ok(n) => i64_to_str(n)
+                    .Err(msg) => {
+                        exp_err.push("bloodkit: $msg\n")
+                        exp_abort = true
+                        return []
+                    }
+                }
+                segs.push(ExpSeg { text: val, quoted, from_exp: true, is_boundary: false })
+            }
+            WordPart.Param { name, subscript, op, quoted } => {
+                let is_at = (name == "@" && subscript.is_none()) ||
+                    subscript_is_at(subscript)
+                if is_at {
+                    let items = st.expand_param_list(name, subscript, op, quoted, mut exp_err, mut exp_abort)
+                    if exp_abort { return [] }
+                    if items.is_empty() {
+                        // "$@" with 0 elements must NOT force an empty word by itself
+                        continue
+                    }
+                    if quoted { had_quoted = true }
+                    for idx in 0..items.len() {
+                        if idx > 0 {
+                            segs.push(ExpSeg { text: "", quoted: true, from_exp: true, is_boundary: true })
+                        }
+                        segs.push(ExpSeg { text: items[idx].clone(), quoted, from_exp: true, is_boundary: false })
+                    }
+                } else {
+                    if quoted { had_quoted = true }
+                    let val = st.expand_param_scalar(name, subscript, op, quoted, mut exp_err, mut exp_abort)
+                    if exp_abort { return [] }
+                    segs.push(ExpSeg { text: val, quoted, from_exp: true, is_boundary: false })
+                }
+            }
+        }
+    }
+
+    // Split segments into word-chunks (respecting array boundaries and IFS splitting)
+    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+    let chunked = split_segs_by_ifs(segs, ifs, had_quoted)
+
+    // Stage 5: Pathname globbing on each chunk
+    let final_words: Vec<str> = []
+    for chunk in chunked {
+        if !st.opt_noglob && chunk_has_unquoted_glob(chunk) {
+            let matches = st.expand_glob_chunk(chunk)
+            if !matches.is_empty() {
+                for m in matches {
+                    final_words.push(m.clone())
+                }
+            } else if !st.shopt_nullglob {
+                final_words.push(join_chunk_text(chunk))
+            }
+        } else {
+            final_words.push(join_chunk_text(chunk))
+        }
+    }
+    final_words
+}
+
+priv fn ShellState.expand_word_single(mut st: ShellState, w: Word, mut exp_err: str, mut exp_abort: bool) -> str {
+    let dummy: Option<i32> = .None
+    st.expand_word_single_tracking(w, mut exp_err, mut exp_abort, mut dummy)
+}
+
+priv fn ShellState.expand_word_single_tracking(
+    mut st: ShellState,
+    w: Word,
+    mut exp_err: str,
+    mut exp_abort: bool,
+    mut cmd_sub_status: Option<i32>
+) -> str {
+    let out = ""
+    for part in w.parts {
+        match part {
+            WordPart.Literal { text, .. } => out.push(text)
+            WordPart.Tilde { .. } => {
+                let home = st.vars.lookup("HOME") ?? "~"
+                out.push(home)
+            }
+            WordPart.CmdSub { script, .. } => {
+                let (val, code) = st.eval_cmd_sub(script, mut exp_err)
+                cmd_sub_status = .Some(code)
+                out.push(val)
+            }
+            WordPart.Arith { expr, .. } => {
+                match st.eval_arith_str(expr, mut exp_err) {
+                    .Ok(n) => out.push(i64_to_str(n))
+                    .Err(msg) => {
+                        exp_err.push("bloodkit: $msg\n")
+                        exp_abort = true
+                        return ""
+                    }
+                }
+            }
+            WordPart.Param { name, subscript, op, quoted } => {
+                let val = st.expand_param_scalar(name, subscript, op, quoted, mut exp_err, mut exp_abort)
+                if exp_abort { return "" }
+                out.push(val)
+            }
+        }
+    }
+    out
+}
+
+priv fn ShellState.expand_word_glob_pat(
+    mut st: ShellState,
+    w: Word,
+    mut exp_err: str,
+    mut exp_abort: bool
+) -> Vec<GlobUnit> {
+    let chunks: Vec<(str, bool)> = []
+    for part in w.parts {
+        match part {
+            WordPart.Literal { text, quoted } => chunks.push((text.clone(), quoted))
+            WordPart.Tilde { .. } => {
+                let home = st.vars.lookup("HOME") ?? "~"
+                chunks.push((home, true))
+            }
+            WordPart.CmdSub { script, quoted } => {
+                let (val, _) = st.eval_cmd_sub(script, mut exp_err)
+                chunks.push((val, quoted))
+            }
+            WordPart.Arith { expr, quoted } => {
+                match st.eval_arith_str(expr, mut exp_err) {
+                    .Ok(n) => chunks.push((i64_to_str(n), quoted))
+                    .Err(msg) => {
+                        exp_err.push("bloodkit: $msg\n")
+                        exp_abort = true
+                        return []
+                    }
+                }
+            }
+            WordPart.Param { name, subscript, op, quoted } => {
+                let val = st.expand_param_scalar(name, subscript, op, quoted, mut exp_err, mut exp_abort)
+                if exp_abort { return [] }
+                chunks.push((val, quoted))
+            }
+        }
+    }
+    compile_glob_chunks(chunks)
+}
+
+priv fn ShellState.expand_word_regex(
+    mut st: ShellState,
+    w: Word,
+    mut exp_err: str,
+    mut exp_abort: bool
+) -> str {
+    let out = ""
+    for part in w.parts {
+        match part {
+            WordPart.Literal { text, quoted } => {
+                if quoted {
+                    out.push(escape_ere_literal(text))
+                } else {
+                    out.push(text)
+                }
+            }
+            WordPart.Tilde { .. } => {
+                let home = st.vars.lookup("HOME") ?? "~"
+                out.push(escape_ere_literal(home))
+            }
+            WordPart.CmdSub { script, quoted } => {
+                let (val, _) = st.eval_cmd_sub(script, mut exp_err)
+                if quoted { out.push(escape_ere_literal(val)) } else { out.push(val) }
+            }
+            WordPart.Arith { expr, quoted } => {
+                match st.eval_arith_str(expr, mut exp_err) {
+                    .Ok(n) => {
+                        let s = i64_to_str(n)
+                        if quoted { out.push(escape_ere_literal(s)) } else { out.push(s) }
+                    }
+                    .Err(msg) => {
+                        exp_err.push("bloodkit: $msg\n")
+                        exp_abort = true
+                        return ""
+                    }
+                }
+            }
+            WordPart.Param { name, subscript, op, quoted } => {
+                let val = st.expand_param_scalar(name, subscript, op, quoted, mut exp_err, mut exp_abort)
+                if exp_abort { return "" }
+                if quoted { out.push(escape_ere_literal(val)) } else { out.push(val) }
+            }
+        }
+    }
+    out
+}
+
+priv fn escape_ere_literal(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '.' || c == '^' || c == '$' || c == '*' || c == '+' || c == '?' ||
+            c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' ||
+            c == '|' || c == '\\' {
+            b.push_byte('\\')
+        }
+        b.push_byte(c)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn ShellState.eval_cmd_sub(mut st: ShellState, script: str, mut exp_err: str) -> (str, i32) {
+    if st.call_depth >= 64 {
+        exp_err.push("bloodkit: maximum recursion depth exceeded in command substitution\n")
+        return ("", 1)
+    }
+    let tokens = try {
+        tokenize(script)?
+    } catch {
+        LexError { message } => {
+            exp_err.push("bloodkit: syntax error: $message\n")
+            return ("", 2)
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            exp_err.push("bloodkit: $message\n")
+            return ("", 2)
+        }
+    }
+    let sub_st = st.clone_for_subshell()
+    sub_st.call_depth = st.call_depth + 1
+    let sb = StdinBuf { data: "", pos: 0 }
+    let res = sub_st.eval_list(prog, mut sb, false)
+    st.restore_vfs_from_subshell(mut sub_st)
+    exp_err.push(res.stderr)
+
+    // Strip all trailing newlines
+    let out = res.stdout
+    let end = out.len()
+    while end > 0 && out.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    (slice_str(out, 0, end), res.exit_code)
+}
+
+// =========================================================================
+// Parameter Expansion Implementation
+// =========================================================================
+
+priv fn subscript_is_at(sub: Option<Word>) -> bool {
+    let .Some(w) = sub else { return false }
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        WordPart.Literal { text, .. } => text == "@"
+        _ => false
+    }
+}
+
+priv fn subscript_is_star(sub: Option<Word>) -> bool {
+    let .Some(w) = sub else { return false }
+    if w.parts.len() != 1 { return false }
+    match w.parts[0] {
+        WordPart.Literal { text, .. } => text == "*"
+        _ => false
+    }
+}
+
+priv fn ShellState.ifs_join_sep(st: ShellState) -> str {
+    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+    if ifs.is_empty() {
+        return ""
+    }
+    slice_str(ifs, 0, 1)
+}
+
+priv fn ShellState.read_param_raw(
+    mut st: ShellState,
+    name: str,
+    subscript: Option<Word>,
+    mut exp_err: str
+) -> Option<str> {
+    if subscript is .Some(sub_w) {
+        if subscript_is_at(.Some(sub_w.clone())) {
+            let items = st.get_array_all(name)
+            if items.is_empty() { return .None }
+            return .Some(std.text.join(items, " "))
+        }
+        if subscript_is_star(.Some(sub_w.clone())) {
+            let items = st.get_array_all(name)
+            if items.is_empty() { return .None }
+            return .Some(std.text.join(items, st.ifs_join_sep()))
+        }
+        let dummy_abort = false
+        let sub_str = st.expand_word_single(sub_w, mut exp_err, mut dummy_abort)
+        let idx = match st.eval_arith_str(sub_str, mut exp_err) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        return st.get_array_elem(name, idx)
+    }
+
+    if name == "?" { return .Some(i64_to_str(st.last_status.to_i64())) }
+    if name == "#" { return .Some(std.text.show(st.pos_params.len())) }
+    if name == "0" { return .Some(st.script_name.clone()) }
+    if name == "$" { return .Some("1") }
+    if name == "!" { return .None }
+    if name == "-" {
+        let flags = ""
+        if st.opt_errexit { flags.push("e") }
+        if st.opt_noglob { flags.push("f") }
+        if st.opt_nounset { flags.push("u") }
+        return .Some(flags)
+    }
+    if name == "@" {
+        if st.pos_params.is_empty() { return .None }
+        return .Some(std.text.join(st.pos_params, " "))
+    }
+    if name == "*" {
+        if st.pos_params.is_empty() { return .None }
+        return .Some(std.text.join(st.pos_params, st.ifs_join_sep()))
+    }
+    if is_all_digits(name) {
+        let idx = parse_u64_safe(name)
+        if idx == 0 { return .Some(st.script_name.clone()) }
+        if idx <= st.pos_params.len() {
+            return .Some(st.pos_params[idx - 1].clone())
+        }
+        return .None
+    }
+    st.get_scalar(name)
+}
+
+priv fn ShellState.expand_param_list(
+    mut st: ShellState,
+    name: str,
+    subscript: Option<Word>,
+    op: ParamOp,
+    _quoted: bool,
+    mut exp_err: str,
+    mut exp_abort: bool
+) -> Vec<str> {
+    // Handle ${!arr[@]}
+    if op is ParamOp.ArrayKeys {
+        return st.get_array_keys(name)
+    }
+    // Handle ${#arr[@]}
+    if op is ParamOp.Len {
+        let items = if name == "@" && subscript.is_none() {
+            st.pos_params.clone()
+        } else {
+            st.get_array_all(name)
+        }
+        return [std.text.show(items.len())]
+    }
+
+    let items = if name == "@" && subscript.is_none() {
+        st.pos_params.clone()
+    } else {
+        st.get_array_all(name)
+    }
+
+    match op {
+        ParamOp.Plain => items
+        ParamOp.Substring { offset, length } => {
+            let off_val = match st.eval_arith_str(offset, mut exp_err) {
+                .Ok(n) => n
+                .Err(msg) => {
+                    exp_err.push("bloodkit: $msg\n")
+                    exp_abort = true
+                    return []
+                }
+            }
+            let total = items.len().to_i64()
+            let start = if off_val < 0 { total + off_val } else { off_val }
+            if start < 0 || start >= total {
+                return []
+            }
+            let s_u = start.to_u64()
+            let end_u = match length {
+                .None => items.len()
+                .Some(len_s) => {
+                    let len_val = match st.eval_arith_str(len_s, mut exp_err) {
+                        .Ok(n) => n
+                        .Err(msg) => {
+                            exp_err.push("bloodkit: $msg\n")
+                            exp_abort = true
+                            return []
+                        }
+                    }
+                    if len_val < 0 {
+                        exp_err.push("bloodkit: substring expression < 0\n")
+                        exp_abort = true
+                        return []
+                    }
+                    let e = s_u + len_val.to_u64()
+                    if e > items.len() { items.len() } else { e }
+                }
+            }
+            let sliced: Vec<str> = []
+            for idx in s_u..end_u {
+                sliced.push(items[idx].clone())
+            }
+            sliced
+        }
+        ParamOp.DefaultUnsetOrEmpty { word } => {
+            if items.is_empty() {
+                return [st.expand_word_single(word, mut exp_err, mut exp_abort)]
+            }
+            items
+        }
+        ParamOp.DefaultUnset { word } => {
+            if items.is_empty() {
+                return [st.expand_word_single(word, mut exp_err, mut exp_abort)]
+            }
+            items
+        }
+        ParamOp.AltSetNonEmpty { word } | ParamOp.AltSet { word } => {
+            if !items.is_empty() {
+                return [st.expand_word_single(word, mut exp_err, mut exp_abort)]
+            }
+            []
+        }
+        _ => {
+            // Apply element-wise transform
+            let out: Vec<str> = []
+            for item in items {
+                let transformed = st.apply_param_transform(item, op, mut exp_err, mut exp_abort)
+                if exp_abort { return [] }
+                out.push(transformed)
+            }
+            out
+        }
+    }
+}
+
+priv fn ShellState.expand_param_scalar(
+    mut st: ShellState,
+    name: str,
+    subscript: Option<Word>,
+    op: ParamOp,
+    _quoted: bool,
+    mut exp_err: str,
+    mut exp_abort: bool
+) -> str {
+    if op is ParamOp.ArrayKeys {
+        let keys = st.get_array_keys(name)
+        let sep = if subscript_is_star(subscript) { st.ifs_join_sep() } else { " " }
+        return std.text.join(keys, sep)
+    }
+    if op is ParamOp.Indirect {
+        let target_name = st.read_param_raw(name, subscript, mut exp_err) ?? ""
+        if target_name.is_empty() {
+            return ""
+        }
+        return st.read_param_raw(target_name, .None, mut exp_err) ?? ""
+    }
+    if op is ParamOp.Len {
+        if subscript_is_at(subscript) || subscript_is_star(subscript) {
+            return std.text.show(st.get_array_all(name).len())
+        }
+        if name == "@" || name == "*" {
+            return std.text.show(st.pos_params.len())
+        }
+        let raw_opt = st.read_param_raw(name, subscript, mut exp_err)
+        let val = match raw_opt {
+            .Some(v) => v
+            .None => {
+                if st.opt_nounset && !is_special_param(name) {
+                    exp_err.push("bloodkit: $name: unbound variable\n")
+                    exp_abort = true
+                    return ""
+                }
+                ""
+            }
+        }
+        return std.text.show(utf8_char_count(val))
+    }
+
+    let raw_opt = st.read_param_raw(name, subscript, mut exp_err)
+
+    match op {
+        ParamOp.Plain => {
+            match raw_opt {
+                .Some(v) => v
+                .None => {
+                    if st.opt_nounset && !is_special_param(name) {
+                        exp_err.push("bloodkit: $name: unbound variable\n")
+                        exp_abort = true
+                        return ""
+                    }
+                    ""
+                }
+            }
+        }
+        ParamOp.DefaultUnsetOrEmpty { word } => {
+            match raw_opt {
+                .Some(v) if !v.is_empty() => v
+                _ => st.expand_word_single(word, mut exp_err, mut exp_abort)
+            }
+        }
+        ParamOp.DefaultUnset { word } => {
+            match raw_opt {
+                .Some(v) => v
+                .None => st.expand_word_single(word, mut exp_err, mut exp_abort)
+            }
+        }
+        ParamOp.AssignUnsetOrEmpty { word } => {
+            match raw_opt {
+                .Some(v) if !v.is_empty() => v
+                _ => {
+                    let val = st.expand_word_single(word, mut exp_err, mut exp_abort)
+                    if exp_abort { return "" }
+                    st.assign_param_target(name, subscript, val, mut exp_err)
+                    val
+                }
+            }
+        }
+        ParamOp.AssignUnset { word } => {
+            match raw_opt {
+                .Some(v) => v
+                .None => {
+                    let val = st.expand_word_single(word, mut exp_err, mut exp_abort)
+                    if exp_abort { return "" }
+                    st.assign_param_target(name, subscript, val, mut exp_err)
+                    val
+                }
+            }
+        }
+        ParamOp.AltSetNonEmpty { word } => {
+            match raw_opt {
+                .Some(v) if !v.is_empty() => st.expand_word_single(word, mut exp_err, mut exp_abort)
+                _ => ""
+            }
+        }
+        ParamOp.AltSet { word } => {
+            match raw_opt {
+                .Some(_) => st.expand_word_single(word, mut exp_err, mut exp_abort)
+                .None => ""
+            }
+        }
+        ParamOp.ErrUnsetOrEmpty { word } => {
+            match raw_opt {
+                .Some(v) if !v.is_empty() => v
+                _ => {
+                    let msg = st.expand_word_single(word, mut exp_err, mut exp_abort)
+                    let final_msg = if msg.is_empty() { "parameter null or not set" } else { msg }
+                    exp_err.push("bloodkit: $name: $final_msg\n")
+                    exp_abort = true
+                    ""
+                }
+            }
+        }
+        ParamOp.ErrUnset { word } => {
+            match raw_opt {
+                .Some(v) => v
+                .None => {
+                    let msg = st.expand_word_single(word, mut exp_err, mut exp_abort)
+                    let final_msg = if msg.is_empty() { "parameter not set" } else { msg }
+                    exp_err.push("bloodkit: $name: $final_msg\n")
+                    exp_abort = true
+                    ""
+                }
+            }
+        }
+        _ => {
+            let val = match raw_opt {
+                .Some(v) => v
+                .None => {
+                    if st.opt_nounset && !is_special_param(name) {
+                        exp_err.push("bloodkit: $name: unbound variable\n")
+                        exp_abort = true
+                        return ""
+                    }
+                    ""
+                }
+            }
+            st.apply_param_transform(val, op, mut exp_err, mut exp_abort)
+        }
+    }
+}
+
+priv fn ShellState.assign_param_target(mut st: ShellState, name: str, subscript: Option<Word>, val: str, mut exp_err: str) -> () {
+    if subscript is .Some(sub_w) {
+        let dummy = false
+        let sub_s = st.expand_word_single(sub_w, mut exp_err, mut dummy)
+        let idx = match st.eval_arith_str(sub_s, mut exp_err) {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        st.set_array_elem(name, idx, val, false)
+    } else if is_valid_var_name(name) {
+        st.set_scalar(name, val)
+    }
+}
+
+priv fn ShellState.apply_param_transform(
+    mut st: ShellState,
+    val: str,
+    op: ParamOp,
+    mut exp_err: str,
+    mut exp_abort: bool
+) -> str {
+    match op {
+        ParamOp.TrimPrefixShort { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_trim_prefix(val, units, false)
+        }
+        ParamOp.TrimPrefixLong { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_trim_prefix(val, units, true)
+        }
+        ParamOp.TrimSuffixShort { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_trim_suffix(val, units, false)
+        }
+        ParamOp.TrimSuffixLong { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_trim_suffix(val, units, true)
+        }
+        ParamOp.ReplaceFirst { pat, rep } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            let rep_s = st.expand_word_single(rep, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_replace(val, units, rep_s, ReplaceMode.First)
+        }
+        ParamOp.ReplaceAll { pat, rep } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            let rep_s = st.expand_word_single(rep, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_replace(val, units, rep_s, ReplaceMode.All)
+        }
+        ParamOp.ReplacePrefix { pat, rep } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            let rep_s = st.expand_word_single(rep, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_replace(val, units, rep_s, ReplaceMode.Prefix)
+        }
+        ParamOp.ReplaceSuffix { pat, rep } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            let rep_s = st.expand_word_single(rep, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            glob_replace(val, units, rep_s, ReplaceMode.Suffix)
+        }
+        ParamOp.Substring { offset, length } => {
+            let off_val = match st.eval_arith_str(offset, mut exp_err) {
+                .Ok(n) => n
+                .Err(msg) => {
+                    exp_err.push("bloodkit: $msg\n")
+                    exp_abort = true
+                    return ""
+                }
+            }
+            let chars = utf8_char_offsets(val)
+            let total = (chars.len() - 1).to_i64()
+            let start = if off_val < 0 { total + off_val } else { off_val }
+            if start < 0 || start >= total {
+                return ""
+            }
+            let end = match length {
+                .None => total
+                .Some(len_s) => {
+                    let len_val = match st.eval_arith_str(len_s, mut exp_err) {
+                        .Ok(n) => n
+                        .Err(msg) => {
+                            exp_err.push("bloodkit: $msg\n")
+                            exp_abort = true
+                            return ""
+                        }
+                    }
+                    if len_val < 0 {
+                        let e = total + len_val
+                        if e < start { start } else { e }
+                    } else {
+                        let e = start + len_val
+                        if e > total { total } else { e }
+                    }
+                }
+            }
+            let b_start = chars[start.to_u64()]
+            let b_end = chars[end.to_u64()]
+            slice_str(val, b_start, b_end)
+        }
+        ParamOp.UpperFirst { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            case_modify(val, units, true, false)
+        }
+        ParamOp.UpperAll { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            case_modify(val, units, true, true)
+        }
+        ParamOp.LowerFirst { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            case_modify(val, units, false, false)
+        }
+        ParamOp.LowerAll { pat } => {
+            let units = st.expand_word_glob_pat(pat, mut exp_err, mut exp_abort)
+            if exp_abort { return "" }
+            case_modify(val, units, false, true)
+        }
+        _ => val
+    }
+}
+
+priv fn is_special_param(name: str) -> bool {
+    name == "?" || name == "#" || name == "@" || name == "*" ||
+        name == "$" || name == "-" || name == "!" || name == "0"
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn utf8_char_offsets(s: str) -> Vec<u64> {
+    let offs: Vec<u64> = []
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        offs.push(i)
+        let b = s.byte(i)
+        if b < 128 { i += 1 }
+        else if b < 224 { i += 2 }
+        else if b < 240 { i += 3 }
+        else { i += 4 }
+        if i > n { i = n }
+    }
+    offs.push(n)
+    offs
+}
+
+priv fn case_modify(val: str, pat: Vec<GlobUnit>, to_upper: bool, all: bool) -> str {
+    if val.is_empty() { return "" }
+    let b = std.bytes.Bytes.with_capacity(val.len())
+    let n = val.len()
+    for i in 0..n {
+        let c = val.byte(i)
+        let do_check = all || i == 0
+        if do_check {
+            let ch_s = byte_str(c)
+            let matches = if pat.is_empty() { true } else { glob_match_units(pat, ch_s, false) }
+            if matches {
+                if to_upper && c >= 'a' && c <= 'z' {
+                    b.push_byte(c - 32)
+                    continue
+                }
+                if !to_upper && c >= 'A' && c <= 'Z' {
+                    b.push_byte(c + 32)
+                    continue
+                }
+            }
+        }
+        b.push_byte(c)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn byte_str(c: u8) -> str {
+    let b = std.bytes.Bytes.with_capacity(1)
+    b.push_byte(c)
+    b.to_str() ?? ""
+}
+
+// =========================================================================
+// Brace Expansion
+// =========================================================================
+
+priv fn expand_braces_word(w: Word) -> Vec<Word> {
+    // Only expand if there is an unquoted '{' followed by an unquoted '}'
+    let open_seen = false
+    let has_brace = for p in w.parts {
+        if p is WordPart.Literal { text, quoted } {
+            if !quoted {
+                if text.contains("{") { open_seen = true }
+                if open_seen && text.contains("}") {
+                    break true
+                }
+            }
+        }
+    } else {
+        false
+    }
+    if !has_brace {
+        return [w.clone()]
+    }
+    expand_braces_recursive(w, 0)
+}
+
+priv fn expand_braces_recursive(w: Word, depth: u64) -> Vec<Word> {
+    if depth > 8 {
+        return [w.clone()]
+    }
+    // Flatten unquoted literals with markers, or scan parts directly for first valid top-level `{...}`
+    let flat_chars: Vec<(u8, bool, Option<WordPart>)> = []
+    for p in w.parts {
+        match p {
+            WordPart.Literal { text, quoted } => {
+                for i in 0..text.len() {
+                    flat_chars.push((text.byte(i), quoted, .None))
+                }
+            }
+            other => {
+                flat_chars.push((0, true, .Some(other.clone())))
+            }
+        }
+    }
+
+    let n = flat_chars.len()
+    let open_idx: Option<u64> = .None
+    let close_idx: Option<u64> = .None
+    let commas: Vec<u64> = []
+
+    let scan: u64 = 0
+    while scan < n {
+        let (ch, q, part_opt) = flat_chars[scan].clone()
+        if part_opt.is_none() && !q && ch == '{' {
+            // Find matching unquoted '}'
+            let bdepth: u64 = 1
+            let j = scan + 1
+            let local_commas: Vec<u64> = []
+            let matched_close: Option<u64> = .None
+            while j < n {
+                let (c2, q2, p2) = flat_chars[j].clone()
+                if p2.is_none() && !q2 {
+                    if c2 == '{' { bdepth += 1 }
+                    else if c2 == '}' {
+                        bdepth -= 1
+                        if bdepth == 0 {
+                            matched_close = .Some(j)
+                            break
+                        }
+                    } else if c2 == ',' && bdepth == 1 {
+                        local_commas.push(j)
+                    }
+                }
+                j += 1
+            }
+            if matched_close is .Some(ci) {
+                // Valid if has at least one comma OR is a valid sequence `{a..b[..step]}`
+                if !local_commas.is_empty() {
+                    open_idx = .Some(scan)
+                    close_idx = .Some(ci)
+                    commas = local_commas
+                    break
+                }
+                if try_parse_brace_seq(flat_chars, scan + 1, ci) is .Some(_) {
+                    open_idx = .Some(scan)
+                    close_idx = .Some(ci)
+                    break
+                }
+            }
+        }
+        scan += 1
+    }
+
+    let .Some(oi) = open_idx else { return [w.clone()] }
+    let .Some(ci) = close_idx else { return [w.clone()] }
+
+    let prefix = rebuild_word_slice(flat_chars, 0, oi)
+    let suffix = rebuild_word_slice(flat_chars, ci + 1, n)
+
+    let alts: Vec<Word> = []
+    if !commas.is_empty() {
+        let seg_start = oi + 1
+        for cp in commas {
+            alts.push(rebuild_word_slice(flat_chars, seg_start, cp))
+            seg_start = cp + 1
+        }
+        alts.push(rebuild_word_slice(flat_chars, seg_start, ci))
+    } else if try_parse_brace_seq(flat_chars, oi + 1, ci) is .Some(seq_items) {
+        for s in seq_items {
+            alts.push(Word { parts: [WordPart.Literal { text: s.clone(), quoted: false }] })
+        }
+    } else {
+        return [w.clone()]
+    }
+
+    let results: Vec<Word> = []
+    for alt in alts {
+        let combined = concat_words(prefix, alt, suffix)
+        let sub_expanded = expand_braces_recursive(combined, depth + 1)
+        for sw in sub_expanded {
+            results.push(sw.clone())
+            if results.len() >= 4096 {
+                return results
+            }
+        }
+    }
+    results
+}
+
+priv fn rebuild_word_slice(flat: Vec<(u8, bool, Option<WordPart>)>, lo: u64, hi: u64) -> Word {
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+    let cur_quoted = false
+    for i in lo..hi {
+        let (ch, q, part_opt) = flat[i].clone()
+        match part_opt {
+            .Some(p) => {
+                if !buf.is_empty() {
+                    parts.push(WordPart.Literal { text: buf.to_str() ?? "", quoted: cur_quoted })
+                    buf.clear()
+                }
+                parts.push(p)
+            }
+            .None => {
+                if !buf.is_empty() && q != cur_quoted {
+                    parts.push(WordPart.Literal { text: buf.to_str() ?? "", quoted: cur_quoted })
+                    buf.clear()
+                }
+                cur_quoted = q
+                buf.push_byte(ch)
+            }
+        }
+    }
+    if !buf.is_empty() {
+        parts.push(WordPart.Literal { text: buf.to_str() ?? "", quoted: cur_quoted })
+    }
+    Word { parts }
+}
+
+priv fn concat_words(a: Word, b: Word, c: Word) -> Word {
+    let parts: Vec<WordPart> = []
+    for p in a.parts { parts.push(p.clone()) }
+    for p in b.parts { parts.push(p.clone()) }
+    for p in c.parts { parts.push(p.clone()) }
+    Word { parts }
+}
+
+priv fn try_parse_brace_seq(flat: Vec<(u8, bool, Option<WordPart>)>, lo: u64, hi: u64) -> Option<Vec<str>> {
+    let b = std.bytes.Bytes.new()
+    for i in lo..hi {
+        let (ch, q, part_opt) = flat[i].clone()
+        if q || part_opt.is_some() { return .None }
+        b.push_byte(ch)
+    }
+    let inner = b.to_str() ?? ""
+    let d1 = try { inner.find("..")? } catch { NotFound {} => return .None }
+    let s1 = slice_str(inner, 0, d1)
+    let rest = slice_str(inner, d1 + 2, inner.len())
+    let s2 = rest.clone()
+    let step_opt: Option<str> = .None
+    let d2_opt: Option<u64> = try {
+        .Some(rest.find("..")?)
+    } catch {
+        NotFound {} => .None
+    }
+    if d2_opt is .Some(d2) {
+        s2 = slice_str(rest, 0, d2)
+        step_opt = .Some(slice_str(rest, d2 + 2, rest.len()))
+    }
+    if s1.is_empty() || s2.is_empty() { return .None }
+
+    // Try integer sequence
+    if parse_i64_opt(s1) is .Some(a) && parse_i64_opt(s2) is .Some(z) {
+        let step: i64 = match step_opt {
+            .None => 1
+            .Some(st_s) => {
+                let .Some(sv) = parse_i64_opt(st_s) else { return .None }
+                let abs_s = if sv < 0 { -sv } else { sv }
+                if abs_s == 0 { 1 } else { abs_s }
+            }
+        }
+        let pad_width = detect_zero_pad(s1, s2)
+        let out: Vec<str> = []
+        let cur = a
+        if a <= z {
+            while cur <= z && out.len() < 4096 {
+                out.push(format_padded_i64(cur, pad_width))
+                cur += step
+            }
+        } else {
+            while cur >= z && out.len() < 4096 {
+                out.push(format_padded_i64(cur, pad_width))
+                cur -= step
+            }
+        }
+        return .Some(out)
+    }
+
+    // Try single ASCII letter sequence
+    if s1.len() == 1 && s2.len() == 1 {
+        let c1 = s1.byte(0)
+        let c2 = s2.byte(0)
+        if is_ascii_alpha(c1) && is_ascii_alpha(c2) {
+            let step: i64 = match step_opt {
+                .None => 1
+                .Some(st_s) => {
+                    let .Some(sv) = parse_i64_opt(st_s) else { return .None }
+                    let abs_s = if sv < 0 { -sv } else { sv }
+                    if abs_s == 0 { 1 } else { abs_s }
+                }
+            }
+            let out: Vec<str> = []
+            let cur = c1.to_i64()
+            let end = c2.to_i64()
+            if cur <= end {
+                while cur <= end && out.len() < 256 {
+                    out.push(byte_str(cur.to_u8()))
+                    cur += step
+                }
+            } else {
+                while cur >= end && out.len() < 256 {
+                    out.push(byte_str(cur.to_u8()))
+                    cur -= step
+                }
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn detect_zero_pad(a: str, b: str) -> u64 {
+    let a_pad = (a.len() > 1 && a.byte(0) == '0') || (a.len() > 2 && a.byte(0) == '-' && a.byte(1) == '0')
+    let b_pad = (b.len() > 1 && b.byte(0) == '0') || (b.len() > 2 && b.byte(0) == '-' && b.byte(1) == '0')
+    if !a_pad && !b_pad { return 0 }
+    if a.len() >= b.len() { a.len() } else { b.len() }
+}
+
+priv fn format_padded_i64(n: i64, width: u64) -> str {
+    let raw = i64_to_str(n)
+    if width == 0 || raw.len() >= width { return raw }
+    let neg = n < 0
+    let digits = if neg { slice_str(raw, 1, raw.len()) } else { raw }
+    let out = if neg { "-" } else { "" }
+    let need = width - (if neg { 1 } else { 0 })
+    if digits.len() < need {
+        for _ in 0..(need - digits.len()) {
+            out.push("0")
+        }
+    }
+    out.push(digits)
+    out
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// =========================================================================
+// IFS Word Splitting
+// =========================================================================
+
+struct OutPiece {
+    text: str
+    quoted: bool
+}
+
+priv fn is_ifs_ws(c: u8, ifs: str) -> bool {
+    if c != ' ' && c != '\t' && c != '\n' { return false }
+    for i in 0..ifs.len() {
+        if ifs.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn is_ifs_nonws(c: u8, ifs: str) -> bool {
+    if c == ' ' || c == '\t' || c == '\n' { return false }
+    for i in 0..ifs.len() {
+        if ifs.byte(i) == c { return true }
+    }
+    false
+}
+
+priv fn split_segs_by_ifs(segs: Vec<ExpSeg>, ifs: str, had_quoted: bool) -> Vec<Vec<OutPiece>> {
+    let words: Vec<Vec<OutPiece>> = []
+    let cur: Vec<OutPiece> = []
+    let cur_has_content = false
+    let cur_has_quoted = false
+
+    for seg in segs {
+        if seg.is_boundary {
+            words.push(cur)
+            cur = []
+            cur_has_content = false
+            cur_has_quoted = false
+            continue
+        }
+        if seg.quoted || !seg.from_exp || ifs.is_empty() {
+            if !seg.text.is_empty() || seg.quoted {
+                cur.push(OutPiece { text: seg.text.clone(), quoted: seg.quoted })
+                cur_has_content = true
+                if seg.quoted { cur_has_quoted = true }
+            }
+            continue
+        }
+        // Unquoted expansion with non-empty IFS: split according to POSIX/Bash rules
+        let s = seg.text
+        let n = s.len()
+        let i: u64 = 0
+        while i < n {
+            // Skip IFS whitespace
+            let saw_ws = false
+            while i < n && is_ifs_ws(s.byte(i), ifs) {
+                saw_ws = true
+                i += 1
+            }
+            if saw_ws && cur_has_content {
+                words.push(cur)
+                cur = []
+                cur_has_content = false
+                cur_has_quoted = false
+            }
+            if i >= n { break }
+
+            // Check non-whitespace IFS delimiter
+            if is_ifs_nonws(s.byte(i), ifs) {
+                if !saw_ws {
+                    // Emit current word (even if empty if preceded by nonws delim or had quoted)
+                    words.push(cur)
+                    cur = []
+                    cur_has_content = false
+                    cur_has_quoted = false
+                }
+                i += 1
+                // Consume trailing IFS whitespace after non-whitespace delimiter
+                while i < n && is_ifs_ws(s.byte(i), ifs) {
+                    i += 1
+                }
+                continue
+            }
+
+            // Collect regular non-IFS run
+            let run_start = i
+            while i < n && !is_ifs_ws(s.byte(i), ifs) && !is_ifs_nonws(s.byte(i), ifs) {
+                i += 1
+            }
+            let run = slice_str(s, run_start, i)
+            cur.push(OutPiece { text: run, quoted: false })
+            cur_has_content = true
+        }
+    }
+
+    if cur_has_content || cur_has_quoted || (words.is_empty() && had_quoted) {
+        words.push(cur)
+    }
+    words
+}
+
+priv fn chunk_has_unquoted_glob(chunk: Vec<OutPiece>) -> bool {
+    for p in chunk {
+        if !p.quoted {
+            for i in 0..p.text.len() {
+                let c = p.text.byte(i)
+                if c == '*' || c == '?' || c == '[' {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn join_chunk_text(chunk: Vec<OutPiece>) -> str {
+    let out = ""
+    for p in chunk {
+        out.push(p.text)
+    }
+    out
+}
+
+// =========================================================================
+// Pathname Globbing against VFS
+// =========================================================================
+
+priv fn ShellState.expand_glob_chunk(st: ShellState, chunk: Vec<OutPiece>) -> Vec<str> {
+    // Split chunk into path segments separated by '/'
+    let raw_full = join_chunk_text(chunk)
+    let is_abs = raw_full.starts_with("/")
+    let trailing_slash = raw_full.len() > 1 && raw_full.ends_with("/")
+
+    // Build segment patterns: each segment is Vec<(str, bool)>
+    let seg_pats: Vec<Vec<(str, bool)>> = []
+    let cur_seg: Vec<(str, bool)> = []
+    for p in chunk {
+        let s = p.text
+        let q = p.quoted
+        let start: u64 = 0
+        for i in 0..s.len() {
+            if s.byte(i) == '/' {
+                if i > start {
+                    cur_seg.push((slice_str(s, start, i), q))
+                }
+                if !cur_seg.is_empty() {
+                    seg_pats.push(cur_seg)
+                    cur_seg = []
+                }
+                start = i + 1
+            }
+        }
+        if start < s.len() {
+            cur_seg.push((slice_str(s, start, s.len()), q))
+        }
+    }
+    if !cur_seg.is_empty() {
+        seg_pats.push(cur_seg)
+    }
+    if seg_pats.is_empty() {
+        return []
+    }
+
+    let start_dir = if is_abs { "/" } else { st.cwd.clone() }
+    let start_prefix = if is_abs { "/" } else { "" }
+    let candidates: Vec<(str, str)> = [(start_dir, start_prefix)]
+
+    for seg_idx in 0..seg_pats.len() {
+        let seg_chunks = seg_pats[seg_idx].clone()
+        let seg_has_glob = chunks_have_glob(seg_chunks)
+        let seg_lit = chunks_join(seg_chunks)
+        let next_cands: Vec<(str, str)> = []
+
+        if !seg_has_glob {
+            for (abs_dir, disp_prefix) in candidates {
+                let next_abs = normalize_path(abs_dir, seg_lit)
+                if st.vfs.exists(next_abs) {
+                    let next_disp = join_disp(disp_prefix, seg_lit)
+                    next_cands.push((next_abs, next_disp))
+                }
+            }
+        } else {
+            let units = compile_glob_chunks(seg_chunks)
+            let explicit_dot = seg_lit.starts_with(".")
+            let include_hidden = explicit_dot || st.shopt_dotglob
+            for (abs_dir, disp_prefix) in candidates {
+                let entries = try {
+                    st.vfs.list_dir(abs_dir, include_hidden)?
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.IsDir { .. } |
+                        VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => continue
+                }
+                for entry in entries {
+                    if !include_hidden && entry.starts_with(".") {
+                        continue
+                    }
+                    if glob_match_units(units, entry, false) {
+                        let next_abs = normalize_path(abs_dir, entry)
+                        let next_disp = join_disp(disp_prefix, entry)
+                        next_cands.push((next_abs, next_disp))
+                    }
+                }
+            }
+        }
+        candidates = next_cands
+        if candidates.is_empty() {
+            return []
+        }
+    }
+
+    let out: Vec<str> = []
+    for (abs_p, disp_p) in candidates {
+        if trailing_slash {
+            if st.vfs.is_dir(abs_p) {
+                let d = disp_p.clone()
+                d.push("/")
+                out.push(d)
+            }
+        } else {
+            out.push(disp_p.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn join_disp(prefix: str, seg: str) -> str {
+    if prefix.is_empty() { return seg.clone() }
+    if prefix == "/" { return "/$seg" }
+    "$prefix/$seg"
+}
+
+priv fn chunks_have_glob(chunks: Vec<(str, bool)>) -> bool {
+    for (s, q) in chunks {
+        if !q {
+            for i in 0..s.len() {
+                let c = s.byte(i)
+                if c == '*' || c == '?' || c == '[' { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn chunks_join(chunks: Vec<(str, bool)>) -> str {
+    let out = ""
+    for (s, _) in chunks { out.push(s) }
+    out
+}
+
+// =========================================================================
+// Glob Pattern Compiler & Matcher
+// =========================================================================
+
+enum GlobUnit {
+    Star
+    Any
+    Lit { ch: u8 }
+    Class { negated: bool, chars: Vec<u8>, ranges: Vec<(u8, u8)>, posix: Vec<str> }
+}
+
+@derive(Copy, Eq)
+enum ReplaceMode {
+    First
+    All
+    Prefix
+    Suffix
+}
+
+priv fn compile_glob_chunks(chunks: Vec<(str, bool)>) -> Vec<GlobUnit> {
+    // Flatten into (byte, quoted) pairs so bracket classes can span or stay intact
+    let flat: Vec<(u8, bool)> = []
+    for (s, q) in chunks {
+        for i in 0..s.len() {
+            flat.push((s.byte(i), q))
+        }
+    }
+    let units: Vec<GlobUnit> = []
+    let n = flat.len()
+    let i: u64 = 0
+    while i < n {
+        let (c, q) = flat[i]
+        if q {
+            units.push(GlobUnit.Lit { ch: c })
+            i += 1
+            continue
+        }
+        if c == '*' {
+            // Collapse consecutive '*'
+            if units.is_empty() || !(units[units.len() - 1] is GlobUnit.Star) {
+                units.push(GlobUnit.Star)
+            }
+            i += 1
+            continue
+        }
+        if c == '?' {
+            units.push(GlobUnit.Any)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            if try_parse_glob_class(flat, i) is .Some((unit, next_i)) {
+                units.push(unit)
+                i = next_i
+                continue
+            }
+        }
+        units.push(GlobUnit.Lit { ch: c })
+        i += 1
+    }
+    units
+}
+
+priv fn try_parse_glob_class(flat: Vec<(u8, bool)>, start: u64) -> Option<(GlobUnit, u64)> {
+    let n = flat.len()
+    let i = start + 1
+    if i >= n { return .None }
+    let negated = false
+    if flat[i].0 == '!' || flat[i].0 == '^' {
+        negated = true
+        i += 1
+    }
+    let chars: Vec<u8> = []
+    let ranges: Vec<(u8, u8)> = []
+    let posix: Vec<str> = []
+    let first = true
+    while i < n {
+        let (c, _q) = flat[i]
+        if c == ']' && !first {
+            return .Some((GlobUnit.Class { negated, chars, ranges, posix }, i + 1))
+        }
+        first = false
+        // Check POSIX class [:name:]
+        if c == '[' && i + 1 < n && flat[i + 1].0 == ':' {
+            let j = i + 2
+            let name_b = std.bytes.Bytes.new()
+            let found_end = false
+            while j + 1 < n {
+                if flat[j].0 == ':' && flat[j + 1].0 == ']' {
+                    found_end = true
+                    break
+                }
+                name_b.push_byte(flat[j].0)
+                j += 1
+            }
+            if found_end {
+                posix.push(name_b.to_str() ?? "")
+                i = j + 2
+                continue
+            }
+        }
+        // Check range a-z
+        if i + 2 < n && flat[i + 1].0 == '-' && flat[i + 2].0 != ']' {
+            ranges.push((c, flat[i + 2].0))
+            i += 3
+            continue
+        }
+        chars.push(c)
+        i += 1
+    }
+    .None
+}
+
+priv fn match_posix_class(name: str, c: u8) -> bool {
+    if name == "digit" { return c >= '0' && c <= '9' }
+    if name == "lower" { return c >= 'a' && c <= 'z' }
+    if name == "upper" { return c >= 'A' && c <= 'Z' }
+    if name == "alpha" { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+    if name == "alnum" { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+    if name == "space" { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
+    if name == "blank" { return c == ' ' || c == '\t' }
+    if name == "xdigit" { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+    if name == "punct" { return (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+    false
+}
+
+priv fn to_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn glob_unit_matches_byte(u: GlobUnit, c: u8, nocase: bool) -> bool {
+    let tc = if nocase { to_lower_byte(c) } else { c }
+    match u {
+        GlobUnit.Any => true
+        GlobUnit.Lit { ch } => {
+            let pc = if nocase { to_lower_byte(ch) } else { ch }
+            tc == pc
+        }
+        GlobUnit.Class { negated, chars, ranges, posix } => {
+            let hit = class_matches_byte(chars, ranges, posix, c, nocase)
+            if negated { !hit } else { hit }
+        }
+        GlobUnit.Star => false
+    }
+}
+
+priv fn class_matches_byte(
+    chars: Vec<u8>,
+    ranges: Vec<(u8, u8)>,
+    posix: Vec<str>,
+    c: u8,
+    nocase: bool
+) -> bool {
+    let tc = if nocase { to_lower_byte(c) } else { c }
+    for ch in chars {
+        let pc = if nocase { to_lower_byte(ch) } else { ch }
+        if tc == pc { return true }
+    }
+    for (lo, hi) in ranges {
+        let plo = if nocase { to_lower_byte(lo) } else { lo }
+        let phi = if nocase { to_lower_byte(hi) } else { hi }
+        if tc >= plo && tc <= phi { return true }
+    }
+    for pname in posix {
+        if match_posix_class(pname, c) || (nocase && match_posix_class(pname, tc)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn glob_match_units(pat: Vec<GlobUnit>, text: str, nocase: bool) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < tn {
+        if pi < pn && pat[pi] is GlobUnit.Star {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1
+        } else if pi < pn && glob_unit_matches_byte(pat[pi], text.byte(ti), nocase) {
+            pi += 1
+            ti += 1
+        } else if star_pi is .Some(sp) {
+            star_ti += 1
+            ti = star_ti
+            pi = sp + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat[pi] is GlobUnit.Star {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn glob_trim_prefix(val: str, pat: Vec<GlobUnit>, longest: bool) -> str {
+    let n = val.len()
+    if longest {
+        let len = n
+        while true {
+            if glob_match_units(pat, slice_str(val, 0, len), false) {
+                return slice_str(val, len, n)
+            }
+            if len == 0 { break }
+            len -= 1
+        }
+    } else {
+        for len in 0..(n + 1) {
+            if glob_match_units(pat, slice_str(val, 0, len), false) {
+                return slice_str(val, len, n)
+            }
+        }
+    }
+    val.clone()
+}
+
+priv fn glob_trim_suffix(val: str, pat: Vec<GlobUnit>, longest: bool) -> str {
+    let n = val.len()
+    if longest {
+        for pos in 0..(n + 1) {
+            if glob_match_units(pat, slice_str(val, pos, n), false) {
+                return slice_str(val, 0, pos)
+            }
+        }
+    } else {
+        let pos = n
+        while true {
+            if glob_match_units(pat, slice_str(val, pos, n), false) {
+                return slice_str(val, 0, pos)
+            }
+            if pos == 0 { break }
+            pos -= 1
+        }
+    }
+    val.clone()
+}
+
+priv fn glob_replace(val: str, pat: Vec<GlobUnit>, rep: str, mode: ReplaceMode) -> str {
+    if pat.is_empty() {
+        return val.clone()
+    }
+    let n = val.len()
+    match mode {
+        ReplaceMode.Prefix => {
+            let len = n
+            while true {
+                if glob_match_units(pat, slice_str(val, 0, len), false) {
+                    let out = rep.clone()
+                    out.push(slice_str(val, len, n))
+                    return out
+                }
+                if len == 0 { break }
+                len -= 1
+            }
+            val.clone()
+        }
+        ReplaceMode.Suffix => {
+            for pos in 0..(n + 1) {
+                if glob_match_units(pat, slice_str(val, pos, n), false) {
+                    let out = slice_str(val, 0, pos)
+                    out.push(rep)
+                    return out
+                }
+            }
+            val.clone()
+        }
+        ReplaceMode.First | ReplaceMode.All => {
+            let out = ""
+            let i: u64 = 0
+            let replaced_any = false
+            while i <= n {
+                if (mode == ReplaceMode.First && replaced_any) {
+                    out.push(slice_str(val, i, n))
+                    break
+                }
+                // Find longest match starting at i
+                let matched_end: Option<u64> = .None
+                let end = n
+                while end >= i {
+                    if glob_match_units(pat, slice_str(val, i, end), false) {
+                        matched_end = .Some(end)
+                        break
+                    }
+                    if end == 0 { break }
+                    end -= 1
+                }
+                if matched_end is .Some(me) {
+                    if me > i || !replaced_any {
+                        out.push(rep)
+                        replaced_any = true
+                        if me == i {
+                            if i < n {
+                                out.push(byte_str(val.byte(i)))
+                            }
+                            i += 1
+                        } else {
+                            i = me
+                        }
+                        continue
+                    }
+                }
+                if i < n {
+                    out.push(byte_str(val.byte(i)))
+                }
+                i += 1
+            }
+            out
+        }
+    }
+}
+
+// =========================================================================
+// Arithmetic Evaluator ($((...)), ((...)), let, array indices)
+// =========================================================================
+
+@overflow(wrap)
+priv fn wrap_add(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn wrap_neg(a: i64) -> i64 { -a }
+
+@overflow(wrap)
+priv fn wrap_shl(a: i64, b: i64) -> i64 { a << (b & 63) }
+
+@overflow(wrap)
+priv fn wrap_shr(a: i64, b: i64) -> i64 { a >> (b & 63) }
+
+struct ArithParser {
+    src: str
+    pos: u64
+    depth: u64
+}
+
+enum LValue {
+    Scalar { name: str }
+    ArrayElem { name: str, idx: i64 }
+}
+
+priv fn ShellState.eval_arith_str(mut st: ShellState, raw_expr: str, mut exp_err: str) -> Result<i64, str> {
+    st.eval_arith_str_depth(raw_expr, mut exp_err, 0)
+}
+
+priv fn ShellState.eval_arith_str_depth(mut st: ShellState, raw_expr: str, mut exp_err: str, depth: u64) -> Result<i64, str> {
+    if depth > 16 {
+        return .Err("arithmetic recursion limit exceeded")
+    }
+    // Pre-expand $var, ${...}, $(...), $((...)) inside the arithmetic expression
+    let expanded = if raw_expr.contains("$") || raw_expr.contains("`") {
+        let parts = try {
+            lex_arith_expand_parts(raw_expr)?
+        } catch {
+            LexError { message } => return .Err(message)
+        }
+        let dummy_abort = false
+        st.expand_word_single(Word { parts }, mut exp_err, mut dummy_abort)
+    } else {
+        raw_expr.clone()
+    }
+    let trimmed = expanded.trim()
+    if trimmed.is_empty() {
+        return .Ok(0)
+    }
+    let ap = ArithParser { src: trimmed, pos: 0, depth }
+    let val = ap.parse_comma(mut st, mut exp_err)?
+    ap.skip_ws()
+    if ap.pos < ap.src.len() {
+        return .Err("arithmetic syntax error near `${slice_str(ap.src, ap.pos, ap.src.len())}`")
+    }
+    .Ok(val)
+}
+
+priv fn ArithParser.skip_ws(mut ap: ArithParser) -> () {
+    while ap.pos < ap.src.len() {
+        let c = ap.src.byte(ap.pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            ap.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn ArithParser.starts_with(ap: ArithParser, s: str) -> bool {
+    if ap.pos + s.len() > ap.src.len() { return false }
+    for i in 0..s.len() {
+        if ap.src.byte(ap.pos + i) != s.byte(i) { return false }
+    }
+    true
+}
+
+priv fn ArithParser.parse_comma(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let val = ap.parse_assign(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.pos < ap.src.len() && ap.src.byte(ap.pos) == ',' {
+            ap.pos += 1
+            val = ap.parse_assign(mut st, mut exp_err)?
+        } else {
+            break
+        }
+    }
+    .Ok(val)
+}
+
+priv fn ArithParser.parse_assign(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    ap.skip_ws()
+    let saved_pos = ap.pos
+    if ap.try_parse_lvalue(mut st, mut exp_err) is .Some(lv) {
+        ap.skip_ws()
+        let op = ap.try_match_assign_op()
+        if op is .Some(aop) {
+            let rhs = ap.parse_assign(mut st, mut exp_err)?
+            if aop == "=" {
+                write_lvalue(mut st, lv, rhs)
+                return .Ok(rhs)
+            }
+            let cur = read_lvalue(mut st, lv, mut exp_err, ap.depth)?
+            let res = if aop == "+=" {
+                wrap_add(cur, rhs)
+            } else if aop == "-=" {
+                wrap_sub(cur, rhs)
+            } else if aop == "*=" {
+                wrap_mul(cur, rhs)
+            } else if aop == "/=" {
+                if rhs == 0 { return .Err("division by 0") }
+                safe_div(cur, rhs)
+            } else if aop == "%=" {
+                if rhs == 0 { return .Err("division by 0") }
+                safe_rem(cur, rhs)
+            } else if aop == "<<=" {
+                wrap_shl(cur, rhs)
+            } else if aop == ">>=" {
+                wrap_shr(cur, rhs)
+            } else if aop == "&=" {
+                cur & rhs
+            } else if aop == "^=" {
+                cur ^ rhs
+            } else if aop == "|=" {
+                cur | rhs
+            } else {
+                rhs
+            }
+            write_lvalue(mut st, lv, res)
+            return .Ok(res)
+        }
+    }
+    ap.pos = saved_pos
+    ap.parse_ternary(mut st, mut exp_err)
+}
+
+priv fn ArithParser.try_match_assign_op(mut ap: ArithParser) -> Option<str> {
+    if ap.starts_with("<<=") { ap.pos += 3; return .Some("<<=") }
+    if ap.starts_with(">>=") { ap.pos += 3; return .Some(">>=") }
+    if ap.starts_with("+=") { ap.pos += 2; return .Some("+=") }
+    if ap.starts_with("-=") { ap.pos += 2; return .Some("-=") }
+    if ap.starts_with("*=") { ap.pos += 2; return .Some("*=") }
+    if ap.starts_with("/=") { ap.pos += 2; return .Some("/=") }
+    if ap.starts_with("%=") { ap.pos += 2; return .Some("%=") }
+    if ap.starts_with("&=") { ap.pos += 2; return .Some("&=") }
+    if ap.starts_with("^=") { ap.pos += 2; return .Some("^=") }
+    if ap.starts_with("|=") { ap.pos += 2; return .Some("|=") }
+    if ap.starts_with("=") && !ap.starts_with("==") {
+        ap.pos += 1
+        return .Some("=")
+    }
+    .None
+}
+
+priv fn ArithParser.try_parse_lvalue(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Option<LValue> {
+    ap.skip_ws()
+    if ap.pos >= ap.src.len() || !is_var_start(ap.src.byte(ap.pos)) {
+        return .None
+    }
+    let start = ap.pos
+    while ap.pos < ap.src.len() && is_var_char(ap.src.byte(ap.pos)) {
+        ap.pos += 1
+    }
+    let name = slice_str(ap.src, start, ap.pos)
+    if ap.pos < ap.src.len() && ap.src.byte(ap.pos) == '[' {
+        ap.pos += 1
+        let idx = match ap.parse_comma(mut st, mut exp_err) {
+            .Ok(n) => n
+            .Err(_) => return .None
+        }
+        ap.skip_ws()
+        if ap.pos < ap.src.len() && ap.src.byte(ap.pos) == ']' {
+            ap.pos += 1
+            return .Some(LValue.ArrayElem { name, idx })
+        }
+        return .None
+    }
+    .Some(LValue.Scalar { name })
+}
+
+priv fn read_lvalue(mut st: ShellState, lv: LValue, mut exp_err: str, depth: u64) -> Result<i64, str> {
+    let raw_opt = match lv {
+        LValue.Scalar { name } => st.get_scalar(name)
+        LValue.ArrayElem { name, idx } => st.get_array_elem(name, idx)
+    }
+    let .Some(s) = raw_opt else {
+        return .Ok(0)
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .Ok(0)
+    }
+    if parse_arith_int_lit(trimmed) is .Some(n) {
+        return .Ok(n)
+    }
+    st.eval_arith_str_depth(trimmed, mut exp_err, depth + 1)
+}
+
+priv fn write_lvalue(mut st: ShellState, lv: LValue, val: i64) -> () {
+    let s = i64_to_str(val)
+    match lv {
+        LValue.Scalar { name } => st.set_scalar(name, s)
+        LValue.ArrayElem { name, idx } => st.set_array_elem(name, idx, s, false)
+    }
+}
+
+priv fn ArithParser.parse_ternary(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let cond = ap.parse_or(mut st, mut exp_err)?
+    ap.skip_ws()
+    if ap.pos < ap.src.len() && ap.src.byte(ap.pos) == '?' {
+        ap.pos += 1
+        if cond != 0 {
+            let t_val = ap.parse_comma(mut st, mut exp_err)?
+            ap.skip_ws()
+            if ap.pos >= ap.src.len() || ap.src.byte(ap.pos) != ':' {
+                return .Err("expected `:' in ternary expression")
+            }
+            ap.pos += 1
+            ap.skip_ternary_branch()
+            return .Ok(t_val)
+        } else {
+            ap.skip_until_colon()?
+            ap.pos += 1
+            return ap.parse_ternary(mut st, mut exp_err)
+        }
+    }
+    .Ok(cond)
+}
+
+priv fn ArithParser.skip_until_colon(mut ap: ArithParser) -> Result<(), str> {
+    let paren: u64 = 0
+    let q_depth: u64 = 0
+    while ap.pos < ap.src.len() {
+        let c = ap.src.byte(ap.pos)
+        if c == '(' { paren += 1 }
+        else if c == ')' && paren > 0 { paren -= 1 }
+        else if c == '?' && paren == 0 { q_depth += 1 }
+        else if c == ':' && paren == 0 {
+            if q_depth == 0 { return .Ok(()) }
+            q_depth -= 1
+        }
+        ap.pos += 1
+    }
+    .Err("expected `:' in ternary expression")
+}
+
+priv fn ArithParser.skip_ternary_branch(mut ap: ArithParser) -> () {
+    let paren: u64 = 0
+    while ap.pos < ap.src.len() {
+        let c = ap.src.byte(ap.pos)
+        if c == '(' { paren += 1 }
+        else if c == ')' {
+            if paren == 0 { break }
+            paren -= 1
+        } else if (c == ',' || c == ':') && paren == 0 {
+            break
+        }
+        ap.pos += 1
+    }
+}
+
+priv fn ArithParser.parse_or(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_and(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("||") {
+            ap.pos += 2
+            if lhs != 0 {
+                // Short-circuit: parse into dummy/skip or evaluate? Skip safely!
+                ap.skip_logical_rhs(false)
+                lhs = 1
+            } else {
+                let rhs = ap.parse_and(mut st, mut exp_err)?
+                lhs = if rhs != 0 { 1 } else { 0 }
+            }
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_and(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_bitor(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("&&") {
+            ap.pos += 2
+            if lhs == 0 {
+                ap.skip_logical_rhs(true)
+                lhs = 0
+            } else {
+                let rhs = ap.parse_bitor(mut st, mut exp_err)?
+                lhs = if rhs != 0 { 1 } else { 0 }
+            }
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.skip_logical_rhs(mut ap: ArithParser, stop_at_or: bool) -> () {
+    let paren: u64 = 0
+    while ap.pos < ap.src.len() {
+        let c = ap.src.byte(ap.pos)
+        if c == '(' { paren += 1; ap.pos += 1; continue }
+        if c == ')' {
+            if paren == 0 { break }
+            paren -= 1
+            ap.pos += 1
+            continue
+        }
+        if paren == 0 {
+            if c == ',' || c == '?' || c == ':' { break }
+            if ap.starts_with("||") { break }
+            if !stop_at_or && ap.starts_with("&&") {
+                ap.pos += 2
+                continue
+            }
+            if stop_at_or && ap.starts_with("&&") { break }
+        }
+        ap.pos += 1
+    }
+}
+
+priv fn ArithParser.parse_bitor(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_bitxor(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("|") && !ap.starts_with("||") && !ap.starts_with("|=") {
+            ap.pos += 1
+            let rhs = ap.parse_bitxor(mut st, mut exp_err)?
+            lhs = lhs | rhs
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_bitxor(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_bitand(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("^") && !ap.starts_with("^=") {
+            ap.pos += 1
+            let rhs = ap.parse_bitand(mut st, mut exp_err)?
+            lhs = lhs ^ rhs
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_bitand(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_eq(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("&") && !ap.starts_with("&&") && !ap.starts_with("&=") {
+            ap.pos += 1
+            let rhs = ap.parse_eq(mut st, mut exp_err)?
+            lhs = lhs & rhs
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_eq(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_rel(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("==") {
+            ap.pos += 2
+            let rhs = ap.parse_rel(mut st, mut exp_err)?
+            lhs = if lhs == rhs { 1 } else { 0 }
+        } else if ap.starts_with("!=") {
+            ap.pos += 2
+            let rhs = ap.parse_rel(mut st, mut exp_err)?
+            lhs = if lhs != rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_rel(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_shift(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("<=") {
+            ap.pos += 2
+            let rhs = ap.parse_shift(mut st, mut exp_err)?
+            lhs = if lhs <= rhs { 1 } else { 0 }
+        } else if ap.starts_with(">=") {
+            ap.pos += 2
+            let rhs = ap.parse_shift(mut st, mut exp_err)?
+            lhs = if lhs >= rhs { 1 } else { 0 }
+        } else if ap.starts_with("<") && !ap.starts_with("<<") {
+            ap.pos += 1
+            let rhs = ap.parse_shift(mut st, mut exp_err)?
+            lhs = if lhs < rhs { 1 } else { 0 }
+        } else if ap.starts_with(">") && !ap.starts_with(">>") {
+            ap.pos += 1
+            let rhs = ap.parse_shift(mut st, mut exp_err)?
+            lhs = if lhs > rhs { 1 } else { 0 }
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_shift(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_add(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("<<") && !ap.starts_with("<<=") {
+            ap.pos += 2
+            let rhs = ap.parse_add(mut st, mut exp_err)?
+            lhs = wrap_shl(lhs, rhs)
+        } else if ap.starts_with(">>") && !ap.starts_with(">>=") {
+            ap.pos += 2
+            let rhs = ap.parse_add(mut st, mut exp_err)?
+            lhs = wrap_shr(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_add(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_mul(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("+") && !ap.starts_with("+=") && !ap.starts_with("++") {
+            ap.pos += 1
+            let rhs = ap.parse_mul(mut st, mut exp_err)?
+            lhs = wrap_add(lhs, rhs)
+        } else if ap.starts_with("-") && !ap.starts_with("-=") && !ap.starts_with("--") {
+            ap.pos += 1
+            let rhs = ap.parse_mul(mut st, mut exp_err)?
+            lhs = wrap_sub(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn ArithParser.parse_mul(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let lhs = ap.parse_pow(mut st, mut exp_err)?
+    while true {
+        ap.skip_ws()
+        if ap.starts_with("*") && !ap.starts_with("**") && !ap.starts_with("*=") {
+            ap.pos += 1
+            let rhs = ap.parse_pow(mut st, mut exp_err)?
+            lhs = wrap_mul(lhs, rhs)
+        } else if ap.starts_with("/") && !ap.starts_with("/=") {
+            ap.pos += 1
+            let rhs = ap.parse_pow(mut st, mut exp_err)?
+            if rhs == 0 { return .Err("division by 0") }
+            lhs = safe_div(lhs, rhs)
+        } else if ap.starts_with("%") && !ap.starts_with("%=") {
+            ap.pos += 1
+            let rhs = ap.parse_pow(mut st, mut exp_err)?
+            if rhs == 0 { return .Err("division by 0") }
+            lhs = safe_rem(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    .Ok(lhs)
+}
+
+priv fn safe_div(a: i64, b: i64) -> i64 {
+    if a == std.i64.MIN && b == -1 { return std.i64.MIN }
+    a / b
+}
+
+priv fn safe_rem(a: i64, b: i64) -> i64 {
+    if a == std.i64.MIN && b == -1 { return 0 }
+    a % b
+}
+
+priv fn ArithParser.parse_pow(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    let base = ap.parse_unary(mut st, mut exp_err)?
+    ap.skip_ws()
+    if ap.starts_with("**") {
+        ap.pos += 2
+        let exp = ap.parse_pow(mut st, mut exp_err)?
+        if exp < 0 {
+            return .Err("exponent less than 0")
+        }
+        let res: i64 = 1
+        let b = base
+        let e = exp
+        let iters: u64 = 0
+        while e > 0 && iters < 64 {
+            if (e & 1) == 1 {
+                res = wrap_mul(res, b)
+            }
+            b = wrap_mul(b, b)
+            e = e >> 1
+            iters += 1
+        }
+        return .Ok(res)
+    }
+    .Ok(base)
+}
+
+priv fn ArithParser.parse_unary(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    ap.skip_ws()
+    if ap.starts_with("++") {
+        ap.pos += 2
+        let .Some(lv) = ap.try_parse_lvalue(mut st, mut exp_err) else {
+            return .Err("expected variable after `++'")
+        }
+        let cur = read_lvalue(mut st, lv, mut exp_err, ap.depth)?
+        let nxt = wrap_add(cur, 1)
+        write_lvalue(mut st, lv, nxt)
+        return .Ok(nxt)
+    }
+    if ap.starts_with("--") {
+        ap.pos += 2
+        let .Some(lv) = ap.try_parse_lvalue(mut st, mut exp_err) else {
+            return .Err("expected variable after `--'")
+        }
+        let cur = read_lvalue(mut st, lv, mut exp_err, ap.depth)?
+        let nxt = wrap_sub(cur, 1)
+        write_lvalue(mut st, lv, nxt)
+        return .Ok(nxt)
+    }
+    if ap.pos < ap.src.len() {
+        let c = ap.src.byte(ap.pos)
+        if c == '+' {
+            ap.pos += 1
+            return ap.parse_unary(mut st, mut exp_err)
+        }
+        if c == '-' {
+            ap.pos += 1
+            let v = ap.parse_unary(mut st, mut exp_err)?
+            return .Ok(wrap_neg(v))
+        }
+        if c == '!' {
+            ap.pos += 1
+            let v = ap.parse_unary(mut st, mut exp_err)?
+            return .Ok(if v == 0 { 1 } else { 0 })
+        }
+        if c == '~' {
+            ap.pos += 1
+            let v = ap.parse_unary(mut st, mut exp_err)?
+            return .Ok(wrap_sub(wrap_neg(v), 1))
+        }
+    }
+    ap.parse_primary(mut st, mut exp_err)
+}
+
+priv fn ArithParser.parse_primary(mut ap: ArithParser, mut st: ShellState, mut exp_err: str) -> Result<i64, str> {
+    ap.skip_ws()
+    if ap.pos >= ap.src.len() {
+        return .Err("arithmetic syntax error: unexpected end of expression")
+    }
+    let c = ap.src.byte(ap.pos)
+    if c == '(' {
+        ap.pos += 1
+        let v = ap.parse_comma(mut st, mut exp_err)?
+        ap.skip_ws()
+        if ap.pos >= ap.src.len() || ap.src.byte(ap.pos) != ')' {
+            return .Err("arithmetic syntax error: missing `)'")
+        }
+        ap.pos += 1
+        return .Ok(v)
+    }
+    if c >= '0' && c <= '9' {
+        let start = ap.pos
+        while ap.pos < ap.src.len() {
+            let nc = ap.src.byte(ap.pos)
+            if is_var_char(nc) || nc == '#' {
+                ap.pos += 1
+            } else {
+                break
+            }
+        }
+        let lit = slice_str(ap.src, start, ap.pos)
+        let .Some(num) = parse_arith_int_lit(lit) else {
+            return .Err("value too great for base or invalid integer `$lit'")
+        }
+        return .Ok(num)
+    }
+    if is_var_start(c) {
+        let .Some(lv) = ap.try_parse_lvalue(mut st, mut exp_err) else {
+            return .Err("invalid variable reference in arithmetic")
+        }
+        let cur = read_lvalue(mut st, lv, mut exp_err, ap.depth)?
+        ap.skip_ws()
+        if ap.starts_with("++") {
+            ap.pos += 2
+            write_lvalue(mut st, lv, wrap_add(cur, 1))
+            return .Ok(cur)
+        }
+        if ap.starts_with("--") {
+            ap.pos += 2
+            write_lvalue(mut st, lv, wrap_sub(cur, 1))
+            return .Ok(cur)
+        }
+        return .Ok(cur)
+    }
+    .Err("arithmetic syntax error near `${slice_str(ap.src, ap.pos, ap.src.len())}'")
+}
+
+priv fn parse_arith_int_lit(raw: str) -> Option<i64> {
+    if raw.is_empty() { return .None }
+    let neg = false
+    let s = raw.clone()
+    if s.byte(0) == '-' {
+        neg = true
+        s = slice_str(s, 1, s.len())
+    } else if s.byte(0) == '+' {
+        s = slice_str(s, 1, s.len())
+    }
+    if s.is_empty() { return .None }
+
+    // Check base#num
+    let hash_opt: Option<u64> = try { .Some(s.find("#")?) } catch { NotFound {} => .None }
+    if hash_opt is .Some(hi) {
+        let base_s = slice_str(s, 0, hi)
+        let digits = slice_str(s, hi + 1, s.len())
+        let .Some(base) = parse_i64_opt(base_s) else { return .None }
+        if base < 2 || base > 64 || digits.is_empty() { return .None }
+        let acc: i64 = 0
+        for i in 0..digits.len() {
+            let .Some(d) = base_digit(digits.byte(i)) else { return .None }
+            if d >= base { return .None }
+            acc = wrap_add(wrap_mul(acc, base), d)
+        }
+        return .Some(if neg { wrap_neg(acc) } else { acc })
+    }
+
+    // Hex 0x / 0X
+    if s.len() >= 3 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        let acc: i64 = 0
+        for i in 2..s.len() {
+            let .Some(d) = hex_val_i64(s.byte(i)) else { return .None }
+            acc = wrap_add(wrap_mul(acc, 16), d)
+        }
+        return .Some(if neg { wrap_neg(acc) } else { acc })
+    }
+
+    // Octal 0...
+    if s.len() >= 2 && s.byte(0) == '0' {
+        let acc: i64 = 0
+        for i in 1..s.len() {
+            let b = s.byte(i)
+            if b < '0' || b > '7' { return .None }
+            acc = wrap_add(wrap_mul(acc, 8), (b - '0').to_i64())
+        }
+        return .Some(if neg { wrap_neg(acc) } else { acc })
+    }
+
+    // Decimal
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = wrap_add(wrap_mul(acc, 10), (b - '0').to_i64())
+    }
+    .Some(if neg { wrap_neg(acc) } else { acc })
+}
+
+priv fn hex_val_i64(c: u8) -> Option<i64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_i64()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_i64()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_i64()) }
+    .None
+}
+
+priv fn base_digit(c: u8) -> Option<i64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_i64()) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a' + 10).to_i64()) }
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A' + 36).to_i64()) }
+    if c == '@' { return .Some(62) }
+    if c == '_' { return .Some(63) }
+    .None
+}
+
+priv fn i64_to_str(n: i64) -> str {
+    let out = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_u64_safe(s: str) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 0
+    }
+}
+
+// =========================================================================
+// Pure-Blood ERE Regex Engine for [[ =~ ]] & BASH_REMATCH
+// =========================================================================
+
+enum ReNode {
+    Empty
+    Dot
+    AnchorStart
+    AnchorEnd
+    Lit { ch: u8 }
+    Class { negated: bool, chars: Vec<u8>, ranges: Vec<(u8, u8)>, posix: Vec<str> }
+    Seq { items: Vec<ReNode> }
+    Alt { branches: Vec<ReNode> }
+    Group { index: u64, inner: ReNode }
+    GroupEnd { index: u64, start: u64 }
+    Repeat { inner: ReNode, min: u64, max: Option<u64> }
+}
+
+struct ReParser {
+    src: str
+    pos: u64
+    group_count: u64
+}
+
+struct ReCtx {
+    text: str
+    nocase: bool
+    steps: u64
+    max_steps: u64
+    cap_starts: Vec<Option<u64>>
+    cap_ends: Vec<Option<u64>>
+}
+
+priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str) -> bool {
+    let rp = ReParser { src: pattern.clone(), pos: 0, group_count: 0 }
+    let node = match rp.parse_alt() {
+        .Ok(n) => n
+        .Err(_) => {
+            st.bash_rematch = []
+            return false
+        }
+    }
+    let num_groups = rp.group_count + 1
+    let n = text.len()
+    for start in 0..(n + 1) {
+        let starts: Vec<Option<u64>> = []
+        let ends: Vec<Option<u64>> = []
+        for _ in 0..num_groups {
+            starts.push(.None)
+            ends.push(.None)
+        }
+        let ctx = ReCtx {
+            text: text.clone()
+            nocase: st.shopt_nocasematch
+            steps: 0
+            max_steps: 50000
+            cap_starts: starts
+            cap_ends: ends
+        }
+        if re_match_node(node, start, mut ctx) is .Some(end_pos) {
+            let matches: Vec<str> = []
+            matches.push(slice_str(text, start, end_pos))
+            for g in 1..num_groups {
+                match (ctx.cap_starts[g], ctx.cap_ends[g]) {
+                    (.Some(cs), .Some(ce)) => matches.push(slice_str(text, cs, ce))
+                    _ => matches.push("")
+                }
+            }
+            st.bash_rematch = matches
+            return true
+        }
+    }
+    st.bash_rematch = []
+    false
+}
+
+priv fn ReParser.parse_alt(mut rp: ReParser) -> Result<ReNode, str> {
+    let branches: Vec<ReNode> = []
+    branches.push(rp.parse_seq()?)
+    while rp.pos < rp.src.len() && rp.src.byte(rp.pos) == '|' {
+        rp.pos += 1
+        branches.push(rp.parse_seq()?)
+    }
+    if branches.len() == 1 {
+        return .Ok(branches[0].clone())
+    }
+    .Ok(ReNode.Alt { branches })
+}
+
+priv fn ReParser.parse_seq(mut rp: ReParser) -> Result<ReNode, str> {
+    let items: Vec<ReNode> = []
+    while rp.pos < rp.src.len() {
+        let c = rp.src.byte(rp.pos)
+        if c == '|' || c == ')' {
+            break
+        }
+        items.push(rp.parse_quant()?)
+    }
+    if items.is_empty() { return .Ok(ReNode.Empty) }
+    if items.len() == 1 { return .Ok(items[0].clone()) }
+    .Ok(ReNode.Seq { items })
+}
+
+priv fn ReParser.parse_quant(mut rp: ReParser) -> Result<ReNode, str> {
+    let atom = rp.parse_atom()?
+    while rp.pos < rp.src.len() {
+        let c = rp.src.byte(rp.pos)
+        if c == '*' {
+            rp.pos += 1
+            atom = ReNode.Repeat { inner: atom, min: 0, max: .None }
+        } else if c == '+' {
+            rp.pos += 1
+            atom = ReNode.Repeat { inner: atom, min: 1, max: .None }
+        } else if c == '?' {
+            rp.pos += 1
+            atom = ReNode.Repeat { inner: atom, min: 0, max: .Some(1) }
+        } else if c == '{' {
+            if rp.try_parse_brace_quant() is .Some((mn, mx)) {
+                atom = ReNode.Repeat { inner: atom, min: mn, max: mx }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    .Ok(atom)
+}
+
+priv fn ReParser.try_parse_brace_quant(mut rp: ReParser) -> Option<(u64, Option<u64>)> {
+    let saved = rp.pos
+    rp.pos += 1 // skip '{'
+    let n1_start = rp.pos
+    while rp.pos < rp.src.len() && rp.src.byte(rp.pos) >= '0' && rp.src.byte(rp.pos) <= '9' {
+        rp.pos += 1
+    }
+    if rp.pos == n1_start || rp.pos >= rp.src.len() {
+        rp.pos = saved
+        return .None
+    }
+    let min_v = parse_u64_safe(slice_str(rp.src, n1_start, rp.pos))
+    if rp.src.byte(rp.pos) == '}' {
+        rp.pos += 1
+        return .Some((min_v, .Some(min_v)))
+    }
+    if rp.src.byte(rp.pos) != ',' {
+        rp.pos = saved
+        return .None
+    }
+    rp.pos += 1
+    if rp.pos < rp.src.len() && rp.src.byte(rp.pos) == '}' {
+        rp.pos += 1
+        return .Some((min_v, .None))
+    }
+    let n2_start = rp.pos
+    while rp.pos < rp.src.len() && rp.src.byte(rp.pos) >= '0' && rp.src.byte(rp.pos) <= '9' {
+        rp.pos += 1
+    }
+    if rp.pos == n2_start || rp.pos >= rp.src.len() || rp.src.byte(rp.pos) != '}' {
+        rp.pos = saved
+        return .None
+    }
+    let max_v = parse_u64_safe(slice_str(rp.src, n2_start, rp.pos))
+    rp.pos += 1
+    .Some((min_v, .Some(max_v)))
+}
+
+priv fn ReParser.parse_atom(mut rp: ReParser) -> Result<ReNode, str> {
+    let c = rp.src.byte(rp.pos)
+    if c == '^' { rp.pos += 1; return .Ok(ReNode.AnchorStart) }
+    if c == '$' { rp.pos += 1; return .Ok(ReNode.AnchorEnd) }
+    if c == '.' { rp.pos += 1; return .Ok(ReNode.Dot) }
+    if c == '(' {
+        rp.pos += 1
+        rp.group_count += 1
+        let gid = rp.group_count
+        let inner = rp.parse_alt()?
+        if rp.pos >= rp.src.len() || rp.src.byte(rp.pos) != ')' {
+            return .Err("unclosed group in regex")
+        }
+        rp.pos += 1
+        return .Ok(ReNode.Group { index: gid, inner })
+    }
+    if c == '[' {
+        return rp.parse_re_class()
+    }
+    if c == '\\' && rp.pos + 1 < rp.src.len() {
+        let nxt = rp.src.byte(rp.pos + 1)
+        rp.pos += 2
+        if nxt == 'd' { return .Ok(ReNode.Class { negated: false, chars: [], ranges: [], posix: ["digit"] }) }
+        if nxt == 'D' { return .Ok(ReNode.Class { negated: true, chars: [], ranges: [], posix: ["digit"] }) }
+        if nxt == 's' { return .Ok(ReNode.Class { negated: false, chars: [], ranges: [], posix: ["space"] }) }
+        if nxt == 'S' { return .Ok(ReNode.Class { negated: true, chars: [], ranges: [], posix: ["space"] }) }
+        if nxt == 'w' { return .Ok(ReNode.Class { negated: false, chars: ['_'], ranges: [], posix: ["alnum"] }) }
+        if nxt == 'W' { return .Ok(ReNode.Class { negated: true, chars: ['_'], ranges: [], posix: ["alnum"] }) }
+        return .Ok(ReNode.Lit { ch: nxt })
+    }
+    rp.pos += 1
+    .Ok(ReNode.Lit { ch: c })
+}
+
+priv fn ReParser.parse_re_class(mut rp: ReParser) -> Result<ReNode, str> {
+    let n = rp.src.len()
+    rp.pos += 1 // skip '['
+    let negated = false
+    if rp.pos < n && rp.src.byte(rp.pos) == '^' {
+        negated = true
+        rp.pos += 1
+    }
+    let chars: Vec<u8> = []
+    let ranges: Vec<(u8, u8)> = []
+    let posix: Vec<str> = []
+    let first = true
+    while rp.pos < n {
+        let c = rp.src.byte(rp.pos)
+        if c == ']' && !first {
+            rp.pos += 1
+            return .Ok(ReNode.Class { negated, chars, ranges, posix })
+        }
+        first = false
+        if c == '[' && rp.pos + 1 < n && rp.src.byte(rp.pos + 1) == ':' {
+            let j = rp.pos + 2
+            let nb = std.bytes.Bytes.new()
+            let found = false
+            while j + 1 < n {
+                if rp.src.byte(j) == ':' && rp.src.byte(j + 1) == ']' {
+                    found = true
+                    break
+                }
+                nb.push_byte(rp.src.byte(j))
+                j += 1
+            }
+            if found {
+                posix.push(nb.to_str() ?? "")
+                rp.pos = j + 2
+                continue
+            }
+        }
+        if rp.pos + 2 < n && rp.src.byte(rp.pos + 1) == '-' && rp.src.byte(rp.pos + 2) != ']' {
+            ranges.push((c, rp.src.byte(rp.pos + 2)))
+            rp.pos += 3
+            continue
+        }
+        chars.push(c)
+        rp.pos += 1
+    }
+    .Err("unclosed character class in regex")
+}
+
+priv fn re_match_node(node: ReNode, pos: u64, mut ctx: ReCtx) -> Option<u64> {
+    re_match_seq_cont([node.clone()], 0, pos, mut ctx)
+}
+
+priv fn re_match_seq_cont(items: Vec<ReNode>, idx: u64, pos: u64, mut ctx: ReCtx) -> Option<u64> {
+    ctx.steps += 1
+    if ctx.steps > ctx.max_steps {
+        return .None
+    }
+    if idx >= items.len() {
+        return .Some(pos)
+    }
+    match items[idx] {
+        ReNode.Empty => re_match_seq_cont(items, idx + 1, pos, mut ctx)
+        ReNode.AnchorStart => {
+            if pos == 0 { re_match_seq_cont(items, idx + 1, pos, mut ctx) } else { .None }
+        }
+        ReNode.AnchorEnd => {
+            if pos == ctx.text.len() { re_match_seq_cont(items, idx + 1, pos, mut ctx) } else { .None }
+        }
+        ReNode.Dot => {
+            if pos < ctx.text.len() {
+                re_match_seq_cont(items, idx + 1, pos + 1, mut ctx)
+            } else {
+                .None
+            }
+        }
+        ReNode.Lit { ch } => {
+            if pos < ctx.text.len() {
+                let tc = if ctx.nocase { to_lower_byte(ctx.text.byte(pos)) } else { ctx.text.byte(pos) }
+                let pc = if ctx.nocase { to_lower_byte(ch) } else { ch }
+                if tc == pc {
+                    return re_match_seq_cont(items, idx + 1, pos + 1, mut ctx)
+                }
+            }
+            .None
+        }
+        ReNode.Class { negated, chars, ranges, posix } => {
+            if pos < ctx.text.len() {
+                let c = ctx.text.byte(pos)
+                let hit = class_matches_byte(chars, ranges, posix, c, ctx.nocase)
+                let ok = if negated { !hit } else { hit }
+                if ok {
+                    return re_match_seq_cont(items, idx + 1, pos + 1, mut ctx)
+                }
+            }
+            .None
+        }
+        ReNode.Seq { items: sub } => {
+            let merged: Vec<ReNode> = []
+            for s in sub { merged.push(s.clone()) }
+            for k in (idx + 1)..items.len() { merged.push(items[k].clone()) }
+            re_match_seq_cont(merged, 0, pos, mut ctx)
+        }
+        ReNode.Alt { branches } => {
+            for br in branches {
+                let saved_s = ctx.cap_starts.clone()
+                let saved_e = ctx.cap_ends.clone()
+                let merged: Vec<ReNode> = [br.clone()]
+                for k in (idx + 1)..items.len() { merged.push(items[k].clone()) }
+                if re_match_seq_cont(merged, 0, pos, mut ctx) is .Some(end_p) {
+                    return .Some(end_p)
+                }
+                ctx.cap_starts = saved_s
+                ctx.cap_ends = saved_e
+            }
+            .None
+        }
+        ReNode.Group { index, inner } => {
+            let merged: Vec<ReNode> = [inner.clone(), ReNode.GroupEnd { index, start: pos }]
+            for k in (idx + 1)..items.len() { merged.push(items[k].clone()) }
+            re_match_seq_cont(merged, 0, pos, mut ctx)
+        }
+        ReNode.GroupEnd { index, start } => {
+            let prev_s: Option<u64> = if index < ctx.cap_starts.len() { ctx.cap_starts[index] } else { .None }
+            let prev_e: Option<u64> = if index < ctx.cap_ends.len() { ctx.cap_ends[index] } else { .None }
+            if index < ctx.cap_starts.len() {
+                ctx.cap_starts[index] = .Some(start)
+                ctx.cap_ends[index] = .Some(pos)
+            }
+            if re_match_seq_cont(items, idx + 1, pos, mut ctx) is .Some(end_p) {
+                return .Some(end_p)
+            }
+            if index < ctx.cap_starts.len() {
+                ctx.cap_starts[index] = prev_s
+                ctx.cap_ends[index] = prev_e
+            }
+            .None
+        }
+        ReNode.Repeat { inner, min, max } => {
+            let rest: Vec<ReNode> = []
+            for k in (idx + 1)..items.len() { rest.push(items[k].clone()) }
+            re_match_repeat(inner, min, max, 0, pos, rest, mut ctx)
+        }
+    }
+}
+
+priv fn re_match_repeat(
+    inner: ReNode,
+    min: u64,
+    max: Option<u64>,
+    count: u64,
+    pos: u64,
+    rest: Vec<ReNode>,
+    mut ctx: ReCtx
+) -> Option<u64> {
+    ctx.steps += 1
+    if ctx.steps > ctx.max_steps {
+        return .None
+    }
+    let can_more = match max {
+        .Some(m) => count < m
+        .None => true
+    }
+    // Greedy: try consuming one more iteration first
+    if can_more {
+        let saved_s = ctx.cap_starts.clone()
+        let saved_e = ctx.cap_ends.clone()
+        if re_match_node(inner, pos, mut ctx) is .Some(next_pos) {
+            if next_pos > pos {
+                if re_match_repeat(inner, min, max, count + 1, next_pos, rest, mut ctx) is .Some(final_p) {
+                    return .Some(final_p)
+                }
+            }
+        }
+        ctx.cap_starts = saved_s
+        ctx.cap_ends = saved_e
+    }
+    // Otherwise, if count >= min, try matching rest
+    if count >= min {
+        return re_match_seq_cont(rest, 0, pos, mut ctx)
+    }
+    .None
+}
+
+// =========================================================================
+// Shell-State Builtins
+// =========================================================================
+
+priv fn ShellState.builtin_exit_eval(st: ShellState, args: Vec<str>) -> EvalResult {
+    if args.is_empty() {
+        return EvalResult {
+            exit_code: st.last_status
+            stdout: ""
+            stderr: ""
+            flow: FlowKind.Exit { code: st.last_status }
+        }
+    }
+    let trimmed = args[0].trim()
+    let .Some(n) = parse_i64_opt(trimmed) else {
+        return EvalResult {
+            exit_code: 2
+            stdout: ""
+            stderr: "bloodkit: exit: ${args[0]}: numeric argument required\n"
+            flow: FlowKind.Exit { code: 2 }
+        }
+    }
+    let code = ((n % 256) + 256) % 256
+    EvalResult {
+        exit_code: code.to_i32()
+        stdout: ""
+        stderr: ""
+        flow: FlowKind.Exit { code: code.to_i32() }
+    }
+}
+
+priv fn ShellState.builtin_return(st: ShellState, args: Vec<str>) -> EvalResult {
+    if st.call_depth == 0 {
+        return EvalResult.err(1, "bloodkit: return: can only `return' from a function or sourced script\n")
+    }
+    let code = if args.is_empty() {
+        st.last_status
+    } else {
+        let .Some(n) = parse_i64_opt(args[0].trim()) else {
+            return EvalResult {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: return: ${args[0]}: numeric argument required\n"
+                flow: FlowKind.Return { code: 2 }
+            }
+        }
+        (((n % 256) + 256) % 256).to_i32()
+    }
+    EvalResult {
+        exit_code: code
+        stdout: ""
+        stderr: ""
+        flow: FlowKind.Return { code }
+    }
+}
+
+priv fn ShellState.builtin_break(st: ShellState, args: Vec<str>) -> EvalResult {
+    if st.loop_depth == 0 {
+        return EvalResult.code(0)
+    }
+    let levels: u64 = 1
+    if !args.is_empty() {
+        let .Some(n) = parse_i64_opt(args[0].trim()) else {
+            return EvalResult.err(128, "bloodkit: break: ${args[0]}: numeric argument required\n")
+        }
+        if n <= 0 {
+            return EvalResult.err(1, "bloodkit: break: ${args[0]}: loop count out of range\n")
+        }
+        levels = n.to_u64()
+    }
+    EvalResult {
+        exit_code: 0
+        stdout: ""
+        stderr: ""
+        flow: FlowKind.Break { levels }
+    }
+}
+
+priv fn ShellState.builtin_continue(st: ShellState, args: Vec<str>) -> EvalResult {
+    if st.loop_depth == 0 {
+        return EvalResult.code(0)
+    }
+    let levels: u64 = 1
+    if !args.is_empty() {
+        let .Some(n) = parse_i64_opt(args[0].trim()) else {
+            return EvalResult.err(128, "bloodkit: continue: ${args[0]}: numeric argument required\n")
+        }
+        if n <= 0 {
+            return EvalResult.err(1, "bloodkit: continue: ${args[0]}: loop count out of range\n")
+        }
+        levels = n.to_u64()
+    }
+    EvalResult {
+        exit_code: 0
+        stdout: ""
+        stderr: ""
+        flow: FlowKind.Continue { levels }
+    }
+}
+
+priv fn ShellState.builtin_shift(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    let n: u64 = 1
+    if !args.is_empty() {
+        let .Some(v) = parse_i64_opt(args[0].trim()) else {
+            return EvalResult.err(1, "bloodkit: shift: ${args[0]}: numeric argument required\n")
+        }
+        if v < 0 {
+            return EvalResult.err(1, "bloodkit: shift: ${args[0]}: shift count out of range\n")
+        }
+        n = v.to_u64()
+    }
+    if n > st.pos_params.len() {
+        return EvalResult.code(1)
+    }
+    let next: Vec<str> = []
+    for i in n..st.pos_params.len() {
+        next.push(st.pos_params[i].clone())
+    }
+    st.pos_params = next
+    EvalResult.code(0)
+}
+
+priv fn ShellState.builtin_set(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    if args.is_empty() {
+        let keys: Vec<str> = []
+        for k in st.vars.keys_view() { keys.push(k.clone()) }
+        keys.sort()
+        let out = ""
+        for k in keys {
+            if st.vars.lookup(k) is .Some(v) {
+                out.push("$k=$v\n")
+            }
+        }
+        return EvalResult.ok(out)
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            let next: Vec<str> = []
+            for j in (i + 1)..args.len() {
+                next.push(args[j].clone())
+            }
+            st.pos_params = next
+            return EvalResult.code(0)
+        }
+        if a == "-" {
+            if i + 1 < args.len() {
+                let next: Vec<str> = []
+                for j in (i + 1)..args.len() {
+                    next.push(args[j].clone())
+                }
+                st.pos_params = next
+            }
+            return EvalResult.code(0)
+        }
+        if a.len() >= 2 && (a.byte(0) == '-' || a.byte(0) == '+') {
+            let enable = a.byte(0) == '-'
+            let j: u64 = 1
+            while j < a.len() {
+                let fl = a.byte(j)
+                if fl == 'e' { st.opt_errexit = enable }
+                else if fl == 'u' { st.opt_nounset = enable }
+                else if fl == 'f' { st.opt_noglob = enable }
+                else if fl == 'o' {
+                    let opt_name = if j + 1 < a.len() {
+                        let rest = slice_str(a, j + 1, a.len())
+                        j = a.len()
+                        rest
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return EvalResult.code(0)
+                    }
+                    if opt_name == "pipefail" { st.opt_pipefail = enable }
+                    else if opt_name == "errexit" { st.opt_errexit = enable }
+                    else if opt_name == "nounset" { st.opt_nounset = enable }
+                    else if opt_name == "noglob" { st.opt_noglob = enable }
+                    else {
+                        return EvalResult.err(2, "bloodkit: set: $opt_name: invalid option name\n")
+                    }
+                    break
+                } else {
+                    return EvalResult.err(2, "bloodkit: set: -${byte_str(fl)}: invalid option\n")
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        // Bare positional args without `--`
+        let next: Vec<str> = []
+        for j in i..args.len() {
+            next.push(args[j].clone())
+        }
+        st.pos_params = next
+        return EvalResult.code(0)
+    }
+    EvalResult.code(0)
+}
+
+priv fn ShellState.builtin_shopt(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    let mode: u8 = 0 // 0=print, 1=set (-s), 2=unset (-u), 3=query (-q)
+    let opts: Vec<str> = []
+    for a in args {
+        if a == "-s" { mode = 1 }
+        else if a == "-u" { mode = 2 }
+        else if a == "-q" { mode = 3 }
+        else if a == "-p" { mode = 0 }
+        else { opts.push(a.clone()) }
+    }
+    if mode == 0 {
+        let targets: Vec<str> = if opts.is_empty() { ["dotglob", "nocasematch", "nullglob"] } else { opts }
+        let out = ""
+        for o in targets {
+            if st.get_shopt(o) is .Some(v) {
+                let flag = if v { "-s" } else { "-u" }
+                out.push("shopt $flag $o\n")
+            } else {
+                return EvalResult.err(1, "bloodkit: shopt: $o: invalid shell option name\n")
+            }
+        }
+        return EvalResult.ok(out)
+    }
+    if mode == 3 {
+        for o in opts {
+            match st.get_shopt(o) {
+                .Some(true) => {}
+                .Some(false) => return EvalResult.code(1)
+                .None => return EvalResult.err(1, "bloodkit: shopt: $o: invalid shell option name\n")
+            }
+        }
+        return EvalResult.code(0)
+    }
+    let val = mode == 1
+    for o in opts {
+        if o == "nullglob" { st.shopt_nullglob = val }
+        else if o == "dotglob" { st.shopt_dotglob = val }
+        else if o == "nocasematch" { st.shopt_nocasematch = val }
+        else {
+            return EvalResult.err(1, "bloodkit: shopt: $o: invalid shell option name\n")
+        }
+    }
+    EvalResult.code(0)
+}
+
+priv fn ShellState.get_shopt(st: ShellState, name: str) -> Option<bool> {
+    if name == "nullglob" { return .Some(st.shopt_nullglob) }
+    if name == "dotglob" { return .Some(st.shopt_dotglob) }
+    if name == "nocasematch" { return .Some(st.shopt_nocasematch) }
+    .None
+}
+
+priv fn ShellState.builtin_read(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    let raw_mode = false
+    let array_name: Option<str> = .None
+    let delim: Option<u8> = .Some('\n')
+    let nchars: Option<u64> = .None
+    let var_names: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            for j in (i + 1)..args.len() {
+                var_names.push(args[j].clone())
+            }
+            break
+        }
+        if a.len() >= 2 && a.byte(0) == '-' {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'r' { raw_mode = true }
+                else if c == 'a' {
+                    if i + 1 < args.len() {
+                        i += 1
+                        array_name = .Some(args[i].clone())
+                    }
+                    break
+                } else if c == 'd' {
+                    let d_str = if j + 1 < a.len() {
+                        let rest = slice_str(a, j + 1, a.len())
+                        j = a.len()
+                        rest
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        ""
+                    }
+                    delim = if d_str.is_empty() { .None } else { .Some(d_str.byte(0)) }
+                    break
+                } else if c == 'p' {
+                    if j + 1 >= a.len() && i + 1 < args.len() {
+                        i += 1
+                    }
+                    break
+                } else if c == 'n' {
+                    let n_str = if j + 1 < a.len() {
+                        let rest = slice_str(a, j + 1, a.len())
+                        j = a.len()
+                        rest
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        "0"
+                    }
+                    nchars = .Some(parse_u64_safe(n_str))
+                    break
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        var_names.push(a.clone())
+        i += 1
+    }
+
+    if sb.pos >= sb.data.len() {
+        // EOF before reading anything
+        if array_name is .Some(an) {
+            let _ = st.vars.remove(an)
+            st.arrays.insert(an, Map.new<u64, str>())
+        } else if var_names.is_empty() {
+            st.set_scalar("REPLY", "")
+        } else {
+            for vn in var_names {
+                st.set_scalar(vn, "")
+            }
+        }
+        return EvalResult.code(1)
+    }
+
+    let line_b = std.bytes.Bytes.new()
+    let hit_delim = false
+    let chars_read: u64 = 0
+    while sb.pos < sb.data.len() {
+        if nchars is .Some(lim) && chars_read >= lim {
+            hit_delim = true
+            break
+        }
+        let b = sb.data.byte(sb.pos)
+        sb.pos += 1
+        if !raw_mode && b == '\\' {
+            if sb.pos < sb.data.len() {
+                let nxt = sb.data.byte(sb.pos)
+                sb.pos += 1
+                if nxt == '\n' {
+                    continue
+                }
+                line_b.push_byte(nxt)
+                chars_read += 1
+                continue
+            }
+            break
+        }
+        if delim is .Some(dc) && b == dc {
+            hit_delim = true
+            break
+        }
+        line_b.push_byte(b)
+        chars_read += 1
+    }
+    let line = line_b.to_str() ?? ""
+    let exit_code: i32 = if hit_delim || delim.is_none() { 0 } else { 1 }
+    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+
+    if array_name is .Some(an) {
+        let fields = read_split_all(line, ifs)
+        let _ = st.vars.remove(an)
+        let arr = Map.new<u64, str>()
+        for idx in 0..fields.len() {
+            arr.insert(idx, fields[idx].clone())
+        }
+        st.arrays.insert(an, arr)
+        return EvalResult.code(exit_code)
+    }
+
+    if var_names.is_empty() {
+        st.set_scalar("REPLY", line)
+        return EvalResult.code(exit_code)
+    }
+
+    let assigned = read_split_for_vars(line, ifs, var_names.len())
+    for idx in 0..var_names.len() {
+        let val = if idx < assigned.len() { assigned[idx].clone() } else { "" }
+        st.set_scalar(var_names[idx], val)
+    }
+    EvalResult.code(exit_code)
+}
+
+priv fn read_split_all(line: str, ifs: str) -> Vec<str> {
+    if ifs.is_empty() {
+        return if line.is_empty() { [] } else { [line.clone()] }
+    }
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+    while i < n {
+        if is_ifs_nonws(line.byte(i), ifs) {
+            out.push("")
+            i += 1
+            while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+            continue
+        }
+        let start = i
+        while i < n && !is_ifs_ws(line.byte(i), ifs) && !is_ifs_nonws(line.byte(i), ifs) {
+            i += 1
+        }
+        out.push(slice_str(line, start, i))
+        while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+        if i < n && is_ifs_nonws(line.byte(i), ifs) {
+            i += 1
+            while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+        }
+    }
+    out
+}
+
+priv fn read_split_for_vars(line: str, ifs: str, num_vars: u64) -> Vec<str> {
+    if num_vars == 0 { return [] }
+    if ifs.is_empty() {
+        return [line.clone()]
+    }
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+    let out: Vec<str> = []
+    while out.len() + 1 < num_vars && i < n {
+        if is_ifs_nonws(line.byte(i), ifs) {
+            out.push("")
+            i += 1
+            while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+            continue
+        }
+        let start = i
+        while i < n && !is_ifs_ws(line.byte(i), ifs) && !is_ifs_nonws(line.byte(i), ifs) {
+            i += 1
+        }
+        out.push(slice_str(line, start, i))
+        while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+        if i < n && is_ifs_nonws(line.byte(i), ifs) {
+            i += 1
+            while i < n && is_ifs_ws(line.byte(i), ifs) { i += 1 }
+        }
+    }
+    // Last variable gets remainder with trailing IFS whitespace trimmed
+    if i < n {
+        let end = n
+        while end > i && is_ifs_ws(line.byte(end - 1), ifs) {
+            end -= 1
+        }
+        out.push(slice_str(line, i, end))
+    }
+    out
+}
+
+priv fn ShellState.builtin_eval(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    let joined = std.text.join(args, " ")
+    if joined.trim().is_empty() {
+        return EvalResult.code(0)
+    }
+    let tokens = try {
+        tokenize(joined)?
+    } catch {
+        LexError { message } => {
+            return EvalResult.err(2, "bloodkit: eval: syntax error: $message\n")
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            return EvalResult.err(2, "bloodkit: eval: $message\n")
+        }
+    }
+    st.eval_list(prog, mut sb, false)
+}
+
+priv fn ShellState.builtin_source(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    if args.is_empty() {
+        return EvalResult.err(2, "bloodkit: source: filename argument required\n")
+    }
+    if st.call_depth >= 64 {
+        return EvalResult.err(1, "bloodkit: source: maximum nesting depth exceeded\n")
+    }
+    let file = args[0]
+    let abs = st.vfs.resolve(st.cwd, file)
+    let script = try {
+        st.vfs.read_file(abs)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } |
+            VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            return EvalResult.err(1, "bloodkit: $file: No such file or directory\n")
+        }
+    }
+    let tokens = try {
+        tokenize(script)?
+    } catch {
+        LexError { message } => {
+            return EvalResult.err(2, "bloodkit: $file: syntax error: $message\n")
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            return EvalResult.err(2, "bloodkit: $file: $message\n")
+        }
+    }
+    let saved_params: Option<Vec<str>> = .None
+    if args.len() > 1 {
+        let new_params: Vec<str> = []
+        for i in 1..args.len() { new_params.push(args[i].clone()) }
+        saved_params = .Some(std.mem.replace(mut st.pos_params, move new_params))
+    }
+    st.call_depth += 1
+    let res = st.eval_list(prog, mut sb, false)
+    st.call_depth -= 1
+    if saved_params is .Some(sp) {
+        st.pos_params = sp
+    }
+    match res.flow {
+        FlowKind.Return { code } => EvalResult {
+            exit_code: code
+            stdout: res.stdout
+            stderr: res.stderr
+            flow: FlowKind.None
+        }
+        _ => res
+    }
+}
+
+priv fn ShellState.builtin_let(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    if args.is_empty() {
+        return EvalResult.code(1)
+    }
+    let err = ""
+    let last_val: i64 = 0
+    for a in args {
+        match st.eval_arith_str(a, mut err) {
+            .Ok(v) => { last_val = v }
+            .Err(msg) => {
+                err.push("bloodkit: let: $msg\n")
+                return EvalResult.err(1, err)
+            }
+        }
+    }
+    EvalResult {
+        exit_code: if last_val != 0 { 0 } else { 1 }
+        stdout: ""
+        stderr: err
+        flow: FlowKind.None
+    }
+}
+
+priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Vec<CmdArg>) -> EvalResult {
+    let is_local = name == "local"
+    let is_export = name == "export"
+    if is_local && st.local_frames.is_empty() {
+        return EvalResult.err(1, "bloodkit: local: can only be used in a function\n")
+    }
+    let flag_array = false
+    let flag_int = false
+    let flag_export = is_export
+    let flag_global = is_export
+    let flag_unexport = false
+    let flag_print = false
+    let items_start: u64 = 0
+    let exp_err = ""
+    let exp_abort = false
+
+    while items_start < raw_args.len() {
+        if raw_args[items_start] is CmdArg.WordArg { word } {
+            if unquoted_literal_text(word) is .Some(s) {
+                if s == "--" {
+                    items_start += 1
+                    break
+                }
+                if s.len() >= 2 && s.byte(0) == '-' {
+                    for j in 1..s.len() {
+                        let c = s.byte(j)
+                        if c == 'a' { flag_array = true }
+                        else if c == 'i' { flag_int = true }
+                        else if c == 'x' { flag_export = true }
+                        else if c == 'g' { flag_global = true }
+                        else if c == 'n' && is_export { flag_unexport = true }
+                        else if c == 'p' { flag_print = true }
+                    }
+                    items_start += 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+
+    if items_start >= raw_args.len() && (is_export || flag_print) {
+        return st.print_declared_vars(is_export)
+    }
+
+    let make_local = !flag_global && (is_local || !st.local_frames.is_empty())
+    let dummy_status: Option<i32> = .None
+
+    for i in items_start..raw_args.len() {
+        match raw_args[i] {
+            CmdArg.ArrayAssignArg { name: vname, append, elements } => {
+                if make_local { st.save_local_if_needed(vname) }
+                if flag_int { let _ = st.int_vars.insert(vname.clone()) }
+                if flag_export { let _ = st.exported.insert(vname.clone()) }
+                let a = LeadingAssign.ArrayLit { name: vname.clone(), append, elements: elements.clone() }
+                let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut dummy_status)
+                if exp_abort || !ok {
+                    return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                }
+            }
+            CmdArg.WordArg { word } => {
+                if try_split_word_assignment(word) is .Some(a) {
+                    let vname = match a {
+                        LeadingAssign.Scalar { name: n, .. } => n.clone()
+                        LeadingAssign.ArrayElem { name: n, .. } => n.clone()
+                        LeadingAssign.ArrayLit { name: n, .. } => n.clone()
+                    }
+                    if make_local { st.save_local_if_needed(vname) }
+                    if flag_int { let _ = st.int_vars.insert(vname.clone()) }
+                    if flag_export { let _ = st.exported.insert(vname.clone()) }
+                    let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut dummy_status)
+                    if exp_abort || !ok {
+                        return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                    }
+                } else {
+                    let expanded_list = st.expand_words(word, mut exp_err, mut exp_abort)
+                    if exp_abort {
+                        return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
+                    }
+                    for item in expanded_list {
+                        if parse_assignment(item) is .Some((k, v)) {
+                            if make_local { st.save_local_if_needed(k) }
+                            if flag_int { let _ = st.int_vars.insert(k.clone()) }
+                            if flag_export { let _ = st.exported.insert(k.clone()) }
+                            st.set_scalar(k, v)
+                        } else if is_valid_var_name(item) {
+                            if flag_unexport {
+                                let _ = st.exported.remove(item)
+                                continue
+                            }
+                            if make_local {
+                                st.save_local_if_needed(item)
+                                // Local declaration without value starts unset locally
+                                let _ = st.vars.remove(item)
+                                let _ = st.arrays.remove(item)
+                            }
+                            if flag_array && !st.arrays.contains(item) {
+                                st.arrays.insert(item.clone(), Map.new<u64, str>())
+                            }
+                            if flag_int { let _ = st.int_vars.insert(item.clone()) }
+                            if flag_export { let _ = st.exported.insert(item.clone()) }
+                        } else {
+                            return EvalResult.err(1, "bloodkit: $name: `$item': not a valid identifier\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    EvalResult { exit_code: 0, stdout: "", stderr: exp_err, flow: FlowKind.None }
+}
+
+priv fn ShellState.print_declared_vars(st: ShellState, exported_only: bool) -> EvalResult {
+    let keys: Vec<str> = []
+    if exported_only {
+        for k in st.exported.items_view() {
+            if st.vars.contains(k) { keys.push(k.clone()) }
+        }
+    } else {
+        for k in st.vars.keys_view() { keys.push(k.clone()) }
+    }
+    keys.sort()
+    let out = ""
+    for k in keys {
+        if st.vars.lookup(k) is .Some(v) {
+            let flag = if st.exported.contains(k) { "-x" } else { "--" }
+            out.push("declare $flag $k=\"$v\"\n")
+        }
+    }
+    EvalResult.ok(out)
+}
+
+priv fn ShellState.builtin_export_str(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    let unexport = false
+    let items: Vec<str> = []
+    for a in args {
+        if a == "-n" { unexport = true }
+        else if a == "-p" { continue }
+        else { items.push(a.clone()) }
+    }
+    if items.is_empty() {
+        return st.print_declared_vars(true)
+    }
+    for a in items {
+        if unexport {
+            let _ = st.exported.remove(a)
+        } else if parse_assignment(a) is .Some((k, v)) {
+            st.set_scalar(k, v)
+            let _ = st.exported.insert(k)
+        } else if is_valid_var_name(a) {
+            let _ = st.exported.insert(a.clone())
+        } else {
+            return EvalResult.err(1, "bloodkit: export: `$a': not a valid identifier\n")
+        }
+    }
+    EvalResult.code(0)
+}
+
+priv fn ShellState.builtin_local_str(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    if st.local_frames.is_empty() {
+        return EvalResult.err(1, "bloodkit: local: can only be used in a function\n")
+    }
+    let raw: Vec<CmdArg> = []
+    for a in args {
+        raw.push(CmdArg.WordArg { word: Word { parts: [WordPart.Literal { text: a.clone(), quoted: false }] } })
+    }
+    st.eval_decl_builtin("local", raw)
+}
+
+priv fn ShellState.builtin_declare_str(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    let raw: Vec<CmdArg> = []
+    for a in args {
+        raw.push(CmdArg.WordArg { word: Word { parts: [WordPart.Literal { text: a.clone(), quoted: false }] } })
+    }
+    st.eval_decl_builtin("declare", raw)
+}
+
+priv fn ShellState.builtin_unset_eval(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    let mode_var = false
+    let mode_func = false
+    let names: Vec<str> = []
+    for a in args {
+        if a == "-v" { mode_var = true }
+        else if a == "-f" { mode_func = true }
+        else { names.push(a.clone()) }
+    }
+    for name in names {
+        if mode_func {
+            let _ = st.functions.remove(name)
+            continue
+        }
+        // Check array element `arr[idx]`
+        if name.ends_with("]") {
+            let lb_opt: Option<u64> = try { .Some(name.find("[")?) } catch { NotFound {} => .None }
+            if lb_opt is .Some(lb) {
+                let aname = slice_str(name, 0, lb)
+                let idx_s = slice_str(name, lb + 1, name.len() - 1)
+                if st.arrays.lookup(aname) is .Some(arr) {
+                    let err = ""
+                    let idx = match st.eval_arith_str(idx_s, mut err) { .Ok(n) => n, .Err(_) => 0 }
+                    if resolve_array_index(arr, idx) is .Some(k) {
+                        let _ = arr.remove(k)
+                        st.arrays.insert(aname, arr)
+                    }
+                }
+                continue
+            }
+        }
+        let existed = st.vars.contains(name) || st.arrays.contains(name)
+        let _ = st.vars.remove(name)
+        let _ = st.arrays.remove(name)
+        let _ = st.exported.remove(name)
+        let _ = st.int_vars.remove(name)
+        if !existed && !mode_var {
+            let _ = st.functions.remove(name)
+        }
+    }
+    EvalResult.code(0)
+}
+
+priv fn ShellState.builtin_type(st: ShellState, args: Vec<str>) -> EvalResult {
+    let short_mode = false
+    let names: Vec<str> = []
+    for a in args {
+        if a == "-t" { short_mode = true }
+        else { names.push(a.clone()) }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for name in names {
+        if is_shell_keyword(name) {
+            if short_mode { out.push("keyword\n") } else { out.push("$name is a shell keyword\n") }
+        } else if st.functions.contains(name) {
+            if short_mode { out.push("function\n") } else { out.push("$name is a function\n") }
+        } else if is_known_builtin(name) {
+            if short_mode { out.push("builtin\n") } else { out.push("$name is a shell builtin\n") }
+        } else {
+            if !short_mode { err.push("bloodkit: type: $name: not found\n") }
+            code = 1
+        }
+    }
+    EvalResult { exit_code: code, stdout: out, stderr: err, flow: FlowKind.None }
+}
+
+priv fn ShellState.builtin_command(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    let check_v = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "-v" || a == "-V" { check_v = true; idx += 1 }
+        else if a == "--" { idx += 1; break }
+        else { break }
+    }
+    if idx >= args.len() {
+        return EvalResult.code(0)
+    }
+    if check_v {
+        let name = args[idx]
+        if is_shell_keyword(name) || st.functions.contains(name) || is_known_builtin(name) {
+            return EvalResult.ok("$name\n")
+        }
+        return EvalResult.code(1)
+    }
+    let cmd_name = args[idx].clone()
+    let rest: Vec<str> = []
+    for i in (idx + 1)..args.len() {
+        rest.push(args[i].clone())
+    }
+    st.dispatch_command(cmd_name, rest, mut sb, true)
+}
+
+priv fn is_shell_keyword(s: str) -> bool {
+    s == "if" || s == "then" || s == "elif" || s == "else" || s == "fi" ||
+        s == "for" || s == "in" || s == "do" || s == "done" ||
+        s == "while" || s == "until" || s == "case" || s == "esac" ||
+        s == "{" || s == "}" || s == "[[" || s == "]]" || s == "!" || s == "function"
+}
+
+priv fn is_known_builtin(s: str) -> bool {
+    s == "echo" || s == "printf" || s == "cat" || s == "pwd" || s == "cd" ||
+        s == "ls" || s == "mkdir" || s == "touch" || s == "rm" || s == "cp" ||
+        s == "mv" || s == "head" || s == "tail" || s == "wc" || s == "true" ||
+        s == ":" || s == "false" || s == "export" || s == "unset" || s == "env" ||
+        s == "test" || s == "[" || s == "exit" || s == "read" || s == "shift" ||
+        s == "set" || s == "eval" || s == "source" || s == "." || s == "local" ||
+        s == "declare" || s == "typeset" || s == "return" || s == "break" ||
+        s == "continue" || s == "let" || s == "type" || s == "command" || s == "shopt"
+}
+
+// =========================================================================
+// Full POSIX / GNU `[` and `test` Evaluator
+// =========================================================================
+
+struct TestParser {
+    args: Vec<str>
+    pos: u64
+}
+
+priv fn ShellState.builtin_test_eval(st: ShellState, args: Vec<str>, bracket: bool) -> EvalResult {
+    let expr: Vec<str> = []
+    for a in args { expr.push(a.clone()) }
+    if bracket {
+        if expr.is_empty() || expr[expr.len() - 1] != "]" {
+            return EvalResult.err(2, "[: missing `]'\n")
+        }
+        expr.truncate(expr.len() - 1)
+    }
+    if expr.is_empty() {
+        return EvalResult.code(1)
+    }
+    let tp = TestParser { args: expr, pos: 0 }
+    match tp.parse_or(st) {
+        .Ok(val) => {
+            if tp.pos < tp.args.len() {
+                return EvalResult.err(2, "test: extra argument `${tp.args[tp.pos]}'\n")
+            }
+            EvalResult.code(if val { 0 } else { 1 })
+        }
+        .Err(msg) => EvalResult.err(2, "test: $msg\n")
+    }
+}
+
+priv fn TestParser.parse_or(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+    let lhs = tp.parse_and(st)?
+    while tp.pos < tp.args.len() && tp.args[tp.pos] == "-o" {
+        tp.pos += 1
+        let rhs = tp.parse_and(st)?
+        lhs = lhs || rhs
+    }
+    .Ok(lhs)
+}
+
+priv fn TestParser.parse_and(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+    let lhs = tp.parse_not(st)?
+    while tp.pos < tp.args.len() && tp.args[tp.pos] == "-a" {
+        tp.pos += 1
+        let rhs = tp.parse_not(st)?
+        lhs = lhs && rhs
+    }
+    .Ok(lhs)
+}
+
+priv fn TestParser.parse_not(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+    if tp.pos < tp.args.len() && tp.args[tp.pos] == "!" {
+        if tp.pos + 1 == tp.args.len() {
+            tp.pos += 1
+            return .Ok(true)
+        }
+        tp.pos += 1
+        let inner = tp.parse_not(st)?
+        return .Ok(!inner)
+    }
+    tp.parse_primary(st)
+}
+
+priv fn TestParser.parse_primary(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+    if tp.pos >= tp.args.len() {
+        return .Err("argument expected")
+    }
+    let cur = tp.args[tp.pos].clone()
+    if cur == "(" {
+        tp.pos += 1
+        let inner = tp.parse_or(st)?
+        if tp.pos >= tp.args.len() || tp.args[tp.pos] != ")" {
+            return .Err("expected `)'")
+        }
+        tp.pos += 1
+        return .Ok(inner)
+    }
+    // Check binary expression first when at least 3 tokens remain and middle is binary op
+    if tp.pos + 2 < tp.args.len() {
+        let mid = tp.args[tp.pos + 1].clone()
+        if is_test_binary_op(mid) {
+            let lhs = cur
+            let rhs = tp.args[tp.pos + 2].clone()
+            tp.pos += 3
+            return eval_test_binary(lhs, mid, rhs)
+        }
+    }
+    // Check unary expression
+    if tp.pos + 1 < tp.args.len() && is_test_unary_op(cur) {
+        let val = tp.args[tp.pos + 1].clone()
+        tp.pos += 2
+        return .Ok(st.eval_unary_test(cur, val))
+    }
+    // Single string non-empty test
+    tp.pos += 1
+    .Ok(!cur.is_empty())
+}
+
+priv fn is_test_unary_op(s: str) -> bool {
+    s == "-z" || s == "-n" || s == "-e" || s == "-f" || s == "-d" ||
+        s == "-s" || s == "-r" || s == "-w" || s == "-x" ||
+        s == "-L" || s == "-h" || s == "-b" || s == "-c" ||
+        s == "-p" || s == "-S" || s == "-v"
+}
+
+priv fn is_test_binary_op(s: str) -> bool {
+    s == "=" || s == "==" || s == "!=" || s == "<" || s == ">" ||
+        s == "-eq" || s == "-ne" || s == "-lt" || s == "-le" ||
+        s == "-gt" || s == "-ge"
+}
+
+priv fn eval_test_binary(lhs: str, op: str, rhs: str) -> Result<bool, str> {
+    if op == "=" || op == "==" { return .Ok(lhs == rhs) }
+    if op == "!=" { return .Ok(lhs != rhs) }
+    if op == "<" { return .Ok(lhs < rhs) }
+    if op == ">" { return .Ok(lhs > rhs) }
+    let .Some(a) = parse_i64_opt(lhs.trim()) else {
+        return .Err("$lhs: integer expression expected")
+    }
+    let .Some(b) = parse_i64_opt(rhs.trim()) else {
+        return .Err("$rhs: integer expression expected")
+    }
+    if op == "-eq" { return .Ok(a == b) }
+    if op == "-ne" { return .Ok(a != b) }
+    if op == "-lt" { return .Ok(a < b) }
+    if op == "-le" { return .Ok(a <= b) }
+    if op == "-gt" { return .Ok(a > b) }
+    if op == "-ge" { return .Ok(a >= b) }
+    .Ok(false)
 }

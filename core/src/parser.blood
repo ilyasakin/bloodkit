@@ -7,23 +7,75 @@ pub enum ListOp {
     Or
 }
 
+@derive(Copy, Eq)
+pub enum CaseTerm {
+    Break
+    Fallthrough
+    ContinueTest
+}
+
 pub enum RedirKind {
     Out { target: Word }
     Append { target: Word }
     In { target: Word }
     ErrOut { target: Word }
     ErrAppend { target: Word }
+    BothOut { target: Word }
+    BothAppend { target: Word }
     ErrToOut
+    OutToErr
+    HereDoc { body: str, quoted: bool, strip_tabs: bool }
+    HereString { word: Word }
+}
+
+pub enum CmdArg {
+    WordArg { word: Word }
+    ArrayAssignArg { name: str, append: bool, elements: Vec<Word> }
 }
 
 pub struct SimpleCommand {
-    words: Vec<Word>
+    args: Vec<CmdArg>
     redirs: Vec<RedirKind>
+}
+
+pub struct IfBranch {
+    cond: Program
+    body: Program
+}
+
+pub struct CaseItem {
+    patterns: Vec<Word>
+    body: Program
+    term: CaseTerm
+}
+
+pub enum CondExpr {
+    Unary { op: str, operand: Word }
+    Binary { lhs: Word, op: str, rhs: Word }
+    Not { inner: CondExpr }
+    And { lhs: CondExpr, rhs: CondExpr }
+    Or { lhs: CondExpr, rhs: CondExpr }
+    WordTest { word: Word }
+}
+
+pub enum Command {
+    Simple { cmd: SimpleCommand }
+    Subshell { body: Program, redirs: Vec<RedirKind> }
+    BraceGroup { body: Program, redirs: Vec<RedirKind> }
+    If { branches: Vec<IfBranch>, else_body: Option<Program>, redirs: Vec<RedirKind> }
+    ForIn { var_name: str, words: Option<Vec<Word>>, body: Program, redirs: Vec<RedirKind> }
+    ForArith { init: str, cond: str, step: str, body: Program, redirs: Vec<RedirKind> }
+    While { cond: Program, body: Program, until: bool, redirs: Vec<RedirKind> }
+    Case { word: Word, items: Vec<CaseItem>, redirs: Vec<RedirKind> }
+    FuncDef { name: str, body: Command }
+    ArithCmd { expr: str, redirs: Vec<RedirKind> }
+    CondCmd { expr: CondExpr, redirs: Vec<RedirKind> }
 }
 
 pub struct Pipeline {
     negated: bool
-    commands: Vec<SimpleCommand>
+    commands: Vec<Command>
+    pipe_stderr: Vec<bool>
 }
 
 pub struct ListNode {
@@ -39,14 +91,27 @@ pub struct ParseError {
     message: str
 }
 
+struct StopSet {
+    words: Vec<str>
+    rparen: bool
+    case_term: bool
+}
+
 struct Parser {
     tokens: Vec<Token>
     pos: u64
+    depth: u64
 }
 
 pub fn parse(tokens: Vec<Token>) -> Program fails { ParseError } {
-    let p = Parser { tokens: tokens.clone(), pos: 0 }
-    p.parse_program()?
+    let p = Parser { tokens: tokens.clone(), pos: 0, depth: 0 }
+    let stops = StopSet { words: [], rparen: false, case_term: false }
+    let prog = p.parse_list(stops)?
+    p.skip_newlines()
+    if !p.peek_is_eof() {
+        fail ParseError { message: "syntax error near unexpected token" }
+    }
+    prog
 }
 
 priv fn Parser.peek_is_eof(p: Parser) -> bool {
@@ -66,143 +131,731 @@ priv fn Parser.skip_newlines(mut p: Parser) -> () {
     }
 }
 
-priv fn Parser.parse_program(mut p: Parser) -> Program fails { ParseError } {
+priv fn Parser.peek_keyword(p: Parser) -> Option<str> {
+    if p.pos >= p.tokens.len() {
+        return .None
+    }
+    match p.tokens[p.pos] {
+        Token.Word { word, .. } => unquoted_literal_text(word)
+        _ => .None
+    }
+}
+
+priv fn Parser.at_stop(p: Parser, stops: StopSet) -> bool {
+    if p.peek_is_eof() {
+        return true
+    }
+    if stops.rparen && p.tokens[p.pos] is Token.RParen {
+        return true
+    }
+    if stops.case_term {
+        if p.tokens[p.pos] is Token.DoubleSemi ||
+            p.tokens[p.pos] is Token.SemiAmp ||
+            p.tokens[p.pos] is Token.DoubleSemiAmp {
+            return true
+        }
+    }
+    if p.peek_keyword() is .Some(kw) {
+        for w in stops.words {
+            if kw == w {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Parser.parse_list(mut p: Parser, stops: StopSet) -> Program fails { ParseError } {
+    p.depth += 1
+    if p.depth > 128 {
+        fail ParseError { message: "syntax error: nesting depth limit exceeded" }
+    }
     let items: Vec<ListNode> = []
     p.skip_newlines()
-    if p.peek_is_eof() {
+    if p.at_stop(stops) {
+        p.depth -= 1
         return Program { items }
     }
     let first = p.parse_pipeline()?
     items.push(ListNode { op: ListOp.Seq, pipeline: first })
-    while !p.peek_is_eof() {
-        let tok = p.tokens[p.pos].clone()
-        match tok {
-            Token.Semi | Token.Newline => {
-                p.pos += 1
-                p.skip_newlines()
-                if p.peek_is_eof() {
-                    break
-                }
-                let next_pl = p.parse_pipeline()?
-                items.push(ListNode { op: ListOp.Seq, pipeline: next_pl })
+    while !p.at_stop(stops) {
+        if p.tokens[p.pos] is Token.Semi || p.tokens[p.pos] is Token.Newline {
+            p.pos += 1
+            p.skip_newlines()
+            if p.at_stop(stops) {
+                break
             }
-            Token.AndIf => {
-                p.pos += 1
-                p.skip_newlines()
-                if p.peek_is_eof() {
-                    fail ParseError { message: "syntax error near unexpected token `&&'" }
-                }
-                let next_pl = p.parse_pipeline()?
-                items.push(ListNode { op: ListOp.And, pipeline: next_pl })
+            let next_pl = p.parse_pipeline()?
+            items.push(ListNode { op: ListOp.Seq, pipeline: next_pl })
+        } else if p.tokens[p.pos] is Token.AndIf {
+            p.pos += 1
+            p.skip_newlines()
+            if p.at_stop(stops) {
+                fail ParseError { message: "syntax error near unexpected token `&&'" }
             }
-            Token.OrIf => {
-                p.pos += 1
-                p.skip_newlines()
-                if p.peek_is_eof() {
-                    fail ParseError { message: "syntax error near unexpected token `||'" }
-                }
-                let next_pl = p.parse_pipeline()?
-                items.push(ListNode { op: ListOp.Or, pipeline: next_pl })
+            let next_pl = p.parse_pipeline()?
+            items.push(ListNode { op: ListOp.And, pipeline: next_pl })
+        } else if p.tokens[p.pos] is Token.OrIf {
+            p.pos += 1
+            p.skip_newlines()
+            if p.at_stop(stops) {
+                fail ParseError { message: "syntax error near unexpected token `||'" }
             }
-            Token.Eof => break
-            _ => {
-                fail ParseError { message: "unexpected token in list" }
-            }
+            let next_pl = p.parse_pipeline()?
+            items.push(ListNode { op: ListOp.Or, pipeline: next_pl })
+        } else {
+            break
         }
     }
+    p.depth -= 1
     Program { items }
 }
 
 priv fn Parser.parse_pipeline(mut p: Parser) -> Pipeline fails { ParseError } {
     let negated = false
-    if p.pos < p.tokens.len() {
-        if p.tokens[p.pos] is Token.Word { word } {
-            if is_plain_bang(word) {
-                negated = true
-                p.pos += 1
+    while p.peek_keyword() is .Some(kw) {
+        if kw == "!" {
+            negated = !negated
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    let commands: Vec<Command> = []
+    let pipe_stderr: Vec<bool> = []
+    let first = p.parse_command()?
+    commands.push(first)
+    while p.pos < p.tokens.len() {
+        if p.tokens[p.pos] is Token.Pipe {
+            p.pos += 1
+            p.skip_newlines()
+            let cmd = p.parse_command()?
+            commands.push(cmd)
+            pipe_stderr.push(false)
+        } else if p.tokens[p.pos] is Token.PipeAmp {
+            p.pos += 1
+            p.skip_newlines()
+            let cmd = p.parse_command()?
+            commands.push(cmd)
+            pipe_stderr.push(true)
+        } else {
+            break
+        }
+    }
+    Pipeline { negated, commands, pipe_stderr }
+}
+
+priv fn Parser.parse_command(mut p: Parser) -> Command fails { ParseError } {
+    if p.pos >= p.tokens.len() {
+        fail ParseError { message: "syntax error: unexpected end of file" }
+    }
+    if p.tokens[p.pos] is Token.LParen {
+        return p.parse_subshell()?
+    }
+    if p.tokens[p.pos] is Token.ArithCmd { expr } {
+        let e = expr.clone()
+        p.pos += 1
+        let redirs = p.parse_trailing_redirs()?
+        return Command.ArithCmd { expr: e, redirs }
+    }
+    if p.peek_keyword() is .Some(kw) {
+        if kw == "{" {
+            return p.parse_brace_group()?
+        }
+        if kw == "[[" {
+            return p.parse_cond_cmd()?
+        }
+        if kw == "if" {
+            return p.parse_if()?
+        }
+        if kw == "while" {
+            return p.parse_while(false)?
+        }
+        if kw == "until" {
+            return p.parse_while(true)?
+        }
+        if kw == "for" {
+            return p.parse_for()?
+        }
+        if kw == "case" {
+            return p.parse_case()?
+        }
+        if kw == "function" {
+            return p.parse_function_keyword()?
+        }
+        // Check `name() compound_cmd`
+        if p.pos + 2 < p.tokens.len() &&
+            p.tokens[p.pos + 1] is Token.LParen &&
+            p.tokens[p.pos + 2] is Token.RParen {
+            if !is_reserved_word(kw) {
+                p.pos += 3
+                p.skip_newlines()
+                let body = p.parse_command()?
+                return Command.FuncDef { name: kw, body }
             }
         }
     }
-    let commands: Vec<SimpleCommand> = []
-    let first = p.parse_simple_command()?
-    commands.push(first)
-    while p.pos < p.tokens.len() && p.tokens[p.pos] is Token.Pipe {
+    let simple = p.parse_simple_command()?
+    Command.Simple { cmd: simple }
+}
+
+priv fn Parser.parse_subshell(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume '('
+    let stops = StopSet { words: [], rparen: true, case_term: false }
+    let body = p.parse_list(stops)?
+    p.skip_newlines()
+    if p.pos >= p.tokens.len() || !(p.tokens[p.pos] is Token.RParen) {
+        fail ParseError { message: "syntax error: expected `)'" }
+    }
+    p.pos += 1
+    let redirs = p.parse_trailing_redirs()?
+    Command.Subshell { body, redirs }
+}
+
+priv fn Parser.parse_brace_group(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume '{'
+    let stops = StopSet { words: ["}"], rparen: false, case_term: false }
+    let body = p.parse_list(stops)?
+    p.skip_newlines()
+    if !(p.peek_keyword() is .Some(kw) && kw == "}") {
+        fail ParseError { message: "syntax error: expected `}'" }
+    }
+    p.pos += 1
+    let redirs = p.parse_trailing_redirs()?
+    Command.BraceGroup { body, redirs }
+}
+
+priv fn Parser.parse_if(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume 'if'
+    let branches: Vec<IfBranch> = []
+    let then_stops = StopSet { words: ["then"], rparen: false, case_term: false }
+    let body_stops = StopSet { words: ["elif", "else", "fi"], rparen: false, case_term: false }
+
+    let cond = p.parse_list(then_stops)?
+    p.expect_keyword("then")?
+    let body = p.parse_list(body_stops)?
+    branches.push(IfBranch { cond, body })
+
+    while p.peek_keyword() is .Some(kw) && kw == "elif" {
+        p.pos += 1
+        let e_cond = p.parse_list(then_stops)?
+        p.expect_keyword("then")?
+        let e_body = p.parse_list(body_stops)?
+        branches.push(IfBranch { cond: e_cond, body: e_body })
+    }
+
+    let else_body: Option<Program> = .None
+    if p.peek_keyword() is .Some(kw) && kw == "else" {
+        p.pos += 1
+        let fi_stops = StopSet { words: ["fi"], rparen: false, case_term: false }
+        else_body = .Some(p.parse_list(fi_stops)?)
+    }
+    p.expect_keyword("fi")?
+    let redirs = p.parse_trailing_redirs()?
+    Command.If { branches, else_body, redirs }
+}
+
+priv fn Parser.parse_while(mut p: Parser, until: bool) -> Command fails { ParseError } {
+    p.pos += 1 // consume 'while' or 'until'
+    let do_stops = StopSet { words: ["do"], rparen: false, case_term: false }
+    let done_stops = StopSet { words: ["done"], rparen: false, case_term: false }
+    let cond = p.parse_list(do_stops)?
+    p.expect_keyword("do")?
+    let body = p.parse_list(done_stops)?
+    p.expect_keyword("done")?
+    let redirs = p.parse_trailing_redirs()?
+    Command.While { cond, body, until, redirs }
+}
+
+priv fn Parser.parse_for(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume 'for'
+    p.skip_newlines()
+
+    // C-style `for (( init; cond; step ))`
+    if p.pos < p.tokens.len() && p.tokens[p.pos] is Token.ArithCmd { expr } {
+        let raw = expr.clone()
+        p.pos += 1
+        let (init, cond, step) = split_for_arith(raw)?
+        if p.pos < p.tokens.len() && p.tokens[p.pos] is Token.Semi {
+            p.pos += 1
+        }
+        p.skip_newlines()
+        p.expect_keyword("do")?
+        let done_stops = StopSet { words: ["done"], rparen: false, case_term: false }
+        let body = p.parse_list(done_stops)?
+        p.expect_keyword("done")?
+        let redirs = p.parse_trailing_redirs()?
+        return Command.ForArith { init, cond, step, body, redirs }
+    }
+
+    let var_word = p.expect_word("for")?
+    let .Some(var_name) = unquoted_literal_text(var_word) else {
+        fail ParseError { message: "syntax error: invalid variable name in `for'" }
+    }
+    if !is_valid_var_name(var_name) {
+        fail ParseError { message: "syntax error: `$var_name': not a valid identifier" }
+    }
+
+    p.skip_newlines()
+    let words: Option<Vec<Word>> = .None
+    if p.peek_keyword() is .Some(kw) && kw == "in" {
+        p.pos += 1
+        let list: Vec<Word> = []
+        while p.pos < p.tokens.len() {
+            if p.tokens[p.pos] is Token.Word { word, .. } {
+                list.push(word.clone())
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        words = .Some(list)
+        if p.pos < p.tokens.len() && (p.tokens[p.pos] is Token.Semi || p.tokens[p.pos] is Token.Newline) {
+            p.pos += 1
+        }
+        p.skip_newlines()
+    } else if p.pos < p.tokens.len() && p.tokens[p.pos] is Token.Semi {
         p.pos += 1
         p.skip_newlines()
-        let cmd = p.parse_simple_command()?
-        commands.push(cmd)
     }
-    Pipeline { negated, commands }
+
+    p.expect_keyword("do")?
+    let done_stops = StopSet { words: ["done"], rparen: false, case_term: false }
+    let body = p.parse_list(done_stops)?
+    p.expect_keyword("done")?
+    let redirs = p.parse_trailing_redirs()?
+    Command.ForIn { var_name, words, body, redirs }
+}
+
+priv fn split_for_arith(raw: str) -> (str, str, str) fails { ParseError } {
+    let n = raw.len()
+    let semi1: Option<u64> = .None
+    let semi2: Option<u64> = .None
+    let paren: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '(' { paren += 1; i += 1; continue }
+        if c == ')' && paren > 0 { paren -= 1; i += 1; continue }
+        if c == ';' && paren == 0 {
+            if semi1.is_none() {
+                semi1 = .Some(i)
+            } else if semi2.is_none() {
+                semi2 = .Some(i)
+            } else {
+                fail ParseError { message: "syntax error: too many `;' in `for ((...))'" }
+            }
+        }
+        i += 1
+    }
+    let .Some(s1) = semi1 else {
+        fail ParseError { message: "syntax error: expected two `;' in `for ((...))'" }
+    }
+    let .Some(s2) = semi2 else {
+        fail ParseError { message: "syntax error: expected two `;' in `for ((...))'" }
+    }
+    (
+        slice_str(raw, 0, s1),
+        slice_str(raw, s1 + 1, s2),
+        slice_str(raw, s2 + 1, n)
+    )
+}
+
+priv fn Parser.parse_case(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume 'case'
+    let word = p.expect_word("case")?
+    p.skip_newlines()
+    p.expect_keyword("in")?
+    p.skip_newlines()
+
+    let items: Vec<CaseItem> = []
+    let item_stops = StopSet { words: ["esac"], rparen: false, case_term: true }
+    while !p.peek_is_eof() {
+        if p.peek_keyword() is .Some(kw) && kw == "esac" {
+            break
+        }
+        if p.pos < p.tokens.len() && p.tokens[p.pos] is Token.LParen {
+            p.pos += 1
+        }
+        let patterns: Vec<Word> = []
+        let first_pat = p.expect_word("case pattern")?
+        patterns.push(first_pat)
+        while p.pos < p.tokens.len() && p.tokens[p.pos] is Token.Pipe {
+            p.pos += 1
+            let next_pat = p.expect_word("case pattern")?
+            patterns.push(next_pat)
+        }
+        if p.pos >= p.tokens.len() || !(p.tokens[p.pos] is Token.RParen) {
+            fail ParseError { message: "syntax error: expected `)' in case clause" }
+        }
+        p.pos += 1
+        let body = p.parse_list(item_stops)?
+        p.skip_newlines()
+        let term = CaseTerm.Break
+        if p.pos < p.tokens.len() {
+            if p.tokens[p.pos] is Token.DoubleSemi {
+                term = CaseTerm.Break
+                p.pos += 1
+            } else if p.tokens[p.pos] is Token.SemiAmp {
+                term = CaseTerm.Fallthrough
+                p.pos += 1
+            } else if p.tokens[p.pos] is Token.DoubleSemiAmp {
+                term = CaseTerm.ContinueTest
+                p.pos += 1
+            }
+        }
+        items.push(CaseItem { patterns, body, term })
+        p.skip_newlines()
+    }
+    p.expect_keyword("esac")?
+    let redirs = p.parse_trailing_redirs()?
+    Command.Case { word, items, redirs }
+}
+
+priv fn Parser.parse_function_keyword(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume 'function'
+    let name_word = p.expect_word("function")?
+    let .Some(name) = unquoted_literal_text(name_word) else {
+        fail ParseError { message: "syntax error: invalid function name" }
+    }
+    if p.pos + 1 < p.tokens.len() &&
+        p.tokens[p.pos] is Token.LParen &&
+        p.tokens[p.pos + 1] is Token.RParen {
+        p.pos += 2
+    }
+    p.skip_newlines()
+    let body = p.parse_command()?
+    Command.FuncDef { name, body }
+}
+
+priv fn Parser.parse_cond_cmd(mut p: Parser) -> Command fails { ParseError } {
+    p.pos += 1 // consume '[['
+    p.skip_newlines()
+    let expr = p.parse_cond_or()?
+    p.skip_newlines()
+    if !(p.peek_keyword() is .Some(kw) && kw == "]]") {
+        fail ParseError { message: "syntax error: expected `]]'" }
+    }
+    p.pos += 1
+    let redirs = p.parse_trailing_redirs()?
+    Command.CondCmd { expr, redirs }
+}
+
+priv fn Parser.parse_cond_or(mut p: Parser) -> CondExpr fails { ParseError } {
+    let lhs = p.parse_cond_and()?
+    while p.pos < p.tokens.len() && p.tokens[p.pos] is Token.OrIf {
+        p.pos += 1
+        p.skip_newlines()
+        let rhs = p.parse_cond_and()?
+        lhs = CondExpr.Or { lhs, rhs }
+    }
+    lhs
+}
+
+priv fn Parser.parse_cond_and(mut p: Parser) -> CondExpr fails { ParseError } {
+    let lhs = p.parse_cond_not()?
+    while p.pos < p.tokens.len() && p.tokens[p.pos] is Token.AndIf {
+        p.pos += 1
+        p.skip_newlines()
+        let rhs = p.parse_cond_not()?
+        lhs = CondExpr.And { lhs, rhs }
+    }
+    lhs
+}
+
+priv fn Parser.parse_cond_not(mut p: Parser) -> CondExpr fails { ParseError } {
+    p.skip_newlines()
+    if p.peek_keyword() is .Some(kw) && kw == "!" {
+        p.pos += 1
+        p.skip_newlines()
+        let inner = p.parse_cond_not()?
+        return CondExpr.Not { inner }
+    }
+    p.parse_cond_primary()?
+}
+
+priv fn Parser.parse_cond_primary(mut p: Parser) -> CondExpr fails { ParseError } {
+    p.skip_newlines()
+    if p.pos >= p.tokens.len() {
+        fail ParseError { message: "syntax error in conditional expression" }
+    }
+    if p.tokens[p.pos] is Token.LParen {
+        p.pos += 1
+        p.skip_newlines()
+        let inner = p.parse_cond_or()?
+        p.skip_newlines()
+        if p.pos >= p.tokens.len() || !(p.tokens[p.pos] is Token.RParen) {
+            fail ParseError { message: "syntax error: expected `)' in conditional expression" }
+        }
+        p.pos += 1
+        return inner
+    }
+
+    // Check unary operator followed by a non-terminator word
+    if p.peek_keyword() is .Some(op) && is_cond_unary_op(op) {
+        if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] is Token.Word { word, .. } {
+            let is_end = match unquoted_literal_text(word) {
+                .Some(s) => s == "]]"
+                .None => false
+            }
+            if !is_end {
+                let operand = word.clone()
+                p.pos += 2
+                return CondExpr.Unary { op, operand }
+            }
+        }
+    }
+
+    // Read LHS word
+    let lhs = match p.tokens[p.pos] {
+        Token.Word { word, .. } => word.clone()
+        _ => fail ParseError { message: "syntax error in conditional expression" }
+    }
+    if unquoted_literal_text(lhs) is .Some(s) {
+        if s == "]]" {
+            fail ParseError { message: "syntax error: unexpected `]]'" }
+        }
+    }
+    p.pos += 1
+
+    // Check binary operator
+    if p.pos < p.tokens.len() {
+        if p.tokens[p.pos] is Token.RedirIn {
+            p.pos += 1
+            let rhs = p.expect_word("<")?
+            return CondExpr.Binary { lhs, op: "<", rhs }
+        }
+        if p.tokens[p.pos] is Token.RedirOut {
+            p.pos += 1
+            let rhs = p.expect_word(">")?
+            return CondExpr.Binary { lhs, op: ">", rhs }
+        }
+        if p.peek_keyword() is .Some(bop) && is_cond_binary_op(bop) {
+            p.pos += 1
+            let rhs = p.expect_word(bop)?
+            return CondExpr.Binary { lhs, op: bop, rhs }
+        }
+    }
+
+    CondExpr.WordTest { word: lhs }
+}
+
+priv fn is_cond_unary_op(s: str) -> bool {
+    s == "-z" || s == "-n" || s == "-e" || s == "-f" || s == "-d" ||
+        s == "-s" || s == "-r" || s == "-w" || s == "-x" ||
+        s == "-L" || s == "-h" || s == "-b" || s == "-c" ||
+        s == "-p" || s == "-S" || s == "-v" || s == "-a"
+}
+
+priv fn is_cond_binary_op(s: str) -> bool {
+    s == "==" || s == "=" || s == "!=" || s == "=~" ||
+        s == "-eq" || s == "-ne" || s == "-lt" || s == "-le" ||
+        s == "-gt" || s == "-ge" || s == "-nt" || s == "-ot" || s == "-ef"
 }
 
 priv fn Parser.parse_simple_command(mut p: Parser) -> SimpleCommand fails { ParseError } {
-    let words: Vec<Word> = []
+    let args: Vec<CmdArg> = []
     let redirs: Vec<RedirKind> = []
     while p.pos < p.tokens.len() {
-        let tok = p.tokens[p.pos].clone()
-        match tok {
-            Token.Word { word } => {
-                words.push(word)
-                p.pos += 1
-            }
-            Token.RedirOut => {
-                p.pos += 1
-                let target = p.expect_word(">")?
-                redirs.push(RedirKind.Out { target })
-            }
-            Token.RedirAppend => {
-                p.pos += 1
-                let target = p.expect_word(">>")?
-                redirs.push(RedirKind.Append { target })
-            }
-            Token.RedirIn => {
-                p.pos += 1
-                let target = p.expect_word("<")?
-                redirs.push(RedirKind.In { target })
-            }
-            Token.RedirErrOut => {
-                p.pos += 1
-                let target = p.expect_word("2>")?
-                redirs.push(RedirKind.ErrOut { target })
-            }
-            Token.RedirErrAppend => {
-                p.pos += 1
-                let target = p.expect_word("2>>")?
-                redirs.push(RedirKind.ErrAppend { target })
-            }
-            Token.RedirErrToOut => {
-                p.pos += 1
-                redirs.push(RedirKind.ErrToOut)
-            }
-            _ => break
+        if p.try_parse_redir(mut redirs)? {
+            continue
         }
+        if p.tokens[p.pos] is Token.Word { word, adjacent_lparen } {
+            if adjacent_lparen && p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1] is Token.LParen {
+                if extract_array_assign_prefix(word) is .Some((name, append)) {
+                    p.pos += 2 // consume word and '('
+                    let elements: Vec<Word> = []
+                    p.skip_newlines()
+                    while p.pos < p.tokens.len() {
+                        if p.tokens[p.pos] is Token.RParen {
+                            break
+                        }
+                        if p.tokens[p.pos] is Token.Word { word: elem, .. } {
+                            elements.push(elem.clone())
+                            p.pos += 1
+                            p.skip_newlines()
+                        } else {
+                            fail ParseError { message: "syntax error in array assignment" }
+                        }
+                    }
+                    if p.pos >= p.tokens.len() || !(p.tokens[p.pos] is Token.RParen) {
+                        fail ParseError { message: "syntax error: expected `)' in array assignment" }
+                    }
+                    p.pos += 1
+                    args.push(CmdArg.ArrayAssignArg { name, append, elements })
+                    continue
+                }
+            }
+            args.push(CmdArg.WordArg { word: word.clone() })
+            p.pos += 1
+            continue
+        }
+        break
     }
-    if words.is_empty() && redirs.is_empty() {
+    if args.is_empty() && redirs.is_empty() {
         fail ParseError { message: "syntax error: expected command" }
     }
-    SimpleCommand { words, redirs }
+    SimpleCommand { args, redirs }
+}
+
+priv fn Parser.parse_trailing_redirs(mut p: Parser) -> Vec<RedirKind> fails { ParseError } {
+    let redirs: Vec<RedirKind> = []
+    while p.pos < p.tokens.len() {
+        if !p.try_parse_redir(mut redirs)? {
+            break
+        }
+    }
+    redirs
+}
+
+priv fn Parser.try_parse_redir(mut p: Parser, mut redirs: Vec<RedirKind>) -> bool fails { ParseError } {
+    if p.pos >= p.tokens.len() {
+        return false
+    }
+    if p.tokens[p.pos] is Token.RedirOut {
+        p.pos += 1
+        let target = p.expect_word(">")?
+        redirs.push(RedirKind.Out { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirAppend {
+        p.pos += 1
+        let target = p.expect_word(">>")?
+        redirs.push(RedirKind.Append { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirIn {
+        p.pos += 1
+        let target = p.expect_word("<")?
+        redirs.push(RedirKind.In { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirErrOut {
+        p.pos += 1
+        let target = p.expect_word("2>")?
+        redirs.push(RedirKind.ErrOut { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirErrAppend {
+        p.pos += 1
+        let target = p.expect_word("2>>")?
+        redirs.push(RedirKind.ErrAppend { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirBothOut {
+        p.pos += 1
+        let target = p.expect_word("&>")?
+        redirs.push(RedirKind.BothOut { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirBothAppend {
+        p.pos += 1
+        let target = p.expect_word("&>>")?
+        redirs.push(RedirKind.BothAppend { target })
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirErrToOut {
+        p.pos += 1
+        redirs.push(RedirKind.ErrToOut)
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirOutToErr {
+        p.pos += 1
+        redirs.push(RedirKind.OutToErr)
+        return true
+    }
+    if p.tokens[p.pos] is Token.RedirNop {
+        p.pos += 1
+        return true
+    }
+    if p.tokens[p.pos] is Token.HereDoc { body, quoted, strip_tabs } {
+        redirs.push(RedirKind.HereDoc { body: body.clone(), quoted, strip_tabs })
+        p.pos += 1
+        return true
+    }
+    if p.tokens[p.pos] is Token.HereString {
+        p.pos += 1
+        let word = p.expect_word("<<<")?
+        redirs.push(RedirKind.HereString { word })
+        return true
+    }
+    false
 }
 
 priv fn Parser.expect_word(mut p: Parser, op: str) -> Word fails { ParseError } {
     if p.pos >= p.tokens.len() {
         fail ParseError { message: "syntax error near `$op'" }
     }
-    let tok = p.tokens[p.pos].clone()
-    match tok {
-        Token.Word { word } => {
-            p.pos += 1
-            word
+    if p.tokens[p.pos] is Token.Word { word, .. } {
+        let out = word.clone()
+        p.pos += 1
+        return out
+    }
+    fail ParseError { message: "syntax error near `$op'" }
+}
+
+priv fn Parser.expect_keyword(mut p: Parser, expected: str) -> () fails { ParseError } {
+    p.skip_newlines()
+    if p.peek_keyword() is .Some(kw) && kw == expected {
+        p.pos += 1
+        return
+    }
+    fail ParseError { message: "syntax error: expected `$expected'" }
+}
+
+pub fn unquoted_literal_text(w: Word) -> Option<str> {
+    if w.parts.len() != 1 {
+        return .None
+    }
+    match w.parts[0] {
+        WordPart.Literal { text, quoted } => {
+            if !quoted { .Some(text.clone()) } else { .None }
         }
-        _ => fail ParseError { message: "syntax error near `$op'" }
+        _ => .None
     }
 }
 
-priv fn is_plain_bang(w: Word) -> bool {
-    if w.parts.len() != 1 {
-        return false
+priv fn extract_array_assign_prefix(w: Word) -> Option<(str, bool)> {
+    let .Some(s) = unquoted_literal_text(w) else {
+        return .None
     }
-    match w.parts[0] {
-        WordPart.Literal { text, quoted } => !quoted && text == "!"
-        _ => false
+    if s.ends_with("+=") && s.len() >= 3 {
+        let name = slice_str(s, 0, s.len() - 2)
+        if is_valid_var_name(name) {
+            return .Some((name, true))
+        }
+        return .None
     }
+    if s.ends_with("=") && s.len() >= 2 {
+        let name = slice_str(s, 0, s.len() - 1)
+        if is_valid_var_name(name) {
+            return .Some((name, false))
+        }
+    }
+    .None
+}
+
+priv fn is_reserved_word(s: str) -> bool {
+    s == "if" || s == "then" || s == "elif" || s == "else" || s == "fi" ||
+        s == "for" || s == "in" || s == "do" || s == "done" ||
+        s == "while" || s == "until" || s == "case" || s == "esac" ||
+        s == "{" || s == "}" || s == "[[" || s == "]]" || s == "!" || s == "function"
 }
