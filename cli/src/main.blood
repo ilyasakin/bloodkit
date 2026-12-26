@@ -10,6 +10,9 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             std.sys.Stdio.write_out(out)?
             return 0
         }
+        if args.len() >= 1 && args[0] == "--session-ndjson" {
+            return run_session_ndjson()?
+        }
         if args.len() >= 2 && args[0] == "-c" {
             let req = bloodkit.RunRequest { script: args[1].clone() }
             let resp = bloodkit.run(req)
@@ -22,7 +25,122 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             let code = if resp.exit_code < 0 { 1 } else if resp.exit_code > 255 { 1 } else { resp.exit_code.to_u8() }
             return code
         }
-        std.sys.Stdio.eprintln("usage: bloodkit -c <script> | bloodkit --json-stdio")
+        std.sys.Stdio.eprintln("usage: bloodkit -c <script> | bloodkit --json-stdio | bloodkit --session-ndjson")
         2
+    }
+}
+
+priv fn run_session_ndjson() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sess = bloodkit.Session.new(bloodkit.SessionConfig {})
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0
+    while true {
+        let view_bytes = pending.view_of()
+        let total = view_bytes.len()
+        let nl = find_newline(view_bytes, pos)
+        if nl is .Some(nl_idx) {
+            let line_end = if nl_idx > pos && view_bytes[nl_idx - 1] == 13u8 { nl_idx - 1 } else { nl_idx }
+            let raw_line = copy_slice_to_str(view_bytes, pos, line_end)
+            pos = nl_idx + 1
+            if pos >= total {
+                pending.clear()
+                pos = 0
+            }
+            let trimmed = raw_line.trim()
+            if !trimmed.is_empty() {
+                let reply = bloodkit.session_rpc_handle(mut sess, trimmed)
+                let out = reply.json
+                out.push("\n")
+                std.sys.Stdio.write_out(out)?
+                if reply.should_close {
+                    return 0
+                }
+            }
+            continue
+        }
+        if pos > 0 {
+            let rem = std.bytes.Bytes.with_capacity(total - pos + 4096)
+            for i in pos..total {
+                rem.push_byte(view_bytes[i])
+            }
+            pending = rem
+            pos = 0
+        }
+        let n = std.sys.Stdio.read_in(mut pending)?
+        if n == 0 {
+            let tail_view = pending.view_of()
+            if tail_view.len() > pos {
+                let tail_end = if tail_view.len() > pos && tail_view[tail_view.len() - 1] == 13u8 {
+                    tail_view.len() - 1
+                } else {
+                    tail_view.len()
+                }
+                let raw_tail = copy_slice_to_str(tail_view, pos, tail_end)
+                let trimmed = raw_tail.trim()
+                if !trimmed.is_empty() {
+                    let reply = bloodkit.session_rpc_handle(mut sess, trimmed)
+                    let out = reply.json
+                    out.push("\n")
+                    std.sys.Stdio.write_out(out)?
+                }
+            }
+            return 0
+        }
+    }
+    0
+}
+
+priv fn find_newline(bytes: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    for i in start..n {
+        if bytes[i] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn copy_slice_to_str(bytes: [u8], start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        b.push_byte(bytes[i])
+    }
+    b.to_str() ?? ""
+}
+
+test "session ndjson stdio loop" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"op\":\"init\",\"cwd\":\"/work\",\"files\":[{\"path\":\"a.txt\",\"content\":\"hello\\n\"}],\"env\":[{\"key\":\"TAG\",\"value\":\"v1\"}]}\n"
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"op\":\"exec\",\"script\":\"export X=42 && cat a.txt && echo $$TAG > b.txt\"}\n"
+        )
+        std.sys.Stdio.Capture.feed_text(
+            "{\"op\":\"exec\",\"script\":\"echo $$X && cat b.txt\"}\n"
+        )
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"snapshot\"}\n")
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"reset\"}\n")
+        std.sys.Stdio.Capture.feed_text("{\"op\":\"close\"}\n")
+        let rc = run_session_ndjson()?
+        assert rc == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.trim().split("\n")
+        assert lines.len() == 6
+        let exec1 = std.json.decode<bloodkit.SessionExecResponse>(lines[1])?
+        assert exec1.ok
+        assert exec1.stdout == "hello\n"
+        assert exec1.changes.len() == 1
+        let exec2 = std.json.decode<bloodkit.SessionExecResponse>(lines[2])?
+        assert exec2.ok
+        assert exec2.stdout == "42\nv1\n"
+        assert exec2.changes.is_empty()
+        let snap = std.json.decode<bloodkit.SessionSnapshotWire>(lines[3])?
+        assert snap.ok
+        assert snap.files.len() == 2
+        assert snap.changes.len() == 1
     }
 }
