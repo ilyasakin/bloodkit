@@ -1,6 +1,9 @@
 namespace bloodkit
 
 pub fn dispatch_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> CmdResult {
+    // HOOK: v1-utils
+    if dispatch_v1_builtin(mut st, name, args, stdin) is .Some(res) { return res }
+
     // Dispatch text & structured-data applets (grep, sed, awk, jq, sort, uniq, cut, tr, rev, paste, nl, fold, comm, diff)
     if dispatch_text_builtin(mut st, name, args, stdin) is .Some(res) { return res }
 

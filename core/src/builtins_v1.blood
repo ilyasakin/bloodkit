@@ -1,0 +1,1994 @@
+namespace bloodkit
+
+pub fn dispatch_v1_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<CmdResult> {
+    match name {
+        "ln" => .Some(v1_ln(mut st, args))
+        "patch" => .Some(v1_patch(mut st, args, stdin))
+        "date" => .Some(v1_date(st, args))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn v1_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn v1_parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn v1_join_disp(dir: str, child: str) -> str {
+    if dir == "/" {
+        "/${child}"
+    } else if dir.ends_with("/") {
+        "${dir}${child}"
+    } else {
+        "${dir}/${child}"
+    }
+}
+
+priv fn v1_ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn v1_relative_from_to(from_dir: str, to_abs: str) -> str {
+    let from_segs = split_segments(from_dir)
+    let to_segs = split_segments(to_abs)
+    let common: u64 = 0
+    while common < from_segs.len() && common < to_segs.len() && from_segs[common] == to_segs[common] {
+        common += 1
+    }
+    let parts: Vec<str> = []
+    for _ in common..from_segs.len() {
+        parts.push("..")
+    }
+    for i in common..to_segs.len() {
+        parts.push(to_segs[i].clone())
+    }
+    if parts.is_empty() {
+        return "."
+    }
+    std.text.join(parts, "/")
+}
+
+// ---------------------------------------------------------------------------
+// 1. ln (symbolic links + binary-safe hard-link fallback)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LnOptions {
+    symbolic: bool
+    force: bool
+    no_deref: bool
+    no_target_dir: bool
+    verbose: bool
+    relative: bool
+}
+
+priv fn v1_ln(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let opts = LnOptions {
+        symbolic: false
+        force: false
+        no_deref: false
+        no_target_dir: false
+        verbose: false
+        relative: false
+    }
+    let target_dir_opt: Option<str> = .None
+    let operands: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--") {
+            if a == "--symbolic" { opts.symbolic = true; i += 1; continue }
+            if a == "--force" { opts.force = true; i += 1; continue }
+            if a == "--no-dereference" { opts.no_deref = true; i += 1; continue }
+            if a == "--no-target-directory" { opts.no_target_dir = true; i += 1; continue }
+            if a == "--verbose" { opts.verbose = true; i += 1; continue }
+            if a == "--relative" { opts.relative = true; i += 1; continue }
+            if a == "--target-directory" && i + 1 < args.len() {
+                target_dir_opt = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("--target-directory=") {
+                target_dir_opt = .Some(slice_str(a, 19, a.len()))
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "ln: unrecognized option '$a'\n" }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 's' { opts.symbolic = true; j += 1 }
+                else if c == 'f' { opts.force = true; j += 1 }
+                else if c == 'n' { opts.no_deref = true; j += 1 }
+                else if c == 'T' { opts.no_target_dir = true; j += 1 }
+                else if c == 'v' { opts.verbose = true; j += 1 }
+                else if c == 'r' { opts.relative = true; j += 1 }
+                else if c == 't' {
+                    if j + 1 < a.len() {
+                        target_dir_opt = .Some(slice_str(a, j + 1, a.len()))
+                        j = a.len()
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        target_dir_opt = .Some(args[i].clone())
+                        j = a.len()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "ln: option requires an argument -- 't'\n" }
+                    }
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "ln: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        operands.push(a.clone())
+        i += 1
+    }
+
+    if operands.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "ln: missing file operand\n" }
+    }
+
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+
+    // Case 1: -t DIR TARGET...
+    if target_dir_opt is .Some(tdir) {
+        let dir_abs = st.vfs.resolve(st.cwd, tdir)
+        if !st.vfs.is_dir(dir_abs) {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "ln: target '$tdir' is not a directory\n" }
+        }
+        for tgt in operands {
+            let bname = base_name(normalize_path(st.cwd, tgt))
+            let link_disp = v1_join_disp(tdir, bname)
+            let link_abs = normalize_path(dir_abs, bname)
+            if !v1_ln_create_one(mut st, opts, tgt, link_disp, link_abs, mut out, mut err) {
+                code = 1
+            }
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: err }
+    }
+
+    // Case 2: single operand -> create link in cwd using basename
+    if operands.len() == 1 {
+        let tgt = operands[0]
+        let bname = base_name(normalize_path(st.cwd, tgt))
+        let link_abs = st.vfs.resolve(st.cwd, bname)
+        if !v1_ln_create_one(mut st, opts, tgt, bname, link_abs, mut out, mut err) {
+            code = 1
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: err }
+    }
+
+    // Case 3: 2 operands -> TARGET LINK_NAME (or TARGET DIR)
+    if operands.len() == 2 {
+        let tgt = operands[0]
+        let dst = operands[1]
+        let dst_abs = st.vfs.resolve(st.cwd, dst)
+        let treat_as_dir = if opts.no_target_dir {
+            false
+        } else if opts.no_deref && st.vfs.is_symlink(dst_abs) {
+            false
+        } else {
+            st.vfs.is_dir(dst_abs)
+        }
+        if treat_as_dir {
+            let bname = base_name(normalize_path(st.cwd, tgt))
+            let link_disp = v1_join_disp(dst, bname)
+            let link_abs = normalize_path(dst_abs, bname)
+            if !v1_ln_create_one(mut st, opts, tgt, link_disp, link_abs, mut out, mut err) {
+                code = 1
+            }
+        } else {
+            if !v1_ln_create_one(mut st, opts, tgt, dst, dst_abs, mut out, mut err) {
+                code = 1
+            }
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: err }
+    }
+
+    // Case 4: 3+ operands -> TARGET... DIRECTORY
+    if opts.no_target_dir {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "ln: extra operand '${operands[2]}'\n" }
+    }
+    let dir_raw = operands[operands.len() - 1]
+    let dir_abs = st.vfs.resolve(st.cwd, dir_raw)
+    if !st.vfs.is_dir(dir_abs) {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "ln: target '$dir_raw' is not a directory\n" }
+    }
+    for k in 0..(operands.len() - 1) {
+        let tgt = operands[k]
+        let bname = base_name(normalize_path(st.cwd, tgt))
+        let link_disp = v1_join_disp(dir_raw, bname)
+        let link_abs = normalize_path(dir_abs, bname)
+        if !v1_ln_create_one(mut st, opts, tgt, link_disp, link_abs, mut out, mut err) {
+            code = 1
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn v1_ln_create_one(
+    mut st: ShellState,
+    opts: LnOptions,
+    target_raw: str,
+    link_disp: str,
+    link_abs: str,
+    mut out: str,
+    mut err: str
+) -> bool {
+    let real_link = try {
+        st.vfs.resolve_parent_symlinks(link_abs)?
+    } catch {
+        VfsGuardError.ReadOnly { path } => {
+            err.push("ln: failed to create link '$link_disp': $path: Read-only file system\n")
+            return false
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            err.push("ln: failed to create link '$link_disp': $reason\n")
+            return false
+        }
+        VfsGuardError.TooManyLinks { .. } => {
+            err.push("ln: failed to create link '$link_disp': Too many levels of symbolic links\n")
+            return false
+        }
+    }
+
+    if opts.symbolic {
+        // Real directory at destination cannot be overwritten even with -f
+        if st.vfs.dirs.contains(real_link) {
+            err.push("ln: failed to create symbolic link '$link_disp': File exists\n")
+            return false
+        }
+        if st.vfs.files.contains(real_link) || st.vfs.symlinks.contains(real_link) {
+            if !opts.force {
+                err.push("ln: failed to create symbolic link '$link_disp': File exists\n")
+                return false
+            }
+            let rm_ok = try {
+                st.vfs.remove_checked(real_link, false, false)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+                VfsGuardError.ReadOnly { .. } => {
+                    err.push("ln: cannot remove '$link_disp': Read-only file system\n")
+                    false
+                }
+                VfsGuardError.LimitExceeded { reason } => {
+                    err.push("ln: cannot remove '$link_disp': $reason\n")
+                    false
+                }
+                VfsGuardError.TooManyLinks { .. } => {
+                    err.push("ln: cannot remove '$link_disp': Too many levels of symbolic links\n")
+                    false
+                }
+            }
+            if !rm_ok { return false }
+        }
+        let stored_target = if opts.relative {
+            let t_abs = st.vfs.resolve(st.cwd, target_raw)
+            v1_relative_from_to(parent_path(real_link), t_abs)
+        } else {
+            target_raw.clone()
+        }
+        let mk_ok = try {
+            st.vfs.make_symlink(stored_target, real_link)?
+            true
+        } catch {
+            VfsError.AlreadyExists { .. } => {
+                err.push("ln: failed to create symbolic link '$link_disp': File exists\n")
+                false
+            }
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.NotEmpty { .. } => {
+                err.push("ln: failed to create symbolic link '$link_disp': No such file or directory\n")
+                false
+            }
+            VfsGuardError.ReadOnly { .. } => {
+                err.push("ln: failed to create symbolic link '$link_disp': Read-only file system\n")
+                false
+            }
+            VfsGuardError.LimitExceeded { reason } => {
+                err.push("ln: failed to create symbolic link '$link_disp': $reason\n")
+                false
+            }
+            VfsGuardError.TooManyLinks { .. } => {
+                err.push("ln: failed to create symbolic link '$link_disp': Too many levels of symbolic links\n")
+                false
+            }
+        }
+        if mk_ok && opts.verbose {
+            out.push("'$link_disp' -> '$stored_target'\n")
+        }
+        return mk_ok
+    }
+
+    // Hard link fallback (copy raw bytes in VFS)
+    let src_abs = st.vfs.resolve(st.cwd, target_raw)
+    if !st.vfs.exists(src_abs) {
+        err.push("ln: failed to access '$target_raw': No such file or directory\n")
+        return false
+    }
+    if st.vfs.is_dir(src_abs) {
+        err.push("ln: $target_raw: hard link not allowed for directory\n")
+        return false
+    }
+    if st.vfs.dirs.contains(real_link) {
+        err.push("ln: failed to create hard link '$link_disp': File exists\n")
+        return false
+    }
+    if st.vfs.files.contains(real_link) || st.vfs.symlinks.contains(real_link) {
+        if !opts.force {
+            err.push("ln: failed to create hard link '$link_disp': File exists\n")
+            return false
+        }
+        if st.vfs.symlinks.contains(real_link) {
+            let rm_ok = try {
+                st.vfs.remove_checked(real_link, false, false)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+                VfsGuardError.ReadOnly { .. } => {
+                    err.push("ln: cannot remove '$link_disp': Read-only file system\n")
+                    false
+                }
+                VfsGuardError.LimitExceeded { reason } => {
+                    err.push("ln: cannot remove '$link_disp': $reason\n")
+                    false
+                }
+                VfsGuardError.TooManyLinks { .. } => {
+                    err.push("ln: cannot remove '$link_disp': Too many levels of symbolic links\n")
+                    false
+                }
+            }
+            if !rm_ok { return false }
+        }
+    }
+    let data = try {
+        st.vfs.read_file_bytes_checked(src_abs)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            err.push("ln: failed to access '$target_raw': No such file or directory\n")
+            return false
+        }
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+            err.push("ln: failed to access '$target_raw': Too many levels of symbolic links\n")
+            return false
+        }
+    }
+    let ok = try {
+        st.vfs.write_file_bytes_checked(real_link, data)?
+        true
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            err.push("ln: failed to create hard link '$link_disp': No such file or directory\n")
+            false
+        }
+        VfsGuardError.ReadOnly { .. } => {
+            err.push("ln: failed to create hard link '$link_disp': Read-only file system\n")
+            false
+        }
+        VfsGuardError.LimitExceeded { reason } => {
+            err.push("ln: failed to create hard link '$link_disp': $reason\n")
+            false
+        }
+        VfsGuardError.TooManyLinks { .. } => {
+            err.push("ln: failed to create hard link '$link_disp': Too many levels of symbolic links\n")
+            false
+        }
+    }
+    if ok && opts.verbose {
+        out.push("'$link_disp' => '$target_raw'\n")
+    }
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// 2. patch (GNU unified diff patcher)
+// ---------------------------------------------------------------------------
+
+priv struct PatchOptions {
+    strip: Option<u64>
+    input_file: Option<str>
+    output_file: Option<str>
+    reverse: bool
+    forward_only: bool
+    force: bool
+    silent: bool
+    dry_run: bool
+    backup: bool
+    backup_suffix: str
+    max_fuzz: u64
+    remove_empty: bool
+}
+
+priv struct PatchLine {
+    kind: u8 // ' ', '-', '+'
+    text: str // line content without trailing \n (may still end with \r if CRLF)
+    has_nl: bool
+}
+
+priv struct PatchHunk {
+    old_start: u64
+    old_count: u64
+    new_start: u64
+    new_count: u64
+    lines: Vec<PatchLine>
+}
+
+priv struct FilePatch {
+    old_path: str
+    new_path: str
+    hunks: Vec<PatchHunk>
+}
+
+priv struct FileLine {
+    text: str // content without trailing \n (keeps trailing \r if CRLF)
+    has_nl: bool
+}
+
+priv fn v1_patch_split_lines(raw: str) -> Vec<FileLine> {
+    let out: Vec<FileLine> = []
+    let n = raw.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if raw.byte(i) == '\n' {
+            out.push(FileLine { text: slice_str(raw, start, i), has_nl: true })
+            start = i + 1
+        }
+    }
+    if start < n {
+        out.push(FileLine { text: slice_str(raw, start, n), has_nl: false })
+    }
+    out
+}
+
+priv fn v1_patch_join_lines(lines: Vec<FileLine>) -> str {
+    let out = ""
+    for ln in lines {
+        out.push(ln.text)
+        if ln.has_nl {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn v1_strip_trailing_cr(s: str) -> str {
+    if !s.is_empty() && s.byte(s.len() - 1) == '\r' {
+        slice_str(s, 0, s.len() - 1)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn v1_patch_parse_header_path(line: str) -> str {
+    // Strip leading "--- " or "+++ " (4 bytes) and optional trailing \r
+    let rest = v1_strip_trailing_cr(slice_str(line, 4, line.len()))
+    // Trim timestamp separated by tab
+    let cut = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '\t' {
+            cut = i
+            break
+        }
+    }
+    let raw_p = slice_str(rest, 0, cut).trim()
+    // Unquote if double-quoted
+    if raw_p.len() >= 2 && raw_p.byte(0) == '"' && raw_p.byte(raw_p.len() - 1) == '"' {
+        return slice_str(raw_p, 1, raw_p.len() - 1)
+    }
+    raw_p
+}
+
+priv fn v1_patch_strip_path(path: str, strip_opt: Option<u64>) -> str {
+    if path == "/dev/null" {
+        return "/dev/null"
+    }
+    match strip_opt {
+        .None => base_name(normalize_path("/", path))
+        .Some(n) => {
+            if n == 0 {
+                return path.clone()
+            }
+            let stripped: u64 = 0
+            let i: u64 = 0
+            let len = path.len()
+            while i < len && stripped < n {
+                while i < len && path.byte(i) != '/' {
+                    i += 1
+                }
+                while i < len && path.byte(i) == '/' {
+                    i += 1
+                }
+                stripped += 1
+            }
+            if i >= len {
+                base_name(normalize_path("/", path))
+            } else {
+                slice_str(path, i, len)
+            }
+        }
+    }
+}
+
+priv fn v1_patch_parse_range(tok: str) -> Option<(u64, u64)> {
+    // Expects "start,count" or "start"
+    let comma: Option<u64> = .None
+    for i in 0..tok.len() {
+        if tok.byte(i) == ',' {
+            comma = .Some(i)
+            break
+        }
+    }
+    match comma {
+        .Some(pos) => {
+            let .Some(s) = v1_parse_u64(slice_str(tok, 0, pos)) else { return .None }
+            let .Some(c) = v1_parse_u64(slice_str(tok, pos + 1, tok.len())) else { return .None }
+            .Some((s, c))
+        }
+        .None => {
+            let .Some(s) = v1_parse_u64(tok) else { return .None }
+            .Some((s, 1))
+        }
+    }
+}
+
+priv fn v1_patch_parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    // "@@ -old_s[,old_c] +new_s[,new_c] @@..."
+    let clean = v1_strip_trailing_cr(line)
+    if !clean.starts_with("@@ -") {
+        return .None
+    }
+    let rest = slice_str(clean, 4, clean.len())
+    let sp1 = try { rest.find(" +")? } catch { NotFound {} => return .None }
+    let old_tok = slice_str(rest, 0, sp1)
+    let after_plus = slice_str(rest, sp1 + 2, rest.len())
+    let sp2 = try { after_plus.find(" @@")? } catch { NotFound {} => return .None }
+    let new_tok = slice_str(after_plus, 0, sp2)
+    let .Some((os, oc)) = v1_patch_parse_range(old_tok) else { return .None }
+    let .Some((ns, nc)) = v1_patch_parse_range(new_tok) else { return .None }
+    .Some((os, oc, ns, nc))
+}
+
+priv fn v1_patch_parse_diff(text: str) -> Vec<FilePatch> {
+    let raw_lines = v1_patch_split_lines(text)
+    let patches: Vec<FilePatch> = []
+    let i: u64 = 0
+    let n = raw_lines.len()
+
+    while i < n {
+        let ln = raw_lines[i].text
+        if ln.starts_with("--- ") && i + 1 < n && raw_lines[i + 1].text.starts_with("+++ ") {
+            let old_p = v1_patch_parse_header_path(ln)
+            let new_p = v1_patch_parse_header_path(raw_lines[i + 1].text)
+            i += 2
+            let hunks: Vec<PatchHunk> = []
+            while i < n {
+                let hline = raw_lines[i].text
+                if hline.starts_with("--- ") && i + 1 < n && raw_lines[i + 1].text.starts_with("+++ ") {
+                    break
+                }
+                if hline.starts_with("diff --git ") {
+                    break
+                }
+                if v1_patch_parse_hunk_header(hline) is .Some((os, oc, ns, nc)) {
+                    i += 1
+                    let hlines: Vec<PatchLine> = []
+                    let old_seen: u64 = 0
+                    let new_seen: u64 = 0
+                    while i < n && (old_seen < oc || new_seen < nc) {
+                        let bl = raw_lines[i].text
+                        if bl.starts_with("\\ No newline at end of file") {
+                            if !hlines.is_empty() {
+                                let last_idx = hlines.len() - 1
+                                hlines[last_idx].has_nl = false
+                            }
+                            i += 1
+                            continue
+                        }
+                        if bl.is_empty() {
+                            // Some diff producers emit empty line for blank context line
+                            hlines.push(PatchLine { kind: ' ', text: "", has_nl: true })
+                            old_seen += 1
+                            new_seen += 1
+                            i += 1
+                            continue
+                        }
+                        let tag = bl.byte(0)
+                        if tag == ' ' {
+                            hlines.push(PatchLine { kind: ' ', text: slice_str(bl, 1, bl.len()), has_nl: true })
+                            old_seen += 1
+                            new_seen += 1
+                            i += 1
+                        } else if tag == '-' {
+                            hlines.push(PatchLine { kind: '-', text: slice_str(bl, 1, bl.len()), has_nl: true })
+                            old_seen += 1
+                            i += 1
+                        } else if tag == '+' {
+                            hlines.push(PatchLine { kind: '+', text: slice_str(bl, 1, bl.len()), has_nl: true })
+                            new_seen += 1
+                            i += 1
+                        } else {
+                            break
+                        }
+                    }
+                    // Consume trailing "\ No newline at end of file" right after hunk end
+                    if i < n && raw_lines[i].text.starts_with("\\ No newline at end of file") {
+                        if !hlines.is_empty() {
+                            let last_idx = hlines.len() - 1
+                            hlines[last_idx].has_nl = false
+                        }
+                        i += 1
+                    }
+                    hunks.push(PatchHunk {
+                        old_start: os
+                        old_count: oc
+                        new_start: ns
+                        new_count: nc
+                        lines: hlines
+                    })
+                } else {
+                    i += 1
+                }
+            }
+            if !hunks.is_empty() {
+                patches.push(FilePatch { old_path: old_p, new_path: new_p, hunks })
+            }
+        } else {
+            i += 1
+        }
+    }
+    patches
+}
+
+priv fn v1_patch_reverse_file(fp: FilePatch) -> FilePatch {
+    let rev_hunks: Vec<PatchHunk> = []
+    for h in fp.hunks {
+        let rev_lines: Vec<PatchLine> = []
+        for pl in h.lines {
+            let next_kind: u8 = if pl.kind == '-' { '+' } else if pl.kind == '+' { '-' } else { ' ' }
+            rev_lines.push(PatchLine { kind: next_kind, text: pl.text.clone(), has_nl: pl.has_nl })
+        }
+        rev_hunks.push(PatchHunk {
+            old_start: h.new_start
+            old_count: h.new_count
+            new_start: h.old_start
+            new_count: h.old_count
+            lines: rev_lines
+        })
+    }
+    FilePatch {
+        old_path: fp.new_path.clone()
+        new_path: fp.old_path.clone()
+        hunks: rev_hunks
+    }
+}
+
+priv fn v1_patch_lines_match(file_ln: FileLine, pat_ln: FileLine, ignore_cr: bool) -> bool {
+    if ignore_cr {
+        v1_strip_trailing_cr(file_ln.text) == v1_strip_trailing_cr(pat_ln.text)
+    } else {
+        file_ln.text == pat_ln.text
+    }
+}
+
+priv fn v1_patch_hunk_matches_at(
+    file_lines: Vec<FileLine>,
+    pos: u64,
+    old_lines: Vec<FileLine>,
+    fuzz_top: u64,
+    fuzz_bot: u64,
+    ignore_cr: bool
+) -> bool {
+    let check_start = fuzz_top
+    let check_end = if old_lines.len() > fuzz_bot { old_lines.len() - fuzz_bot } else { 0 }
+    if check_start > check_end {
+        return false
+    }
+    if pos + old_lines.len() > file_lines.len() {
+        return false
+    }
+    for k in check_start..check_end {
+        if !v1_patch_lines_match(file_lines[pos + k], old_lines[k], ignore_cr) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn v1_patch_find_hunk_pos(
+    file_lines: Vec<FileLine>,
+    expected_pos: u64,
+    old_lines: Vec<FileLine>,
+    lead_ctx: u64,
+    trail_ctx: u64,
+    max_fuzz: u64
+) -> Option<(u64, u64, u64, bool)> {
+    // Returns (matched_pos, fuzz_top, fuzz_bot, used_ignore_cr)
+    if old_lines.is_empty() {
+        let clamped = if expected_pos > file_lines.len() { file_lines.len() } else { expected_pos }
+        return .Some((clamped, 0, 0, false))
+    }
+    let cr_modes: Vec<bool> = [false, true]
+    for ignore_cr in cr_modes {
+        let f: u64 = 0
+        while f <= max_fuzz {
+            let ftop = if f < lead_ctx { f } else { lead_ctx }
+            let fbot = if f < trail_ctx { f } else { trail_ctx }
+            if f > 0 && ftop == 0 && fbot == 0 {
+                break
+            }
+            if ftop + fbot >= old_lines.len() {
+                break
+            }
+            if file_lines.len() >= old_lines.len() {
+                let max_pos = file_lines.len() - old_lines.len()
+                let start = if expected_pos <= max_pos { expected_pos } else { max_pos }
+                if v1_patch_hunk_matches_at(file_lines, start, old_lines, ftop, fbot, ignore_cr) {
+                    return .Some((start, ftop, fbot, ignore_cr))
+                }
+                let max_delta = if start > max_pos - start { start } else { max_pos - start }
+                let d: u64 = 1
+                while d <= max_delta {
+                    if start + d <= max_pos {
+                        if v1_patch_hunk_matches_at(file_lines, start + d, old_lines, ftop, fbot, ignore_cr) {
+                            return .Some((start + d, ftop, fbot, ignore_cr))
+                        }
+                    }
+                    if d <= start {
+                        if v1_patch_hunk_matches_at(file_lines, start - d, old_lines, ftop, fbot, ignore_cr) {
+                            return .Some((start - d, ftop, fbot, ignore_cr))
+                        }
+                    }
+                    d += 1
+                }
+            }
+            f += 1
+        }
+    }
+    .None
+}
+
+priv fn v1_patch_file_uses_crlf(lines: Vec<FileLine>) -> bool {
+    for ln in lines {
+        if !ln.text.is_empty() && ln.text.byte(ln.text.len() - 1) == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v1_patch_apply_hunks(
+    orig_lines: Vec<FileLine>,
+    hunks: Vec<PatchHunk>,
+    max_fuzz: u64,
+    mut out: str,
+    mut err: str
+) -> (Vec<FileLine>, u64) {
+    let cur = orig_lines.clone()
+    let orig_crlf = v1_patch_file_uses_crlf(cur)
+    let offset: i64 = 0
+    let failed: u64 = 0
+
+    for h_idx in 0..hunks.len() {
+        let h = hunks[h_idx]
+        let old_lines: Vec<FileLine> = []
+        let new_lines: Vec<FileLine> = []
+        let lead_ctx: u64 = 0
+        let in_lead = true
+        let trail_ctx: u64 = 0
+        for pl in h.lines {
+            if pl.kind == ' ' {
+                old_lines.push(FileLine { text: pl.text.clone(), has_nl: pl.has_nl })
+                new_lines.push(FileLine { text: pl.text.clone(), has_nl: pl.has_nl })
+                if in_lead {
+                    lead_ctx += 1
+                } else {
+                    trail_ctx += 1
+                }
+            } else if pl.kind == '-' {
+                in_lead = false
+                trail_ctx = 0
+                old_lines.push(FileLine { text: pl.text.clone(), has_nl: pl.has_nl })
+            } else if pl.kind == '+' {
+                in_lead = false
+                trail_ctx = 0
+                new_lines.push(FileLine { text: pl.text.clone(), has_nl: pl.has_nl })
+            }
+        }
+
+        let base_idx: i64 = if h.old_start == 0 { 0 } else { (h.old_start - 1).to_i64() }
+        let exp_signed = base_idx + offset
+        let exp_pos: u64 = if exp_signed < 0 { 0 } else { exp_signed.to_u64() }
+
+        match v1_patch_find_hunk_pos(cur, exp_pos, old_lines, lead_ctx, trail_ctx, max_fuzz) {
+            .Some((pos, ftop, fbot, used_ignore_cr)) => {
+                // Build replacement keeping fuzzed leading/trailing original lines untouched
+                let repl: Vec<FileLine> = []
+                for k in 0..ftop {
+                    repl.push(cur[pos + k].clone())
+                }
+                let mid_end = if new_lines.len() > fbot { new_lines.len() - fbot } else { ftop }
+                for k in ftop..mid_end {
+                    let nl = new_lines[k].clone()
+                    if used_ignore_cr && orig_crlf && !nl.text.ends_with("\r") {
+                        let t = nl.text
+                        t.push("\r")
+                        repl.push(FileLine { text: t, has_nl: nl.has_nl })
+                    } else {
+                        repl.push(nl)
+                    }
+                }
+                let bot_start = old_lines.len() - fbot
+                for k in bot_start..old_lines.len() {
+                    repl.push(cur[pos + k].clone())
+                }
+
+                let next_cur: Vec<FileLine> = []
+                for k in 0..pos {
+                    next_cur.push(cur[k].clone())
+                }
+                for rl in repl {
+                    next_cur.push(rl.clone())
+                }
+                for k in (pos + old_lines.len())..cur.len() {
+                    next_cur.push(cur[k].clone())
+                }
+                let delta = repl.len().to_i64() - old_lines.len().to_i64()
+                offset += delta
+                cur = next_cur
+            }
+            .None => {
+                failed += 1
+                let hunk_num = h_idx + 1
+                out.push("Hunk #$hunk_num FAILED at ${h.new_start}.\n")
+            }
+        }
+    }
+    if failed > 0 {
+        let total = hunks.len()
+        err.push("$failed out of $total hunk(s) FAILED\n")
+    }
+    (cur, failed)
+}
+
+priv fn v1_patch(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let opts = PatchOptions {
+        strip: .None
+        input_file: .None
+        output_file: .None
+        reverse: false
+        forward_only: false
+        force: false
+        silent: false
+        dry_run: false
+        backup: false
+        backup_suffix: ".orig"
+        max_fuzz: 2
+        remove_empty: false
+    }
+    let positionals: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--") {
+            if a == "--reverse" { opts.reverse = true; i += 1; continue }
+            if a == "--forward" { opts.forward_only = true; i += 1; continue }
+            if a == "--force" || a == "--batch" { opts.force = true; i += 1; continue }
+            if a == "--silent" || a == "--quiet" { opts.silent = true; i += 1; continue }
+            if a == "--dry-run" { opts.dry_run = true; i += 1; continue }
+            if a == "--backup" { opts.backup = true; i += 1; continue }
+            if a == "--remove-empty-files" { opts.remove_empty = true; i += 1; continue }
+            if a == "--unified" { i += 1; continue }
+            if a.starts_with("--strip=") {
+                let val = slice_str(a, 8, a.len())
+                let .Some(n) = v1_parse_u64(val) else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "patch: invalid strip count '$val'\n" }
+                }
+                opts.strip = .Some(n)
+                i += 1
+                continue
+            }
+            if a.starts_with("--input=") {
+                opts.input_file = .Some(slice_str(a, 8, a.len()))
+                i += 1
+                continue
+            }
+            if a.starts_with("--output=") {
+                opts.output_file = .Some(slice_str(a, 9, a.len()))
+                i += 1
+                continue
+            }
+            if a.starts_with("--suffix=") {
+                opts.backup_suffix = slice_str(a, 9, a.len())
+                i += 1
+                continue
+            }
+            if a.starts_with("--fuzz=") {
+                let val = slice_str(a, 7, a.len())
+                let .Some(n) = v1_parse_u64(val) else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "patch: invalid fuzz factor '$val'\n" }
+                }
+                opts.max_fuzz = n
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 2, stdout: "", stderr: "patch: unrecognized option '$a'\n" }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'R' { opts.reverse = true; j += 1 }
+                else if c == 'N' { opts.forward_only = true; j += 1 }
+                else if c == 'f' || c == 't' { opts.force = true; j += 1 }
+                else if c == 's' { opts.silent = true; j += 1 }
+                else if c == 'b' { opts.backup = true; j += 1 }
+                else if c == 'E' { opts.remove_empty = true; j += 1 }
+                else if c == 'u' { j += 1 }
+                else if c == 'p' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: option requires an argument -- 'p'\n" }
+                    }
+                    let .Some(n) = v1_parse_u64(val) else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: invalid strip count '$val'\n" }
+                    }
+                    opts.strip = .Some(n)
+                    j = a.len()
+                } else if c == 'i' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: option requires an argument -- 'i'\n" }
+                    }
+                    opts.input_file = .Some(val)
+                    j = a.len()
+                } else if c == 'o' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: option requires an argument -- 'o'\n" }
+                    }
+                    opts.output_file = .Some(val)
+                    j = a.len()
+                } else if c == 'z' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: option requires an argument -- 'z'\n" }
+                    }
+                    opts.backup_suffix = val
+                    j = a.len()
+                } else if c == 'F' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: option requires an argument -- 'F'\n" }
+                    }
+                    let .Some(n) = v1_parse_u64(val) else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: invalid fuzz factor '$val'\n" }
+                    }
+                    opts.max_fuzz = n
+                    j = a.len()
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "patch: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        positionals.push(a.clone())
+        i += 1
+    }
+
+    let explicit_target: Option<str> = if !positionals.is_empty() {
+        .Some(positionals[0].clone())
+    } else {
+        .None
+    }
+    if positionals.len() >= 2 && opts.input_file.is_none() {
+        opts.input_file = .Some(positionals[1].clone())
+    }
+
+    let patch_text = match opts.input_file {
+        .Some(pf) => {
+            if pf == "-" {
+                stdin.clone()
+            } else {
+                let pabs = st.vfs.resolve(st.cwd, pf)
+                try {
+                    st.vfs.read_file(pabs)?
+                } catch {
+                    VfsError.IsDir { .. } => return CmdResult { exit_code: 2, stdout: "", stderr: "patch: $pf: Is a directory\n" }
+                    VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "patch: Can't open patch file $pf : No such file or directory\n" }
+                    }
+                }
+            }
+        }
+        .None => stdin.clone()
+    }
+
+    let file_patches = v1_patch_parse_diff(patch_text)
+    if file_patches.is_empty() {
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    let out = ""
+    let err = ""
+    let exit_code: i32 = 0
+
+    for fp_raw in file_patches {
+        let fp = if opts.reverse { v1_patch_reverse_file(fp_raw) } else { fp_raw }
+        let is_create = fp.old_path == "/dev/null"
+        let is_delete = fp.new_path == "/dev/null"
+
+        let target_disp = match explicit_target {
+            .Some(t) => t.clone()
+            .None => {
+                if is_create {
+                    v1_patch_strip_path(fp.new_path, opts.strip)
+                } else if is_delete {
+                    v1_patch_strip_path(fp.old_path, opts.strip)
+                } else {
+                    let cand_new = v1_patch_strip_path(fp.new_path, opts.strip)
+                    let cand_old = v1_patch_strip_path(fp.old_path, opts.strip)
+                    if st.vfs.exists(st.vfs.resolve(st.cwd, cand_old)) {
+                        cand_old
+                    } else {
+                        cand_new
+                    }
+                }
+            }
+        }
+        let target_abs = st.vfs.resolve(st.cwd, target_disp)
+
+        let orig_content = ""
+        let existed = st.vfs.exists(target_abs)
+        if !is_create {
+            if !existed {
+                err.push("patch: can't find file to patch '$target_disp'\n")
+                exit_code = 1
+                continue
+            }
+            orig_content = try {
+                st.vfs.read_file(target_abs)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("patch: $target_disp: Is a directory\n")
+                    exit_code = 2
+                    continue
+                }
+                VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("patch: can't open '$target_disp'\n")
+                    exit_code = 1
+                    continue
+                }
+            }
+        }
+
+        if !opts.silent {
+            out.push("patching file $target_disp\n")
+        }
+
+        let orig_lines = if is_create && !existed { [] } else { v1_patch_split_lines(orig_content) }
+        let (patched_lines, failed_hunks) = v1_patch_apply_hunks(orig_lines, fp.hunks, opts.max_fuzz, mut out, mut err)
+        if failed_hunks > 0 {
+            if exit_code == 0 {
+                exit_code = 1
+            }
+            continue
+        }
+
+        if opts.dry_run {
+            continue
+        }
+
+        let new_content = v1_patch_join_lines(patched_lines)
+
+        // Write to explicit -o OUTFILE
+        if opts.output_file is .Some(of) {
+            if of == "-" {
+                out.push(new_content)
+            } else {
+                let out_abs = st.vfs.resolve(st.cwd, of)
+                let wrote = try {
+                    st.vfs.write_file_bytes_checked(out_abs, std.bytes.of_str(new_content))?
+                    true
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        err.push("patch: cannot write '$of'\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.ReadOnly { .. } => {
+                        err.push("patch: cannot write '$of': Read-only file system\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.LimitExceeded { reason } => {
+                        err.push("patch: cannot write '$of': $reason\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.TooManyLinks { .. } => {
+                        err.push("patch: cannot write '$of': Too many levels of symbolic links\n")
+                        exit_code = 2
+                        false
+                    }
+                }
+                if !wrote { continue }
+            }
+            continue
+        }
+
+        // Optional backup
+        if opts.backup && existed {
+            let bak_abs = st.vfs.resolve(st.cwd, "${target_disp}${opts.backup_suffix}")
+            let bak_ok = try {
+                st.vfs.write_file_bytes_checked(bak_abs, std.bytes.of_str(orig_content))?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+                VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+            }
+            if !bak_ok {
+                err.push("patch: cannot create backup '${target_disp}${opts.backup_suffix}'\n")
+                exit_code = 2
+                continue
+            }
+        }
+
+        // Delete file if target was /dev/null (or -E and empty)
+        if (is_delete || opts.remove_empty) && new_content.is_empty() {
+            if existed {
+                let _ = try {
+                    st.vfs.remove_checked(target_abs, false, false)?
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        err.push("patch: cannot remove '$target_disp'\n")
+                        exit_code = 2
+                    }
+                    VfsGuardError.ReadOnly { .. } => {
+                        err.push("patch: cannot remove '$target_disp': Read-only file system\n")
+                        exit_code = 2
+                    }
+                    VfsGuardError.LimitExceeded { reason } => {
+                        err.push("patch: cannot remove '$target_disp': $reason\n")
+                        exit_code = 2
+                    }
+                    VfsGuardError.TooManyLinks { .. } => {
+                        err.push("patch: cannot remove '$target_disp': Too many levels of symbolic links\n")
+                        exit_code = 2
+                    }
+                }
+            }
+            continue
+        }
+
+        // Ensure parent dirs exist for newly created files
+        if is_create {
+            let pdir = parent_path(target_abs)
+            if !st.vfs.is_dir(pdir) {
+                let mk_ok = try {
+                    st.vfs.mkdir_checked(pdir, true)?
+                    true
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        err.push("patch: cannot create directory '$pdir'\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.ReadOnly { .. } => {
+                        err.push("patch: cannot create directory '$pdir': Read-only file system\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.LimitExceeded { reason } => {
+                        err.push("patch: cannot create directory '$pdir': $reason\n")
+                        exit_code = 2
+                        false
+                    }
+                    VfsGuardError.TooManyLinks { .. } => {
+                        err.push("patch: cannot create directory '$pdir': Too many levels of symbolic links\n")
+                        exit_code = 2
+                        false
+                    }
+                }
+                if !mk_ok { continue }
+            }
+        }
+
+        let _ = try {
+            st.vfs.write_file_bytes_checked(target_abs, std.bytes.of_str(new_content))?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("patch: cannot write '$target_disp'\n")
+                exit_code = 2
+            }
+            VfsGuardError.ReadOnly { .. } => {
+                err.push("patch: cannot write '$target_disp': Read-only file system\n")
+                exit_code = 2
+            }
+            VfsGuardError.LimitExceeded { reason } => {
+                err.push("patch: cannot write '$target_disp': $reason\n")
+                exit_code = 2
+            }
+            VfsGuardError.TooManyLinks { .. } => {
+                err.push("patch: cannot write '$target_disp': Too many levels of symbolic links\n")
+                exit_code = 2
+            }
+        }
+    }
+
+    CmdResult { exit_code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 3. date (deterministic virtual-clock GNU date, pure Howard Hinnant math)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_VIRTUAL_EPOCH: i64 = 1700000000
+
+priv fn v1_div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn v1_mod_floor(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+// Howard Hinnant civil calendar algorithms (days since 1970-01-01)
+pub fn v1_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn v1_civil_from_days(z_in: i64) -> (i64, u64, u64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+priv fn v1_is_leap_year(y: i64) -> bool {
+    (v1_mod_floor(y, 4) == 0 && v1_mod_floor(y, 100) != 0) || v1_mod_floor(y, 400) == 0
+}
+
+priv fn v1_days_in_month(y: i64, m: u64) -> u64 {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+        31
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else if m == 2 {
+        if v1_is_leap_year(y) { 29 } else { 28 }
+    } else {
+        0
+    }
+}
+
+priv fn v1_pad_num(val: u64, width: u64, pad_ch: u8) -> str {
+    let s = std.text.show(val)
+    if pad_ch == 0 || s.len() >= width {
+        return s
+    }
+    let b = std.bytes.Bytes.with_capacity(width)
+    for _ in 0..(width - s.len()) {
+        b.push_byte(pad_ch)
+    }
+    b.push_str(s)
+    b.to_str() ?? s
+}
+
+priv fn v1_pad_year(y: i64, width: u64, pad_ch: u8) -> str {
+    if y < 0 {
+        let mag = (-y).to_u64()
+        "-${v1_pad_num(mag, width, pad_ch)}"
+    } else {
+        v1_pad_num(y.to_u64(), width, pad_ch)
+    }
+}
+
+priv fn v1_weekday_abbr(w: u64) -> str {
+    match w {
+        0 => "Sun"
+        1 => "Mon"
+        2 => "Tue"
+        3 => "Wed"
+        4 => "Thu"
+        5 => "Fri"
+        _ => "Sat"
+    }
+}
+
+priv fn v1_weekday_full(w: u64) -> str {
+    match w {
+        0 => "Sunday"
+        1 => "Monday"
+        2 => "Tuesday"
+        3 => "Wednesday"
+        4 => "Thursday"
+        5 => "Friday"
+        _ => "Saturday"
+    }
+}
+
+priv fn v1_month_abbr(m: u64) -> str {
+    match m {
+        1 => "Jan"
+        2 => "Feb"
+        3 => "Mar"
+        4 => "Apr"
+        5 => "May"
+        6 => "Jun"
+        7 => "Jul"
+        8 => "Aug"
+        9 => "Sep"
+        10 => "Oct"
+        11 => "Nov"
+        _ => "Dec"
+    }
+}
+
+priv fn v1_month_full(m: u64) -> str {
+    match m {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        _ => "December"
+    }
+}
+
+priv fn v1_date_base_epoch(st: ShellState) -> i64 {
+    if st.vars.lookup("SOURCE_DATE_EPOCH") is .Some(s) {
+        if v1_parse_i64(s.trim()) is .Some(ep) {
+            return ep
+        }
+    }
+    if st.vars.lookup("BLOODKIT_NOW") is .Some(s) {
+        if v1_parse_i64(s.trim()) is .Some(ep) {
+            return ep
+        }
+    }
+    DEFAULT_VIRTUAL_EPOCH
+}
+
+priv fn v1_parse_ymd_token(tok: str) -> Option<(i64, u64, u64)> {
+    // Supports YYYY-MM-DD or YYYY/MM/DD
+    let sep = if tok.contains("-") { "-" } else if tok.contains("/") { "/" } else { return .None }
+    let parts = tok.split(sep)
+    if parts.len() != 3 {
+        return .None
+    }
+    let .Some(y) = v1_parse_i64(parts[0]) else { return .None }
+    let .Some(m) = v1_parse_u64(parts[1]) else { return .None }
+    let .Some(d) = v1_parse_u64(parts[2]) else { return .None }
+    if m < 1 || m > 12 { return .None }
+    let dim = v1_days_in_month(y, m)
+    if d < 1 || d > dim { return .None }
+    .Some((y, m, d))
+}
+
+priv fn v1_parse_hms_tz(tok: str) -> Option<(u64, u64, u64, i64)> {
+    // Supports HH:MM[:SS[.frac]][Z|+HH:MM|-HH:MM|+HHMM|-HHMM]
+    let raw = tok.clone()
+    let tz_offset: i64 = 0
+    if raw.ends_with("Z") || raw.ends_with("z") {
+        raw = slice_str(raw, 0, raw.len() - 1)
+    } else {
+        // Look for trailing + or - timezone offset
+        let tz_pos: Option<u64> = .None
+        for i in 1..raw.len() {
+            let c = raw.byte(i)
+            if c == '+' || c == '-' {
+                tz_pos = .Some(i)
+                break
+            }
+        }
+        if tz_pos is .Some(tp) {
+            let tz_s = slice_str(raw, tp, raw.len())
+            raw = slice_str(raw, 0, tp)
+            let sign: i64 = if tz_s.byte(0) == '-' { -1 } else { 1 }
+            let digits = slice_str(tz_s, 1, tz_s.len())
+            if digits.contains(":") {
+                let zp = digits.split(":")
+                if zp.len() != 2 { return .None }
+                let .Some(zh) = v1_parse_u64(zp[0]) else { return .None }
+                let .Some(zm) = v1_parse_u64(zp[1]) else { return .None }
+                tz_offset = sign * (zh.to_i64() * 3600 + zm.to_i64() * 60)
+            } else if digits.len() == 4 {
+                let .Some(zh) = v1_parse_u64(slice_str(digits, 0, 2)) else { return .None }
+                let .Some(zm) = v1_parse_u64(slice_str(digits, 2, 4)) else { return .None }
+                tz_offset = sign * (zh.to_i64() * 3600 + zm.to_i64() * 60)
+            } else if digits.len() == 2 {
+                let .Some(zh) = v1_parse_u64(digits) else { return .None }
+                tz_offset = sign * (zh.to_i64() * 3600)
+            } else {
+                return .None
+            }
+        }
+    }
+    // Strip optional fractional seconds (.123456)
+    let dot_pos: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == '.' || raw.byte(i) == ',' {
+            dot_pos = .Some(i)
+            break
+        }
+    }
+    if dot_pos is .Some(dp) {
+        raw = slice_str(raw, 0, dp)
+    }
+    let parts = raw.split(":")
+    if parts.len() != 2 && parts.len() != 3 {
+        return .None
+    }
+    let .Some(hh) = v1_parse_u64(parts[0]) else { return .None }
+    let .Some(mm) = v1_parse_u64(parts[1]) else { return .None }
+    let ss: u64 = if parts.len() == 3 {
+        let .Some(v) = v1_parse_u64(parts[2]) else { return .None }
+        v
+    } else {
+        0
+    }
+    if hh > 23 || mm > 59 || ss > 60 {
+        return .None
+    }
+    .Some((hh, mm, ss, tz_offset))
+}
+
+priv fn v1_apply_month_offset(epoch: i64, delta_months: i64) -> i64 {
+    let days = v1_div_floor(epoch, 86400)
+    let rem = v1_mod_floor(epoch, 86400)
+    let (y, m, d) = v1_civil_from_days(days)
+    let total_m = y * 12 + (m.to_i64() - 1) + delta_months
+    let ny = v1_div_floor(total_m, 12)
+    let nm = (v1_mod_floor(total_m, 12) + 1).to_u64()
+    let dim = v1_days_in_month(ny, nm)
+    let nd = if d > dim { dim } else { d }
+    v1_days_from_civil(ny, nm.to_i64(), nd.to_i64()) * 86400 + rem
+}
+
+priv fn v1_parse_date_string(raw: str, base_epoch: i64) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        // GNU date -d "" is midnight today UTC
+        let d = v1_div_floor(base_epoch, 86400)
+        return .Some(d * 86400)
+    }
+
+    // 1. @EPOCH
+    if trimmed.byte(0) == '@' {
+        let ep_s = slice_str(trimmed, 1, trimmed.len())
+        let dot_opt: Option<u64> = try {
+            .Some(ep_s.find(".")?)
+        } catch {
+            NotFound {} => .None
+        }
+        let clean = match dot_opt {
+            .Some(pos) => slice_str(ep_s, 0, pos)
+            .None => ep_s
+        }
+        return v1_parse_i64(clean)
+    }
+
+    let tokens = std.text.split_whitespace(trimmed)
+    if tokens.is_empty() {
+        return .None
+    }
+
+    let cur_epoch = base_epoch
+    let idx: u64 = 0
+    let matched_any = false
+
+    // Check leading ISO-8601 combined date+time: YYYY-MM-DDTHH:MM:SS[Z|+-HH:MM]
+    let first = tokens[0]
+    let t_split: Option<u64> = .None
+    for k in 0..first.len() {
+        let c = first.byte(k)
+        if c == 'T' || c == 't' {
+            t_split = .Some(k)
+            break
+        }
+    }
+    if t_split is .Some(tp) {
+        let date_part = slice_str(first, 0, tp)
+        let time_part = slice_str(first, tp + 1, first.len())
+        if v1_parse_ymd_token(date_part) is .Some((y, m, d)) {
+            if v1_parse_hms_tz(time_part) is .Some((hh, mm, ss, tz_off)) {
+                let day_num = v1_days_from_civil(y, m.to_i64(), d.to_i64())
+                cur_epoch = day_num * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64() - tz_off
+                idx = 1
+                matched_any = true
+            }
+        }
+    }
+
+    // Check leading YYYY-MM-DD [HH:MM:SS [UTC|GMT]]
+    if !matched_any {
+        if v1_parse_ymd_token(first) is .Some((y, m, d)) {
+            let day_num = v1_days_from_civil(y, m.to_i64(), d.to_i64())
+            cur_epoch = day_num * 86400
+            idx = 1
+            matched_any = true
+            if idx < tokens.len() {
+                if v1_parse_hms_tz(tokens[idx]) is .Some((hh, mm, ss, tz_off)) {
+                    cur_epoch = cur_epoch + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64() - tz_off
+                    idx += 1
+                }
+            }
+            if idx < tokens.len() {
+                let tz_tok = v1_ascii_lower_str(tokens[idx])
+                if tz_tok == "utc" || tz_tok == "gmt" || tz_tok == "z" {
+                    idx += 1
+                }
+            }
+        }
+    }
+
+    // Process remaining keywords & relative offsets
+    while idx < tokens.len() {
+        let low = v1_ascii_lower_str(tokens[idx])
+        if low == "now" || low == "today" {
+            matched_any = true
+            idx += 1
+            continue
+        }
+        if low == "yesterday" {
+            cur_epoch -= 86400
+            matched_any = true
+            idx += 1
+            continue
+        }
+        if low == "tomorrow" {
+            cur_epoch += 86400
+            matched_any = true
+            idx += 1
+            continue
+        }
+        if low == "utc" || low == "gmt" {
+            idx += 1
+            continue
+        }
+
+        // Optional standalone "+" or "-" followed by amount
+        let sign_mult: i64 = 1
+        let amount_tok = tokens[idx].clone()
+        if (amount_tok == "+" || amount_tok == "-") && idx + 1 < tokens.len() {
+            if amount_tok == "-" { sign_mult = -1 }
+            idx += 1
+            amount_tok = tokens[idx].clone()
+        }
+
+        let amount_opt: Option<i64> = if v1_ascii_lower_str(amount_tok) == "next" {
+            .Some(1)
+        } else if v1_ascii_lower_str(amount_tok) == "last" {
+            .Some(-1)
+        } else {
+            v1_parse_i64(amount_tok)
+        }
+
+        if amount_opt is .Some(raw_amt) {
+            if idx + 1 >= tokens.len() {
+                return .None
+            }
+            let amt = raw_amt * sign_mult
+            let unit = v1_ascii_lower_str(tokens[idx + 1])
+            idx += 2
+            if idx < tokens.len() && v1_ascii_lower_str(tokens[idx]) == "ago" {
+                amt = -amt
+                idx += 1
+            }
+            if unit == "second" || unit == "seconds" || unit == "sec" || unit == "secs" || unit == "s" {
+                cur_epoch += amt
+                matched_any = true
+                continue
+            }
+            if unit == "minute" || unit == "minutes" || unit == "min" || unit == "mins" {
+                cur_epoch += amt * 60
+                matched_any = true
+                continue
+            }
+            if unit == "hour" || unit == "hours" || unit == "hr" || unit == "hrs" {
+                cur_epoch += amt * 3600
+                matched_any = true
+                continue
+            }
+            if unit == "day" || unit == "days" {
+                cur_epoch += amt * 86400
+                matched_any = true
+                continue
+            }
+            if unit == "week" || unit == "weeks" {
+                cur_epoch += amt * 604800
+                matched_any = true
+                continue
+            }
+            if unit == "month" || unit == "months" {
+                cur_epoch = v1_apply_month_offset(cur_epoch, amt)
+                matched_any = true
+                continue
+            }
+            if unit == "year" || unit == "years" {
+                cur_epoch = v1_apply_month_offset(cur_epoch, amt * 12)
+                matched_any = true
+                continue
+            }
+            return .None
+        }
+
+        return .None
+    }
+
+    if !matched_any {
+        return .None
+    }
+    .Some(cur_epoch)
+}
+
+priv fn v1_format_date(epoch: i64, fmt: str) -> str {
+    let days = v1_div_floor(epoch, 86400)
+    let secs_of_day = v1_mod_floor(epoch, 86400).to_u64()
+    let (year, month, day) = v1_civil_from_days(days)
+    let hour = secs_of_day / 3600
+    let minute = (secs_of_day % 3600) / 60
+    let second = secs_of_day % 60
+    let wday = v1_mod_floor(days + 4, 7).to_u64() // 0=Sun..6=Sat
+    let iso_wday: u64 = if wday == 0 { 7 } else { wday } // 1=Mon..7=Sun
+    let jan1_days = v1_days_from_civil(year, 1, 1)
+    let yday = (days - jan1_days + 1).to_u64() // 1..366
+    let hour12: u64 = if hour == 0 { 12 } else if hour > 12 { hour - 12 } else { hour }
+
+    let out = ""
+    let i: u64 = 0
+    let n = fmt.len()
+    while i < n {
+        let c = fmt.byte(i)
+        if c != '%' || i + 1 >= n {
+            out.push(slice_str(fmt, i, i + 1))
+            i += 1
+            continue
+        }
+        let j = i + 1
+        let pad_override: Option<u8> = .None
+        if j < n {
+            let fc = fmt.byte(j)
+            if fc == '-' { pad_override = .Some(0); j += 1 }
+            else if fc == '_' { pad_override = .Some(' '); j += 1 }
+            else if fc == '0' { pad_override = .Some('0'); j += 1 }
+        }
+        if j >= n {
+            out.push(slice_str(fmt, i, n))
+            break
+        }
+        // Check %:z
+        if fmt.byte(j) == ':' && j + 1 < n && fmt.byte(j + 1) == 'z' {
+            out.push("+00:00")
+            i = j + 2
+            continue
+        }
+        let spec = fmt.byte(j)
+        i = j + 1
+
+        if spec == '%' { out.push("%") }
+        else if spec == 'n' { out.push("\n") }
+        else if spec == 't' { out.push("\t") }
+        else if spec == 'Y' { out.push(v1_pad_year(year, 4, pad_override ?? '0')) }
+        else if spec == 'y' {
+            let yy = v1_mod_floor(year, 100).to_u64()
+            out.push(v1_pad_num(yy, 2, pad_override ?? '0'))
+        } else if spec == 'C' {
+            let cc = v1_div_floor(year, 100)
+            out.push(v1_pad_year(cc, 2, pad_override ?? '0'))
+        } else if spec == 'm' { out.push(v1_pad_num(month, 2, pad_override ?? '0')) }
+        else if spec == 'd' { out.push(v1_pad_num(day, 2, pad_override ?? '0')) }
+        else if spec == 'e' { out.push(v1_pad_num(day, 2, pad_override ?? ' ')) }
+        else if spec == 'H' { out.push(v1_pad_num(hour, 2, pad_override ?? '0')) }
+        else if spec == 'k' { out.push(v1_pad_num(hour, 2, pad_override ?? ' ')) }
+        else if spec == 'I' { out.push(v1_pad_num(hour12, 2, pad_override ?? '0')) }
+        else if spec == 'l' { out.push(v1_pad_num(hour12, 2, pad_override ?? ' ')) }
+        else if spec == 'M' { out.push(v1_pad_num(minute, 2, pad_override ?? '0')) }
+        else if spec == 'S' { out.push(v1_pad_num(second, 2, pad_override ?? '0')) }
+        else if spec == 'N' { out.push("000000000") }
+        else if spec == 'p' { out.push(if hour < 12 { "AM" } else { "PM" }) }
+        else if spec == 'P' { out.push(if hour < 12 { "am" } else { "pm" }) }
+        else if spec == 's' { out.push(std.text.show(epoch)) }
+        else if spec == 'F' {
+            out.push("${v1_pad_year(year, 4, '0')}-${v1_pad_num(month, 2, '0')}-${v1_pad_num(day, 2, '0')}")
+        } else if spec == 'T' {
+            out.push("${v1_pad_num(hour, 2, '0')}:${v1_pad_num(minute, 2, '0')}:${v1_pad_num(second, 2, '0')}")
+        } else if spec == 'R' {
+            out.push("${v1_pad_num(hour, 2, '0')}:${v1_pad_num(minute, 2, '0')}")
+        } else if spec == 'D' {
+            let yy = v1_mod_floor(year, 100).to_u64()
+            out.push("${v1_pad_num(month, 2, '0')}/${v1_pad_num(day, 2, '0')}/${v1_pad_num(yy, 2, '0')}")
+        } else if spec == 'a' { out.push(v1_weekday_abbr(wday)) }
+        else if spec == 'A' { out.push(v1_weekday_full(wday)) }
+        else if spec == 'b' || spec == 'h' { out.push(v1_month_abbr(month)) }
+        else if spec == 'B' { out.push(v1_month_full(month)) }
+        else if spec == 'u' { out.push(std.text.show(iso_wday)) }
+        else if spec == 'w' { out.push(std.text.show(wday)) }
+        else if spec == 'j' { out.push(v1_pad_num(yday, 3, pad_override ?? '0')) }
+        else if spec == 'Z' { out.push("UTC") }
+        else if spec == 'z' { out.push("+0000") }
+        else {
+            out.push("%")
+            out.push(slice_str(fmt, j, j + 1))
+        }
+    }
+    out
+}
+
+priv fn v1_iso_format(spec: str) -> Option<str> {
+    if spec.is_empty() || spec == "date" {
+        .Some("%Y-%m-%d")
+    } else if spec == "hours" {
+        .Some("%Y-%m-%dT%H+00:00")
+    } else if spec == "minutes" {
+        .Some("%Y-%m-%dT%H:%M+00:00")
+    } else if spec == "seconds" {
+        .Some("%Y-%m-%dT%H:%M:%S+00:00")
+    } else if spec == "ns" {
+        .Some("%Y-%m-%dT%H:%M:%S,000000000+00:00")
+    } else {
+        .None
+    }
+}
+
+priv fn v1_rfc3339_format(spec: str) -> Option<str> {
+    if spec == "date" {
+        .Some("%Y-%m-%d")
+    } else if spec == "seconds" {
+        .Some("%Y-%m-%d %H:%M:%S+00:00")
+    } else if spec == "ns" {
+        .Some("%Y-%m-%d %H:%M:%S.000000000+00:00")
+    } else {
+        .None
+    }
+}
+
+priv fn v1_date(st: ShellState, args: Vec<str>) -> CmdResult {
+    let date_str_opt: Option<str> = .None
+    let ref_file_opt: Option<str> = .None
+    let fmt_opt: Option<str> = .None
+    let preset_fmt: Option<str> = .None
+    let i: u64 = 0
+    let end_opts = false
+
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--") {
+            if a == "--utc" || a == "--universal" { i += 1; continue }
+            if a == "--rfc-email" || a == "--rfc-2822" {
+                preset_fmt = .Some("%a, %d %b %Y %H:%M:%S +0000")
+                i += 1
+                continue
+            }
+            if a == "--iso-8601" {
+                preset_fmt = .Some("%Y-%m-%d")
+                i += 1
+                continue
+            }
+            if a.starts_with("--iso-8601=") {
+                let spec = slice_str(a, 11, a.len())
+                let .Some(f) = v1_iso_format(spec) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid argument '$spec' for '--iso-8601'\n" }
+                }
+                preset_fmt = .Some(f)
+                i += 1
+                continue
+            }
+            if a == "--rfc-3339" && i + 1 < args.len() {
+                let spec = args[i + 1]
+                let .Some(f) = v1_rfc3339_format(spec) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid argument '$spec' for '--rfc-3339'\n" }
+                }
+                preset_fmt = .Some(f)
+                i += 2
+                continue
+            }
+            if a.starts_with("--rfc-3339=") {
+                let spec = slice_str(a, 11, a.len())
+                let .Some(f) = v1_rfc3339_format(spec) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid argument '$spec' for '--rfc-3339'\n" }
+                }
+                preset_fmt = .Some(f)
+                i += 1
+                continue
+            }
+            if a == "--date" && i + 1 < args.len() {
+                date_str_opt = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("--date=") {
+                date_str_opt = .Some(slice_str(a, 7, a.len()))
+                i += 1
+                continue
+            }
+            if a == "--reference" && i + 1 < args.len() {
+                ref_file_opt = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("--reference=") {
+                ref_file_opt = .Some(slice_str(a, 12, a.len()))
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "date: unrecognized option '$a'\n" }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'u' {
+                    j += 1
+                } else if c == 'R' {
+                    preset_fmt = .Some("%a, %d %b %Y %H:%M:%S +0000")
+                    j += 1
+                } else if c == 'I' {
+                    let spec = if j + 1 < a.len() { slice_str(a, j + 1, a.len()) } else { "" }
+                    let .Some(f) = v1_iso_format(spec) else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid argument '$spec' for '-I'\n" }
+                    }
+                    preset_fmt = .Some(f)
+                    j = a.len()
+                } else if c == 'd' {
+                    if j + 1 < a.len() {
+                        date_str_opt = .Some(slice_str(a, j + 1, a.len()))
+                        j = a.len()
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        date_str_opt = .Some(args[i].clone())
+                        j = a.len()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "date: option requires an argument -- 'd'\n" }
+                    }
+                } else if c == 'r' {
+                    if j + 1 < a.len() {
+                        ref_file_opt = .Some(slice_str(a, j + 1, a.len()))
+                        j = a.len()
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        ref_file_opt = .Some(args[i].clone())
+                        j = a.len()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "date: option requires an argument -- 'r'\n" }
+                    }
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        if a.starts_with("+") {
+            if fmt_opt.is_some() || preset_fmt.is_some() {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "date: multiple output formats specified\n" }
+            }
+            fmt_opt = .Some(slice_str(a, 1, a.len()))
+            i += 1
+            continue
+        }
+        return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid date '$a'\n" }
+    }
+
+    let base_epoch = v1_date_base_epoch(st)
+    let epoch = if ref_file_opt is .Some(rf) {
+        let abs = st.vfs.resolve(st.cwd, rf)
+        if !st.vfs.exists(abs) {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "date: $rf: No such file or directory\n" }
+        }
+        0
+    } else if date_str_opt is .Some(ds) {
+        let .Some(ep) = v1_parse_date_string(ds, base_epoch) else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "date: invalid date '$ds'\n" }
+        }
+        ep
+    } else {
+        base_epoch
+    }
+
+    let final_fmt = match fmt_opt {
+        .Some(f) => f
+        .None => match preset_fmt {
+            .Some(pf) => pf
+            .None => "%a %b %e %H:%M:%S %Z %Y"
+        }
+    }
+    let rendered = v1_format_date(epoch, final_fmt)
+    CmdResult { exit_code: 0, stdout: "$rendered\n", stderr: "" }
+}

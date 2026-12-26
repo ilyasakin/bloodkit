@@ -236,8 +236,34 @@ priv fn fs_file_size(vfs: Vfs, abs_path: str) -> u64 {
     if vfs.is_dir(abs_path) {
         return 0
     }
-    let content = vfs.files.lookup(abs_path) ?? ""
-    content.len()
+    vfs.file_size(abs_path) ?? 0
+}
+
+priv fn fs_link_target_opt(vfs: Vfs, abs_path: str) -> Option<str> {
+    if !vfs.is_symlink(abs_path) {
+        return .None
+    }
+    try {
+        .Some(vfs.read_link(abs_path)?)
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => .None
+    }
+}
+
+priv fn fs_guard_err_or(mut vfs: Vfs, fallback: str) -> str {
+    match vfs.take_guard_error() {
+        .Some(ge) => ge.message()
+        .None => fallback.clone()
+    }
+}
+
+priv fn fs_remove_before_replace(mut vfs: Vfs, abs_path: str) -> bool {
+    try {
+        vfs.remove(abs_path, false, true)?
+        true
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
 }
 
 @overflow(wrap)
@@ -294,7 +320,7 @@ priv enum FindExpr {
     False
     Name { pat: str, ci: bool }
     Path { pat: str, ci: bool }
-    Type { want_file: bool, want_dir: bool }
+    Type { want_file: bool, want_dir: bool, want_link: bool }
     Empty
     Size { cmp: FindCmp, value: u64, unit_bytes: u64 }
     Not { inner: Box<FindExpr> }
@@ -458,20 +484,23 @@ priv fn FindParser.parse_primary(mut p: FindParser) -> FindExpr {
         }
         let wf = false
         let wd = false
+        let wl = false
         let parts = spec.split(",")
         for part in parts {
             if part == "f" {
                 wf = true
             } else if part == "d" {
                 wd = true
-            } else if part == "l" || part == "b" || part == "c" || part == "p" || part == "s" {
+            } else if part == "l" {
+                wl = true
+            } else if part == "b" || part == "c" || part == "p" || part == "s" {
                 // valid POSIX type, none exist in VFS
             } else {
                 p.error = .Some("find: Unknown argument to -type: $part\n")
                 return FindExpr.False
             }
         }
-        return FindExpr.Type { want_file: wf, want_dir: wd }
+        return FindExpr.Type { want_file: wf, want_dir: wd, want_link: wl }
     }
     if tok == "-size" {
         let .Some(spec) = p.next() else {
@@ -633,7 +662,7 @@ priv fn fs_find(mut st: ShellState, args: Vec<str>) -> CmdResult {
 
     for p in paths {
         let abs = st.vfs.resolve(st.cwd, p)
-        if !st.vfs.exists(abs) {
+        if !st.vfs.exists_or_symlink(abs) {
             rt.stderr.push("find: '$p': No such file or directory\n")
             rt.exit_code = 1
             continue
@@ -691,7 +720,7 @@ priv fn fs_find_walk(
         let _ = fs_find_eval(mut st, mut rt, expr, disp_path, abs_path)
     }
 
-    if st.vfs.is_dir(abs_path) && !at_max {
+    if !st.vfs.is_symlink(abs_path) && st.vfs.is_dir(abs_path) && !at_max {
         let entries = try {
             st.vfs.list_dir(abs_path, true)?
         } catch {
@@ -726,8 +755,10 @@ priv fn fs_find_eval(
         FindExpr.Path { pat, ci } => {
             fs_glob_match(pat, disp_path, ci)
         }
-        FindExpr.Type { want_file, want_dir } => {
-            if st.vfs.is_file(abs_path) {
+        FindExpr.Type { want_file, want_dir, want_link } => {
+            if st.vfs.is_symlink(abs_path) {
+                want_link
+            } else if st.vfs.is_file(abs_path) {
                 want_file
             } else if st.vfs.is_dir(abs_path) {
                 want_dir
@@ -736,7 +767,9 @@ priv fn fs_find_eval(
             }
         }
         FindExpr.Empty => {
-            if st.vfs.is_dir(abs_path) {
+            if st.vfs.is_symlink(abs_path) {
+                false
+            } else if st.vfs.is_dir(abs_path) {
                 fs_is_dir_empty(st.vfs, abs_path)
             } else if st.vfs.is_file(abs_path) {
                 fs_file_size(st.vfs, abs_path) == 0
@@ -745,7 +778,10 @@ priv fn fs_find_eval(
             }
         }
         FindExpr.Size { cmp, value, unit_bytes } => {
-            let sz = fs_file_size(st.vfs, abs_path)
+            let sz = match fs_link_target_opt(st.vfs, abs_path) {
+                .Some(tgt) => tgt.len()
+                .None => fs_file_size(st.vfs, abs_path)
+            }
             let units = if sz == 0 {
                 0
             } else {
@@ -1015,6 +1051,7 @@ priv enum CanonMode {
 priv fn fs_realpath(st: ShellState, args: Vec<str>) -> CmdResult {
     let mode = CanonMode.Default
     let zero = false
+    let no_symlinks = false
     let rel_to: Option<str> = .None
     let paths: Vec<str> = []
     let end_opts = false
@@ -1026,7 +1063,7 @@ priv fn fs_realpath(st: ShellState, args: Vec<str>) -> CmdResult {
         if !end_opts && a.starts_with("--") {
             if a == "--canonicalize-existing" { mode = CanonMode.Existing; continue }
             if a == "--canonicalize-missing" { mode = CanonMode.Missing; continue }
-            if a == "--no-symlinks" { continue }
+            if a == "--no-symlinks" { no_symlinks = true; continue }
             if a == "--zero" { zero = true; continue }
             if a.starts_with("--relative-to=") {
                 rel_to = .Some(slice_str(a, 14, a.len()))
@@ -1039,7 +1076,8 @@ priv fn fs_realpath(st: ShellState, args: Vec<str>) -> CmdResult {
                 if c == 'e' { mode = CanonMode.Existing }
                 else if c == 'm' { mode = CanonMode.Missing }
                 else if c == 'z' { zero = true }
-                else if c == 's' || c == 'L' || c == 'P' { }
+                else if c == 's' { no_symlinks = true }
+                else if c == 'L' || c == 'P' { }
                 else {
                     return CmdResult { exit_code: 1, stdout: "", stderr: "realpath: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
                 }
@@ -1059,14 +1097,41 @@ priv fn fs_realpath(st: ShellState, args: Vec<str>) -> CmdResult {
         "\n"
     }
     let base_abs: Option<str> = match rel_to {
-        .Some(r) => .Some(st.vfs.resolve(st.cwd, r))
+        .Some(r) => {
+            if no_symlinks {
+                .Some(st.vfs.resolve(st.cwd, r))
+            } else {
+                let raw_r = st.vfs.resolve_raw(st.cwd, r)
+                let res_r = try {
+                    st.vfs.resolve_symlinks(raw_r)?
+                } catch {
+                    VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "realpath: $r: Too many levels of symbolic links\n" }
+                    }
+                }
+                .Some(res_r)
+            }
+        }
         .None => .None
     }
     let out = ""
     let err = ""
     let code: i32 = 0
     for p in paths {
-        let abs = st.vfs.resolve(st.cwd, p)
+        let abs = if no_symlinks {
+            st.vfs.resolve(st.cwd, p)
+        } else {
+            let raw_p = st.vfs.resolve_raw(st.cwd, p)
+            try {
+                st.vfs.resolve_symlinks(raw_p)?
+            } catch {
+                VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+                    err.push("realpath: $p: Too many levels of symbolic links\n")
+                    code = 1
+                    continue
+                }
+            }
+        }
         let ok = match mode {
             CanonMode.Missing => true
             CanonMode.Existing => st.vfs.exists(abs)
@@ -1143,10 +1208,6 @@ priv fn fs_readlink(st: ShellState, args: Vec<str>) -> CmdResult {
     if paths.is_empty() {
         return CmdResult { exit_code: 1, stdout: "", stderr: "readlink: missing operand\n" }
     }
-    let .Some(mode) = canon else {
-        // VFS has no symlinks
-        return CmdResult { exit_code: 1, stdout: "", stderr: "" }
-    }
     let sep = if no_newline && paths.len() == 1 {
         ""
     } else if zero {
@@ -1156,10 +1217,32 @@ priv fn fs_readlink(st: ShellState, args: Vec<str>) -> CmdResult {
     } else {
         "\n"
     }
+    let .Some(mode) = canon else {
+        let out = ""
+        let code: i32 = 0
+        for p in paths {
+            let abs = st.vfs.resolve(st.cwd, p)
+            if fs_link_target_opt(st.vfs, abs) is .Some(tgt) {
+                out.push(tgt)
+                out.push(sep)
+            } else {
+                code = 1
+            }
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: "" }
+    }
     let out = ""
     let code: i32 = 0
     for p in paths {
-        let abs = st.vfs.resolve(st.cwd, p)
+        let raw_p = st.vfs.resolve_raw(st.cwd, p)
+        let abs = try {
+            st.vfs.resolve_symlinks(raw_p)?
+        } catch {
+            VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+                code = 1
+                continue
+            }
+        }
         let ok = match mode {
             CanonMode.Missing => true
             CanonMode.Existing => st.vfs.exists(abs)
@@ -1181,6 +1264,7 @@ priv fn fs_readlink(st: ShellState, args: Vec<str>) -> CmdResult {
 
 priv struct StatInfo {
     name: str
+    link_target: Option<str>
     sz: u64
     blocks: u64
     ftype: str
@@ -1193,6 +1277,7 @@ priv struct StatInfo {
 priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
     let fmt: Option<str> = .None
     let is_printf = false
+    let dereference = false
     let files: Vec<str> = []
     let i: u64 = 0
     let end_opts = false
@@ -1228,6 +1313,7 @@ priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
             continue
         }
         if !end_opts && (a == "-L" || a == "--dereference") {
+            dereference = true
             i += 1
             continue
         }
@@ -1242,6 +1328,64 @@ priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
     let code: i32 = 0
     for f in files {
         let abs = st.vfs.resolve(st.cwd, f)
+        if !dereference && st.vfs.is_symlink(abs) {
+            let tgt = fs_link_target_opt(st.vfs, abs) ?? ""
+            let sz = tgt.len()
+            let inode = fs_deterministic_inode(abs)
+            let info = StatInfo {
+                name: f.clone()
+                link_target: .Some(tgt.clone())
+                sz
+                blocks: 0
+                ftype: "symbolic link"
+                mode_oct: "777"
+                mode_sym: "lrwxrwxrwx"
+                mode_hex: "a1ff"
+                inode
+            }
+            match fmt {
+                .Some(spec) => {
+                    out.push(fs_format_stat(spec, is_printf, info))
+                    if !is_printf {
+                        out.push("\n")
+                    }
+                }
+                .None => {
+                    out.push("  File: $f -> $tgt\n")
+                    let sz_s = std.text.show(sz)
+                    let blk_s = "0"
+                    out.push("  Size: $sz_s")
+                    if sz_s.len() < 10 {
+                        for _ in 0..(10 - sz_s.len()) { out.push(" ") }
+                    }
+                    out.push("\tBlocks: $blk_s")
+                    if blk_s.len() < 10 {
+                        for _ in 0..(10 - blk_s.len()) { out.push(" ") }
+                    }
+                    out.push(" IO Block: 4096   symbolic link\n")
+                    out.push("Device: 0,0\tInode: ${info.inode}     Links: 1\n")
+                    out.push("Access: (0777/lrwxrwxrwx)  Uid: (    0/    root)   Gid: (    0/    root)\n")
+                    out.push("Access: 1970-01-01 00:00:00.000000000 +0000\n")
+                    out.push("Modify: 1970-01-01 00:00:00.000000000 +0000\n")
+                    out.push("Change: 1970-01-01 00:00:00.000000000 +0000\n")
+                    out.push(" Birth: -\n")
+                }
+            }
+            continue
+        }
+        if dereference {
+            let raw_p = st.vfs.resolve_raw(st.cwd, f)
+            let resolved = try {
+                st.vfs.resolve_symlinks(raw_p)?
+            } catch {
+                VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+                    err.push("stat: cannot statx '$f': Too many levels of symbolic links\n")
+                    code = 1
+                    continue
+                }
+            }
+            abs = resolved
+        }
         if !st.vfs.exists(abs) {
             err.push("stat: cannot statx '$f': No such file or directory\n")
             code = 1
@@ -1264,6 +1408,7 @@ priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
 
         let info = StatInfo {
             name: f.clone()
+            link_target: .None
             sz
             blocks
             ftype
@@ -1321,7 +1466,12 @@ priv fn fs_format_stat(spec: str, interpret_esc: bool, info: StatInfo) -> str {
             let k = spec.byte(i + 1)
             if k == '%' { out.push("%") }
             else if k == 'n' { out.push(info.name) }
-            else if k == 'N' { out.push("'${info.name}'") }
+            else if k == 'N' {
+                match info.link_target {
+                    .Some(tgt) => out.push("'${info.name}' -> '$tgt'")
+                    .None => out.push("'${info.name}'")
+                }
+            }
             else if k == 's' { std.text.push_u64(mut out, info.sz) }
             else if k == 'b' { std.text.push_u64(mut out, info.blocks) }
             else if k == 'B' { out.push("512") }
@@ -1715,13 +1865,18 @@ priv fn fs_tree_walk(
         out.push(prefix)
         out.push(branch)
         out.push(label)
-        out.push("\n")
-        if vfs.is_dir(child_abs) {
-            counts.dirs += 1
-            let next_prefix = "${prefix}${if is_last { "    " } else { "│   " }}"
-            fs_tree_walk(vfs, child_abs, child_disp, next_prefix, level + 1, show_all, dirs_only, full_path, max_level, mut counts, mut out)
-        } else {
+        if fs_link_target_opt(vfs, child_abs) is .Some(tgt) {
+            out.push(" -> $tgt\n")
             counts.files += 1
+        } else {
+            out.push("\n")
+            if vfs.is_dir(child_abs) {
+                counts.dirs += 1
+                let next_prefix = "${prefix}${if is_last { "    " } else { "│   " }}"
+                fs_tree_walk(vfs, child_abs, child_disp, next_prefix, level + 1, show_all, dirs_only, full_path, max_level, mut counts, mut out)
+            } else {
+                counts.files += 1
+            }
         }
     }
 }
@@ -1747,6 +1902,8 @@ priv struct LsEntry {
     name: str
     abs: str
     is_dir: bool
+    is_symlink: bool
+    link_target: str
     size: u64
 }
 
@@ -1815,16 +1972,33 @@ priv fn fs_ls(st: ShellState, args: Vec<str>) -> CmdResult {
 
     for t in targets {
         let abs = st.vfs.resolve(st.cwd, t)
-        if !st.vfs.exists(abs) {
+        if !st.vfs.exists_or_symlink(abs) {
             err.push("ls: cannot access '$t': No such file or directory\n")
             code = 2
             continue
         }
-        if opts.dir_itself || st.vfs.is_file(abs) {
+        if st.vfs.is_symlink(abs) {
+            let tgt = fs_link_target_opt(st.vfs, abs) ?? ""
+            let treat_as_link = opts.dir_itself || (opts.long_fmt && !t.ends_with("/")) || !st.vfs.is_dir(abs)
+            if treat_as_link {
+                file_items.push(LsEntry {
+                    name: t.clone()
+                    abs: abs.clone()
+                    is_dir: false
+                    is_symlink: true
+                    link_target: tgt.clone()
+                    size: tgt.len()
+                })
+            } else {
+                dir_items.push((t.clone(), abs))
+            }
+        } else if opts.dir_itself || st.vfs.is_file(abs) {
             file_items.push(LsEntry {
                 name: t.clone()
                 abs: abs.clone()
                 is_dir: st.vfs.is_dir(abs)
+                is_symlink: false
+                link_target: ""
                 size: fs_file_size(st.vfs, abs)
             })
         } else {
@@ -1871,24 +2045,37 @@ priv fn fs_ls_dir(
     }
     let entries: Vec<LsEntry> = []
     if opts.show_all {
-        entries.push(LsEntry { name: ".", abs: abs.clone(), is_dir: true, size: 0 })
-        entries.push(LsEntry { name: "..", abs: parent_path(abs), is_dir: true, size: 0 })
+        entries.push(LsEntry { name: ".", abs: abs.clone(), is_dir: true, is_symlink: false, link_target: "", size: 0 })
+        entries.push(LsEntry { name: "..", abs: parent_path(abs), is_dir: true, is_symlink: false, link_target: "", size: 0 })
     }
     for n in names {
         let child_abs = if abs == "/" { "/${n}" } else { "${abs}/${n}" }
-        entries.push(LsEntry {
-            name: n.clone()
-            abs: child_abs.clone()
-            is_dir: vfs.is_dir(child_abs)
-            size: fs_file_size(vfs, child_abs)
-        })
+        if fs_link_target_opt(vfs, child_abs) is .Some(tgt) {
+            entries.push(LsEntry {
+                name: n.clone()
+                abs: child_abs.clone()
+                is_dir: false
+                is_symlink: true
+                link_target: tgt.clone()
+                size: tgt.len()
+            })
+        } else {
+            entries.push(LsEntry {
+                name: n.clone()
+                abs: child_abs.clone()
+                is_dir: vfs.is_dir(child_abs)
+                is_symlink: false
+                link_target: ""
+                size: fs_file_size(vfs, child_abs)
+            })
+        }
     }
     fs_ls_sort(mut entries, opts)
     fs_ls_render_entries(entries, opts, true, mut out)
 
     if opts.recursive {
         for e in entries {
-            if e.is_dir && e.name != "." && e.name != ".." {
+            if e.is_dir && !e.is_symlink && e.name != "." && e.name != ".." {
                 let child_disp = fs_join_display_path(disp, e.name)
                 fs_ls_dir(vfs, opts, child_disp, e.abs, true, mut printed_any, mut out)
             }
@@ -1925,8 +2112,12 @@ priv fn fs_ls_render_entries(entries: Vec<LsEntry>, opts: LsOptions, show_total:
     if !opts.long_fmt {
         for e in entries {
             out.push(e.name)
-            if opts.classify && e.is_dir {
-                out.push("/")
+            if opts.classify {
+                if e.is_symlink {
+                    out.push("@")
+                } else if e.is_dir {
+                    out.push("/")
+                }
             }
             out.push("\n")
         }
@@ -1935,7 +2126,7 @@ priv fn fs_ls_render_entries(entries: Vec<LsEntry>, opts: LsOptions, show_total:
     if show_total {
         let total_blocks: u64 = 0
         for e in entries {
-            if !e.is_dir && e.size > 0 {
+            if !e.is_dir && !e.is_symlink && e.size > 0 {
                 total_blocks += ((e.size + 4095) / 4096) * 4
             }
         }
@@ -1952,10 +2143,12 @@ priv fn fs_ls_render_entries(entries: Vec<LsEntry>, opts: LsOptions, show_total:
     }
     for idx in 0..entries.len() {
         let e = entries[idx]
-        let perm = if e.is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }
+        let perm = if e.is_symlink { "lrwxrwxrwx" } else if e.is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }
         let sz_pad = fs_pad_left(size_strs[idx], max_w)
         out.push("$perm 1 root root $sz_pad Jan  1  1970 ${e.name}")
-        if opts.classify && e.is_dir {
+        if e.is_symlink {
+            out.push(" -> ${e.link_target}")
+        } else if opts.classify && e.is_dir {
             out.push("/")
         }
         out.push("\n")
@@ -2035,8 +2228,8 @@ priv fn fs_cat(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
                 continue
             }
             let abs = st.vfs.resolve(st.cwd, f)
-            let data = try {
-                st.vfs.read_file(abs)?
+            let raw_bytes = try {
+                st.vfs.read_file_bytes_checked(abs)?
             } catch {
                 VfsError.IsDir { .. } => {
                     err.push("cat: $f: Is a directory\n")
@@ -2048,6 +2241,21 @@ priv fn fs_cat(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
                     code = 1
                     continue
                 }
+                VfsGuardError.TooManyLinks { .. } => {
+                    err.push("cat: $f: Too many levels of symbolic links\n")
+                    code = 1
+                    continue
+                }
+                VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } => {
+                    err.push("cat: $f: No such file or directory\n")
+                    code = 1
+                    continue
+                }
+            }
+            let data = try {
+                std.text.from_utf8_slice(raw_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => std.text.from_utf8_lossy(raw_bytes.view_of())
             }
             raw.push(data)
         }
@@ -2631,6 +2839,7 @@ priv fn fs_wc_format_row(flags: WcFlags, c: WcCounts, width: u64, label: Option<
 priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
     let recursive = false
     let no_clobber = false
+    let no_deref = false
     let verbose = false
     let paths: Vec<str> = []
     let end_opts = false
@@ -2643,12 +2852,16 @@ priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
             if a == "--recursive" { recursive = true; continue }
             if a == "--force" { continue }
             if a == "--no-clobber" { no_clobber = true; continue }
+            if a == "--no-dereference" { no_deref = true; continue }
             if a == "--verbose" { verbose = true; continue }
-            if a == "--archive" { recursive = true; continue }
+            if a == "--archive" { recursive = true; no_deref = true; continue }
             for j in 1..a.len() {
                 let c = a.byte(j)
-                if c == 'r' || c == 'R' || c == 'a' { recursive = true }
-                else if c == 'f' || c == 'p' || c == 'P' || c == 'L' { }
+                if c == 'r' || c == 'R' { recursive = true }
+                else if c == 'a' { recursive = true; no_deref = true }
+                else if c == 'P' { no_deref = true }
+                else if c == 'L' { no_deref = false }
+                else if c == 'f' || c == 'p' { }
                 else if c == 'n' { no_clobber = true }
                 else if c == 'v' { verbose = true }
                 else {
@@ -2677,7 +2890,7 @@ priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
     for i in 0..(paths.len() - 1) {
         let src_raw = paths[i]
         let src_abs = st.vfs.resolve(st.cwd, src_raw)
-        if !st.vfs.exists(src_abs) {
+        if !st.vfs.exists_or_symlink(src_abs) {
             err.push("cp: cannot stat '$src_raw': No such file or directory\n")
             code = 1
             continue
@@ -2691,6 +2904,44 @@ priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
             fs_join_display_path(dst_raw, base_name(src_abs))
         } else {
             fs_copy_str(dst_raw)
+        }
+        if no_deref && st.vfs.is_symlink(src_abs) {
+            if no_clobber && st.vfs.exists_or_symlink(target_abs) {
+                continue
+            }
+            let tgt = fs_link_target_opt(st.vfs, src_abs) ?? ""
+            if st.vfs.exists_or_symlink(target_abs) {
+                let _ = fs_remove_before_replace(mut st.vfs, target_abs)
+            }
+            let ok = try {
+                st.vfs.make_symlink(tgt, target_abs)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cp: cannot create symbolic link '$target_disp'\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.ReadOnly { .. } => {
+                    err.push("cp: cannot create symbolic link '$target_disp': Read-only file system\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.LimitExceeded { reason } => {
+                    err.push("cp: cannot create symbolic link '$target_disp': $reason\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.TooManyLinks { .. } => {
+                    err.push("cp: cannot create symbolic link '$target_disp': Too many levels of symbolic links\n")
+                    code = 1
+                    false
+                }
+            }
+            if ok && verbose {
+                out.push("'$src_raw' -> '$target_disp'\n")
+            }
+            continue
         }
         if st.vfs.is_dir(src_abs) {
             if !recursive {
@@ -2713,13 +2964,22 @@ priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
             if no_clobber && st.vfs.exists(target_abs) {
                 continue
             }
-            let data = st.vfs.files.lookup(src_abs) ?? ""
+            let data = try {
+                st.vfs.read_file_bytes(src_abs)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cp: cannot stat '$src_raw': No such file or directory\n")
+                    code = 1
+                    continue
+                }
+            }
             let ok = try {
-                st.vfs.write_file(target_abs, data)?
+                st.vfs.write_file_bytes(target_abs, data)?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                    err.push("cp: cannot create regular file '$target_disp'\n")
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot create regular file '$target_disp'")
+                    err.push("cp: $msg\n")
                     code = 1
                     false
                 }
@@ -2778,7 +3038,30 @@ priv fn fs_cp_dir_rec(
         let cs_disp = fs_join_display_path(src.disp, e)
         let cd_abs = if dst.abs == "/" { "/${e}" } else { "${dst.abs}/${e}" }
         let cd_disp = fs_join_display_path(dst.disp, e)
-        if st.vfs.is_dir(cs_abs) {
+        if fs_link_target_opt(st.vfs, cs_abs) is .Some(tgt) {
+            if no_clobber && st.vfs.exists_or_symlink(cd_abs) {
+                continue
+            }
+            let _ = fs_remove_before_replace(mut st.vfs, cd_abs)
+            let ok = try {
+                st.vfs.make_symlink(tgt, cd_abs)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cp: cannot create symbolic link '$cd_disp'\n")
+                    all_ok = false
+                    false
+                }
+                VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => {
+                    err.push("cp: cannot create symbolic link '$cd_disp'\n")
+                    all_ok = false
+                    false
+                }
+            }
+            if ok && verbose {
+                out.push("'$cs_disp' -> '$cd_disp'\n")
+            }
+        } else if st.vfs.is_dir(cs_abs) {
             let cs = CpPath { abs: cs_abs, disp: cs_disp }
             let cd = CpPath { abs: cd_abs, disp: cd_disp }
             if !fs_cp_dir_rec(mut st, cs, cd, no_clobber, verbose, mut out, mut err) {
@@ -2788,13 +3071,18 @@ priv fn fs_cp_dir_rec(
             if no_clobber && st.vfs.exists(cd_abs) {
                 continue
             }
-            let data = st.vfs.files.lookup(cs_abs) ?? ""
+            let data = try {
+                st.vfs.read_file_bytes(cs_abs)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => []
+            }
             let ok = try {
-                st.vfs.write_file(cd_abs, data)?
+                st.vfs.write_file_bytes(cd_abs, data)?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                    err.push("cp: cannot create regular file '$cd_disp'\n")
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot create regular file '$cd_disp'")
+                    err.push("cp: $msg\n")
                     all_ok = false
                     false
                 }
@@ -2856,7 +3144,7 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
     for i in 0..(paths.len() - 1) {
         let src_raw = paths[i]
         let src_abs = st.vfs.resolve(st.cwd, src_raw)
-        if !st.vfs.exists(src_abs) {
+        if !st.vfs.exists_or_symlink(src_abs) {
             err.push("mv: cannot stat '$src_raw': No such file or directory\n")
             code = 1
             continue
@@ -2874,10 +3162,56 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
         if src_abs == target_abs {
             continue
         }
-        if no_clobber && st.vfs.exists(target_abs) {
+        if no_clobber && st.vfs.exists_or_symlink(target_abs) {
             continue
         }
-        if st.vfs.is_dir(src_abs) {
+        if fs_link_target_opt(st.vfs, src_abs) is .Some(tgt) {
+            if st.vfs.dirs.contains(target_abs) {
+                err.push("mv: cannot overwrite directory '$target_disp' with non-directory\n")
+                code = 1
+                continue
+            }
+            if st.vfs.exists_or_symlink(target_abs) {
+                let _ = fs_remove_before_replace(mut st.vfs, target_abs)
+            }
+            let made = try {
+                st.vfs.make_symlink(tgt, target_abs)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("mv: cannot move '$src_raw' to '$target_disp': No such file or directory\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.ReadOnly { .. } => {
+                    err.push("mv: cannot move '$src_raw' to '$target_disp': Read-only file system\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.LimitExceeded { reason } => {
+                    err.push("mv: cannot move '$src_raw' to '$target_disp': $reason\n")
+                    code = 1
+                    false
+                }
+                VfsGuardError.TooManyLinks { .. } => {
+                    err.push("mv: cannot move '$src_raw' to '$target_disp': Too many levels of symbolic links\n")
+                    code = 1
+                    false
+                }
+            }
+            if made {
+                let _ = try {
+                    st.vfs.remove(src_abs, false, true)?
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        code = 1
+                    }
+                }
+                if verbose {
+                    out.push("renamed '$src_raw' -> '$target_disp'\n")
+                }
+            }
+        } else if st.vfs.is_dir(src_abs) {
             let src_prefix = if src_abs == "/" { "/" } else { "${src_abs}/" }
             if target_abs.starts_with(src_prefix) {
                 err.push("mv: cannot move '$src_raw' to a subdirectory of itself, '$target_disp'\n")
@@ -2912,13 +3246,18 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 code = 1
                 continue
             }
-            let data = st.vfs.files.lookup(src_abs) ?? ""
+            let data = try {
+                st.vfs.read_file_bytes(src_abs)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => []
+            }
             let wrote = try {
-                st.vfs.write_file(target_abs, data)?
+                st.vfs.write_file_bytes(target_abs, data)?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                    err.push("mv: cannot move '$src_raw' to '$target_disp': No such file or directory\n")
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot move '$src_raw' to '$target_disp': No such file or directory")
+                    err.push("mv: $msg\n")
                     code = 1
                     false
                 }
@@ -2992,14 +3331,28 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
             code = 1
             continue
         }
-        if !st.vfs.exists(abs) {
+        if !st.vfs.exists_or_symlink(abs) {
             if !force {
                 err.push("rm: cannot remove '$p': No such file or directory\n")
                 code = 1
             }
             continue
         }
-        if st.vfs.is_dir(abs) {
+        if st.vfs.is_symlink(abs) {
+            let _ = try {
+                st.vfs.remove(abs, false, force)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")
+                    err.push("rm: $msg\n")
+                    code = 1
+                    continue
+                }
+            }
+            if verbose {
+                out.push("removed '$p'\n")
+            }
+        } else if st.vfs.is_dir(abs) {
             if !recursive && !dir_flag {
                 err.push("rm: cannot remove '$p': Is a directory\n")
                 code = 1
@@ -3014,7 +3367,8 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 st.vfs.remove(abs, true, force)?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                    err.push("rm: cannot remove '$p'\n")
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")
+                    err.push("rm: $msg\n")
                     code = 1
                     continue
                 }
@@ -3027,7 +3381,8 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 st.vfs.remove(abs, false, force)?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                    err.push("rm: cannot remove '$p'\n")
+                    let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")
+                    err.push("rm: $msg\n")
                     code = 1
                     continue
                 }

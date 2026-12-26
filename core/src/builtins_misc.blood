@@ -73,6 +73,29 @@ priv fn misc_oct_val(c: u8) -> Option<u8> {
     .None
 }
 
+// Safe output ceiling (4 MiB) for bounded in-memory generators (seq, printf, yes)
+priv const MISC_MAX_OUTPUT_BYTES: u64 = 4194304
+
+priv fn misc_read_input_bytes(st: ShellState, cmd: str, f: str, stdin: str) -> Result<Vec<u8>, str> {
+    if f == "-" {
+        return .Ok(std.bytes.of_str(stdin))
+    }
+    let abs = st.vfs.resolve(st.cwd, f)
+    let data = try {
+        st.vfs.read_file_bytes_checked(abs)?
+    } catch {
+        VfsError.IsDir { .. } => return .Err("$cmd: $f: Is a directory\n")
+        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            return .Err("$cmd: $f: No such file or directory\n")
+        }
+        VfsGuardError.TooManyLinks { .. } => return .Err("$cmd: $f: Too many levels of symbolic links\n")
+        VfsGuardError.ReadOnly { .. } | VfsGuardError.LimitExceeded { .. } => {
+            return .Err("$cmd: $f: No such file or directory\n")
+        }
+    }
+    .Ok(data)
+}
+
 priv fn misc_read_input_file(st: ShellState, cmd: str, f: str, stdin: str) -> Result<str, str> {
     if f == "-" {
         return .Ok(stdin.clone())
@@ -653,31 +676,40 @@ priv fn misc_seq(args: Vec<str>) -> CmdResult {
         if incr == 0 {
             return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid Zero increment value: '0'\n" }
         }
-        let items: Vec<str> = []
         let w: u64 = 0
         if equal_width {
             let s1 = std.text.show(first)
             let s2 = std.text.show(last)
             w = if s1.len() > s2.len() { s1.len() } else { s2.len() }
         }
+        let out = ""
         let cur = first
         let guard: u64 = 0
-        while guard < 100000 {
+        let count: u64 = 0
+        while guard < 500000 && out.len() < MISC_MAX_OUTPUT_BYTES {
             if incr > 0 && cur > last { break }
             if incr < 0 && cur < last { break }
             let raw = std.text.show(cur)
-            if equal_width && raw.len() < w {
-                items.push(misc_zero_pad_signed(raw, w))
+            let piece = if equal_width && raw.len() < w {
+                misc_zero_pad_signed(raw, w)
             } else {
-                items.push(raw)
+                raw
             }
+            let add_len = piece.len() + (if count > 0 { sep.len() } else { 0 })
+            if out.len() + add_len + 1 > MISC_MAX_OUTPUT_BYTES {
+                break
+            }
+            if count > 0 {
+                out.push(sep)
+            }
+            out.push(piece)
+            count += 1
             cur += incr
             guard += 1
         }
-        if items.is_empty() {
+        if count == 0 {
             return CmdResult { exit_code: 0, stdout: "", stderr: "" }
         }
-        let out = std.text.join(items, sep)
         out.push("\n")
         return CmdResult { exit_code: 0, stdout: out, stderr: "" }
     }
@@ -703,7 +735,7 @@ priv fn misc_seq(args: Vec<str>) -> CmdResult {
 
     let raw_vals: Vec<f64> = []
     let step: u64 = 0
-    while step < 100000 {
+    while step < 200000 {
         let v = first + step.to_f64() * incr
         if incr > 0.0 && v > last + eps { break }
         if incr < 0.0 && v < last - eps { break }
@@ -715,11 +747,16 @@ priv fn misc_seq(args: Vec<str>) -> CmdResult {
     }
     let formatted: Vec<str> = []
     let max_w: u64 = 0
+    let est_bytes: u64 = 0
     for v in raw_vals {
         let s = match fmt {
             .Some(fstr) => misc_seq_format_f64(fstr, v)
             .None => std.text.fmt_f64_fixed_ties_even(v, prec)
         }
+        if est_bytes + s.len() + sep.len() + 1 > MISC_MAX_OUTPUT_BYTES {
+            break
+        }
+        est_bytes += s.len() + sep.len()
         if s.len() > max_w { max_w = s.len() }
         formatted.push(s)
     }
@@ -799,12 +836,12 @@ priv fn misc_printf_run(fmt: str, args: Vec<str>, start_arg: u64) -> (str, str, 
     let stop_all = false
     let iter_guard: u64 = 0
 
-    while !stop_all && iter_guard < 10000 {
+    while !stop_all && iter_guard < 10000 && b.len() < MISC_MAX_OUTPUT_BYTES {
         iter_guard += 1
         let before_arg_idx = arg_idx
         let i: u64 = 0
         let n = fmt.len()
-        while i < n && !stop_all {
+        while i < n && !stop_all && b.len() < MISC_MAX_OUTPUT_BYTES {
             let c = fmt.byte(i)
             if c == '\\' && i + 1 < n {
                 let (next_i, hit_c) = misc_printf_escape(fmt, i, false, mut b)
@@ -1079,9 +1116,10 @@ priv fn misc_printf_spec(
         let mag: u64 = if val < 0 { (-val).to_u64() } else { val.to_u64() }
         let digits = if mag == 0 && prec is .Some(0) { "" } else { std.text.show(mag) }
         if prec is .Some(p) {
-            if digits.len() < p {
+            let safe_p = if p > MISC_MAX_OUTPUT_BYTES { MISC_MAX_OUTPUT_BYTES } else { p }
+            if digits.len() < safe_p {
                 let zeros = ""
-                for _ in 0..(p - digits.len()) { zeros.push("0") }
+                for _ in 0..(safe_p - digits.len()) { zeros.push("0") }
                 zeros.push(digits)
                 digits = zeros
             }
@@ -1116,9 +1154,10 @@ priv fn misc_printf_spec(
             ""
         }
         if prec is .Some(p) {
-            if digits.len() < p {
+            let safe_p = if p > MISC_MAX_OUTPUT_BYTES { MISC_MAX_OUTPUT_BYTES } else { p }
+            if digits.len() < safe_p {
                 let zeros = ""
-                for _ in 0..(p - digits.len()) { zeros.push("0") }
+                for _ in 0..(safe_p - digits.len()) { zeros.push("0") }
                 zeros.push(digits)
                 digits = zeros
             }
@@ -1172,8 +1211,13 @@ priv fn misc_printf_emit_padded(
     left_align: bool,
     zero_pad: bool
 ) {
+    let rem = if b.len() < MISC_MAX_OUTPUT_BYTES { MISC_MAX_OUTPUT_BYTES - b.len() } else { 0 }
+    if rem == 0 { return }
+    let capped_w = if width > rem { rem } else { width }
     let total = prefix.len() + body.len()
-    let pad = if total < width { width - total } else { 0 }
+    let raw_pad = if total < capped_w { capped_w - total } else { 0 }
+    let max_pad = if rem > total { rem - total } else { 0 }
+    let pad = if raw_pad > max_pad { max_pad } else { raw_pad }
     if left_align {
         b.push_str(prefix)
         b.push_str(body)
@@ -1744,10 +1788,10 @@ priv fn misc_base64(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     if files.len() > 1 {
         return CmdResult { exit_code: 1, stdout: "", stderr: "base64: extra operand '${files[1]}'\n" }
     }
-    let data = if files.is_empty() {
-        stdin.clone()
+    let raw_bytes = if files.is_empty() {
+        std.bytes.of_str(stdin)
     } else {
-        match misc_read_input_file(st, "base64", files[0], stdin) {
+        match misc_read_input_bytes(st, "base64", files[0], stdin) {
             .Ok(d) => d
             .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
         }
@@ -1755,8 +1799,8 @@ priv fn misc_base64(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
 
     if decode {
         let cleaned = std.bytes.Bytes.new()
-        for k in 0..data.len() {
-            let c = data.byte(k)
+        for k in 0..raw_bytes.len() {
+            let c = raw_bytes[k]
             if c == '\n' || c == '\r' { continue }
             let is_b64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
             if is_b64 {
@@ -1776,7 +1820,6 @@ priv fn misc_base64(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         return CmdResult { exit_code: 0, stdout: text, stderr: "" }
     }
 
-    let raw_bytes = std.bytes.of_str(data)
     let encoded = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
     if encoded.is_empty() {
         return CmdResult { exit_code: 0, stdout: "", stderr: "" }
@@ -2132,9 +2175,11 @@ priv fn misc_yes(args: Vec<str>) -> CmdResult {
     } else {
         "${std.text.join(args, " ")}\n"
     }
-    // Safely bounded for synchronous in-memory pipelines (1000 lines, deterministic)
-    let out = std.text.with_capacity(line.len() * 1000)
-    for _ in 0..1000 {
+    // Safely bounded for synchronous in-memory pipelines (up to 1000 lines and <= 4 MiB, deterministic)
+    let max_by_bytes = if line.is_empty() { 0 } else { MISC_MAX_OUTPUT_BYTES / line.len() }
+    let reps = if max_by_bytes < 1000 { max_by_bytes } else { 1000 }
+    let out = std.text.with_capacity(line.len() * reps)
+    for _ in 0..reps {
         out.push(line)
     }
     CmdResult { exit_code: 0, stdout: out, stderr: "" }
@@ -2174,7 +2219,7 @@ priv fn misc_is_known_cmd(name: str) -> bool {
         | "printenv" | "yes" | "sleep" | "which" | "whoami" | "uname" | "tac" | "od" | "xxd"
         | "sha256sum" | "cksum" | "grep" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "sort"
         | "uniq" | "cut" | "tr" | "rev" | "paste" | "diff" | "comm" | "join" | "nl" | "fold"
-        | "fmt" | "expand" | "unexpand" | "column" | "strings" => true
+        | "fmt" | "expand" | "unexpand" | "column" | "strings" | "ln" | "patch" | "date" => true
         _ => false
     }
 }
@@ -2393,25 +2438,26 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         files.push(a.clone())
         i += 1
     }
-    let data = ""
+    let data_b = std.bytes.Bytes.new()
     let err = ""
     let code: i32 = 0
     if files.is_empty() {
-        data = stdin.clone()
+        data_b.push_str(stdin)
     } else {
         for f in files {
-            match misc_read_input_file(st, "od", f, stdin) {
-                .Ok(d) => data.push(d)
+            match misc_read_input_bytes(st, "od", f, stdin) {
+                .Ok(d) => data_b.push_bytes(d.view_of())
                 .Err(msg) => { err.push(msg); code = 1 }
             }
         }
     }
+    let data = std.bytes.Bytes.into_vec(move data_b)
     let start = if skip < data.len() { skip } else { data.len() }
     let end = match limit {
         .Some(l) => if start + l < data.len() { start + l } else { data.len() }
         .None => data.len()
     }
-    let slice = slice_str(data, start, end)
+    let slice = data.slice(start, end)
     let out = ""
     let offset: u64 = 0
     while offset < slice.len() {
@@ -2420,23 +2466,23 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         if fmt_type == "x1" {
             for k in offset..row_end {
                 out.push(" ")
-                out.push(std.text.fmt_hex_u64(slice.byte(k).to_u64(), 2))
+                out.push(std.text.fmt_hex_u64(slice[k].to_u64(), 2))
             }
         } else if fmt_type == "o1" {
             for k in offset..row_end {
                 out.push(" ")
-                misc_push_octal_u64(mut out, slice.byte(k).to_u64(), 3)
+                misc_push_octal_u64(mut out, slice[k].to_u64(), 3)
             }
         } else if fmt_type == "u1" || fmt_type == "d1" {
             for k in offset..row_end {
-                let s = std.text.show(slice.byte(k).to_u64())
+                let s = std.text.show(slice[k].to_u64())
                 out.push(" ")
                 if s.len() < 3 { for _ in 0..(3 - s.len()) { out.push(" ") } }
                 out.push(s)
             }
         } else if fmt_type == "c" {
             for k in offset..row_end {
-                let b = slice.byte(k)
+                let b = slice[k]
                 out.push(" ")
                 if b == '\n' { out.push(" \\n") }
                 else if b == '\t' { out.push(" \\t") }
@@ -2444,7 +2490,9 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
                 else if b == 0 { out.push(" \\0") }
                 else if b >= 32 && b < 127 {
                     out.push("  ")
-                    out.push(slice_str(slice, k, k + 1))
+                    let cb = std.bytes.Bytes.with_capacity(1)
+                    cb.push_byte(b)
+                    out.push(cb.to_str() ?? "?")
                 } else {
                     misc_push_octal_u64(mut out, b.to_u64(), 3)
                 }
@@ -2452,8 +2500,8 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         } else if fmt_type == "x2" {
             let k = offset
             while k < row_end {
-                let lo = slice.byte(k).to_u64()
-                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let lo = slice[k].to_u64()
+                let hi: u64 = if k + 1 < row_end { slice[k + 1].to_u64() } else { 0 }
                 let word = lo + hi * 256
                 out.push(" ")
                 out.push(std.text.fmt_hex_u64(word, 4))
@@ -2462,8 +2510,8 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         } else if fmt_type == "u2" {
             let k = offset
             while k < row_end {
-                let lo = slice.byte(k).to_u64()
-                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let lo = slice[k].to_u64()
+                let hi: u64 = if k + 1 < row_end { slice[k + 1].to_u64() } else { 0 }
                 let word = lo + hi * 256
                 let s = std.text.show(word)
                 out.push(" ")
@@ -2474,10 +2522,10 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         } else if fmt_type == "x4" {
             let k = offset
             while k < row_end {
-                let b0 = slice.byte(k).to_u64()
-                let b1: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
-                let b2: u64 = if k + 2 < row_end { slice.byte(k + 2).to_u64() } else { 0 }
-                let b3: u64 = if k + 3 < row_end { slice.byte(k + 3).to_u64() } else { 0 }
+                let b0 = slice[k].to_u64()
+                let b1: u64 = if k + 1 < row_end { slice[k + 1].to_u64() } else { 0 }
+                let b2: u64 = if k + 2 < row_end { slice[k + 2].to_u64() } else { 0 }
+                let b3: u64 = if k + 3 < row_end { slice[k + 3].to_u64() } else { 0 }
                 let word = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
                 out.push(" ")
                 out.push(std.text.fmt_hex_u64(word, 8))
@@ -2487,8 +2535,8 @@ priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
             // Default o2 (2-byte octal words)
             let k = offset
             while k < row_end {
-                let lo = slice.byte(k).to_u64()
-                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let lo = slice[k].to_u64()
+                let hi: u64 = if k + 1 < row_end { slice[k + 1].to_u64() } else { 0 }
                 let word = lo + hi * 256
                 out.push(" ")
                 misc_push_octal_u64(mut out, word, 6)
@@ -2541,9 +2589,9 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         i += 1
     }
     let data = if files.is_empty() {
-        stdin.clone()
+        std.bytes.of_str(stdin)
     } else {
-        match misc_read_input_file(st, "xxd", files[0], stdin) {
+        match misc_read_input_bytes(st, "xxd", files[0], stdin) {
             .Ok(d) => d
             .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
         }
@@ -2552,7 +2600,7 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         let out_b = std.bytes.Bytes.new()
         let hi: Option<u8> = .None
         for k in 0..data.len() {
-            if misc_hex_val(data.byte(k)) is .Some(v) {
+            if misc_hex_val(data[k]) is .Some(v) {
                 match hi {
                     .Some(h) => {
                         out_b.push_byte(h * 16 + v)
@@ -2569,7 +2617,7 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         .Some(l) => if start + l < data.len() { start + l } else { data.len() }
         .None => data.len()
     }
-    let slice = slice_str(data, start, end)
+    let slice = data.slice(start, end)
     let out = ""
     if plain {
         let c = cols ?? 30
@@ -2577,7 +2625,7 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         while pos < slice.len() {
             let row_end = if c == 0 { slice.len() } else if pos + c < slice.len() { pos + c } else { slice.len() }
             for k in pos..row_end {
-                let hx = if upper { std.text.fmt_hex_u64_upper(slice.byte(k).to_u64(), 2) } else { std.text.fmt_hex_u64(slice.byte(k).to_u64(), 2) }
+                let hx = if upper { std.text.fmt_hex_u64_upper(slice[k].to_u64(), 2) } else { std.text.fmt_hex_u64(slice[k].to_u64(), 2) }
                 out.push(hx)
             }
             out.push("\n")
@@ -2594,7 +2642,7 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         let row_end = if pos + row_cols < slice.len() { pos + row_cols } else { slice.len() }
         for j in 0..row_cols {
             if pos + j < row_end {
-                let hx = if upper { std.text.fmt_hex_u64_upper(slice.byte(pos + j).to_u64(), 2) } else { std.text.fmt_hex_u64(slice.byte(pos + j).to_u64(), 2) }
+                let hx = if upper { std.text.fmt_hex_u64_upper(slice[pos + j].to_u64(), 2) } else { std.text.fmt_hex_u64(slice[pos + j].to_u64(), 2) }
                 out.push(hx)
             } else {
                 out.push("  ")
@@ -2605,9 +2653,11 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         }
         out.push(" ")
         for k in pos..row_end {
-            let b = slice.byte(k)
+            let b = slice[k]
             if b >= 32 && b < 127 {
-                out.push(slice_str(slice, k, k + 1))
+                let cb = std.bytes.Bytes.with_capacity(1)
+                cb.push_byte(b)
+                out.push(cb.to_str() ?? ".")
             } else {
                 out.push(".")
             }
@@ -2622,14 +2672,9 @@ priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
 // 11. sha256sum & cksum (pure Blood, caps: [])
 // ---------------------------------------------------------------------------
 
-priv fn misc_sha256_hex(data: str) -> str {
-    let raw = std.bytes.of_str(data)
-    let digest = std.crypto.sha256(raw.view_of())
-    let out = ""
-    for i in 0..32 {
-        out.push(std.text.fmt_hex_u64(digest[i].to_u64(), 2))
-    }
-    out
+priv fn misc_sha256_hex_bytes(raw: [u8]) -> str {
+    let digest = std.crypto.sha256(raw)
+    std.enc.hex_32(digest)
 }
 
 priv fn misc_sha256sum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
@@ -2679,9 +2724,9 @@ priv fn misc_sha256sum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult 
                 if ln.len() < 67 { continue }
                 let expected = slice_str(ln, 0, 64)
                 let target = slice_str(ln, 66, ln.len())
-                match misc_read_input_file(st, "sha256sum", target, "") {
+                match misc_read_input_bytes(st, "sha256sum", target, "") {
                     .Ok(fdata) => {
-                        let actual = misc_sha256_hex(fdata)
+                        let actual = misc_sha256_hex_bytes(fdata.view_of())
                         if actual == expected {
                             if !quiet && !status_only { out.push("$target: OK\n") }
                         } else {
@@ -2710,9 +2755,9 @@ priv fn misc_sha256sum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult 
 
     let mode_ch = if binary_mode { "*" } else { " " }
     for f in files {
-        match misc_read_input_file(st, "sha256sum", f, stdin) {
+        match misc_read_input_bytes(st, "sha256sum", f, stdin) {
             .Ok(data) => {
-                let hex = misc_sha256_hex(data)
+                let hex = misc_sha256_hex_bytes(data.view_of())
                 out.push("$hex $mode_ch$f\n")
             }
             .Err(msg) => {
@@ -2725,10 +2770,10 @@ priv fn misc_sha256sum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult 
 }
 
 @overflow(wrap)
-priv fn misc_posix_crc32(data: str) -> u32 {
+priv fn misc_posix_crc32_bytes(data: [u8]) -> u32 {
     let crc: u32 = 0
     for i in 0..data.len() {
-        let b = data.byte(i).to_u32()
+        let b = data[i].to_u32()
         crc = crc ^ (b << 24)
         for _ in 0..8 {
             if (crc & 0x8000_0000) != 0 {
@@ -2762,16 +2807,17 @@ priv fn misc_cksum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         files.push(a.clone())
     }
     if files.is_empty() {
-        let crc = misc_posix_crc32(stdin)
-        return CmdResult { exit_code: 0, stdout: "$crc ${stdin.len()}\n", stderr: "" }
+        let raw = std.bytes.of_str(stdin)
+        let crc = misc_posix_crc32_bytes(raw.view_of())
+        return CmdResult { exit_code: 0, stdout: "$crc ${raw.len()}\n", stderr: "" }
     }
     let out = ""
     let err = ""
     let code: i32 = 0
     for f in files {
-        match misc_read_input_file(st, "cksum", f, stdin) {
+        match misc_read_input_bytes(st, "cksum", f, stdin) {
             .Ok(data) => {
-                let crc = misc_posix_crc32(data)
+                let crc = misc_posix_crc32_bytes(data.view_of())
                 out.push("$crc ${data.len()} $f\n")
             }
             .Err(msg) => {
@@ -2824,12 +2870,13 @@ priv fn misc_test_eval_unary(st: ShellState, op: str, val: str) -> bool {
     if op == "-z" { return val.is_empty() }
     if op == "-n" { return !val.is_empty() }
     let abs = st.vfs.resolve(st.cwd, val)
+    if op == "-L" || op == "-h" { return st.vfs.is_symlink(abs) }
     if op == "-e" || op == "-a" { return st.vfs.exists(abs) }
     if op == "-f" { return st.vfs.is_file(abs) }
     if op == "-d" { return st.vfs.is_dir(abs) }
     if op == "-s" {
         if st.vfs.is_dir(abs) { return true }
-        if st.vfs.files.lookup(abs) is .Some(c) { return !c.is_empty() }
+        if st.vfs.file_size(abs) is .Some(sz) { return sz > 0 }
         return false
     }
     if op == "-r" || op == "-w" || op == "-x" || op == "-O" || op == "-G" {
