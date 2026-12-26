@@ -4242,7 +4242,7 @@ enum ReNode {
     Repeat { inner: ReNode, min: u64, max: Option<u64> }
 }
 
-struct ReParser {
+priv struct EvalReParser {
     src: str
     pos: u64
     group_count: u64
@@ -4258,7 +4258,7 @@ struct ReCtx {
 }
 
 priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str) -> bool {
-    let rp = ReParser { src: pattern.clone(), pos: 0, group_count: 0 }
+    let rp = EvalReParser { src: pattern.clone(), pos: 0, group_count: 0 }
     let node = match rp.parse_alt() {
         .Ok(n) => n
         .Err(_) => {
@@ -4300,7 +4300,7 @@ priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str)
     false
 }
 
-priv fn ReParser.parse_alt(mut rp: ReParser) -> Result<ReNode, str> {
+priv fn EvalReParser.parse_alt(mut rp: EvalReParser) -> Result<ReNode, str> {
     let branches: Vec<ReNode> = []
     branches.push(rp.parse_seq()?)
     while rp.pos < rp.src.len() && rp.src.byte(rp.pos) == '|' {
@@ -4313,7 +4313,7 @@ priv fn ReParser.parse_alt(mut rp: ReParser) -> Result<ReNode, str> {
     .Ok(ReNode.Alt { branches })
 }
 
-priv fn ReParser.parse_seq(mut rp: ReParser) -> Result<ReNode, str> {
+priv fn EvalReParser.parse_seq(mut rp: EvalReParser) -> Result<ReNode, str> {
     let items: Vec<ReNode> = []
     while rp.pos < rp.src.len() {
         let c = rp.src.byte(rp.pos)
@@ -4327,7 +4327,7 @@ priv fn ReParser.parse_seq(mut rp: ReParser) -> Result<ReNode, str> {
     .Ok(ReNode.Seq { items })
 }
 
-priv fn ReParser.parse_quant(mut rp: ReParser) -> Result<ReNode, str> {
+priv fn EvalReParser.parse_quant(mut rp: EvalReParser) -> Result<ReNode, str> {
     let atom = rp.parse_atom()?
     while rp.pos < rp.src.len() {
         let c = rp.src.byte(rp.pos)
@@ -4353,7 +4353,7 @@ priv fn ReParser.parse_quant(mut rp: ReParser) -> Result<ReNode, str> {
     .Ok(atom)
 }
 
-priv fn ReParser.try_parse_brace_quant(mut rp: ReParser) -> Option<(u64, Option<u64>)> {
+priv fn EvalReParser.try_parse_brace_quant(mut rp: EvalReParser) -> Option<(u64, Option<u64>)> {
     let saved = rp.pos
     rp.pos += 1 // skip '{'
     let n1_start = rp.pos
@@ -4391,7 +4391,7 @@ priv fn ReParser.try_parse_brace_quant(mut rp: ReParser) -> Option<(u64, Option<
     .Some((min_v, .Some(max_v)))
 }
 
-priv fn ReParser.parse_atom(mut rp: ReParser) -> Result<ReNode, str> {
+priv fn EvalReParser.parse_atom(mut rp: EvalReParser) -> Result<ReNode, str> {
     let c = rp.src.byte(rp.pos)
     if c == '^' { rp.pos += 1; return .Ok(ReNode.AnchorStart) }
     if c == '$' { rp.pos += 1; return .Ok(ReNode.AnchorEnd) }
@@ -4425,7 +4425,7 @@ priv fn ReParser.parse_atom(mut rp: ReParser) -> Result<ReNode, str> {
     .Ok(ReNode.Lit { ch: c })
 }
 
-priv fn ReParser.parse_re_class(mut rp: ReParser) -> Result<ReNode, str> {
+priv fn EvalReParser.parse_re_class(mut rp: EvalReParser) -> Result<ReNode, str> {
     let n = rp.src.len()
     rp.pos += 1 // skip '['
     let negated = false

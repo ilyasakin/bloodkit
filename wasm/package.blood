@@ -1,6 +1,6 @@
 Package {
     name: "bloodkit.wasm"
-    version: "0.1.0"
+    version: "0.5.0"
     caps: []
     ffi: Ffi {
         symbols: ["bloodkit_run_json"]
