@@ -1,0 +1,346 @@
+namespace bloodkit
+
+// =========================================================================
+// Pillar 1: Adversarial Security, Limits, GuardFS & HashDoS Tests
+// =========================================================================
+
+test "security path traversal containment and normalization" {
+    let r = run(RunRequest {
+        script: "cat ../../etc/passwd; echo rc1=$$?; cat /../../../etc/shadow; echo rc2=$$?; cat /work/../../etc/hosts; echo rc3=$$?; echo safe > a/../../ok.txt; cat /ok.txt"
+        files: [
+            FileEntry { path: "a/dummy.txt", content: "x\n" }
+        ]
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "rc1=1\nrc2=1\nrc3=1\nsafe\n"
+    assert !r.stdout.contains("root:")
+}
+
+test "security infinite loops enforce max_steps and max_loop_iters" {
+    let r_steps = run(RunRequest {
+        script: "while true; do :; done"
+        limits: SandboxLimits { max_steps: 60 }
+    })
+    assert r_steps.exit_code == 126
+    assert r_steps.stderr.contains("step limit")
+
+    let r_for_inf = run(RunRequest {
+        script: "for ((;;)); do :; done"
+        limits: SandboxLimits { max_steps: 100000, max_loop_iters: 25 }
+    })
+    assert r_for_inf.exit_code == 126
+    assert r_for_inf.stderr.contains("loop iteration limit")
+
+    let r_for_in = run(RunRequest {
+        script: "for i in {1..100}; do :; done"
+        limits: SandboxLimits { max_steps: 100000, max_loop_iters: 10 }
+    })
+    assert r_for_in.exit_code == 126
+    assert r_for_in.stderr.contains("loop iteration limit")
+}
+
+test "security recursion and fork bombs enforce max_call_depth" {
+    let r_lin = run(RunRequest {
+        script: "f() { f; }; f"
+        limits: SandboxLimits { max_call_depth: 8 }
+    })
+    assert r_lin.exit_code == 1
+    assert r_lin.stderr.contains("recursion depth")
+
+    // Binary recursion bomb must terminate immediately at max_call_depth, not exponentially
+    let r_bin = run(RunRequest {
+        script: "f() { f; f; }; f"
+        limits: SandboxLimits { max_call_depth: 10, max_steps: 100000 }
+    })
+    assert r_bin.exit_code == 1
+    assert r_bin.stderr.contains("recursion depth")
+
+    // Eval self-recursion bomb
+    let r_eval = run(RunRequest {
+        script: "boom='eval \"$$boom\"'; eval \"$$boom\""
+        limits: SandboxLimits { max_call_depth: 6 }
+    })
+    assert r_eval.exit_code == 1
+    assert r_eval.stderr.contains("recursion depth")
+
+    // Command substitution recursion bomb
+    let r_sub = run(RunRequest {
+        script: "g() { echo $$(g); }; g"
+        limits: SandboxLimits { max_call_depth: 5 }
+    })
+    assert r_sub.stderr.contains("recursion depth")
+}
+
+test "security redos regex budget enforces max_regex_steps" {
+    let r = run(RunRequest {
+        script: "[[ aaaaaaaaaaaaaaaaaaaaaaaaaab =~ ^(a+)+c$$ ]] && echo match || echo nomatch"
+        limits: SandboxLimits { max_regex_steps: 400 }
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "nomatch\n"
+}
+
+test "security output byte cap protects against seq printf OOM DoS" {
+    let r_seq = run(RunRequest {
+        script: "seq 1 10000000"
+        limits: SandboxLimits { max_output_bytes: 256 }
+    })
+    assert r_seq.exit_code == 0
+    assert r_seq.stdout.len() <= 256
+    assert r_seq.stdout_truncated
+    assert !r_seq.stderr_truncated
+
+    let r_loop = run(RunRequest {
+        script: "for ((i=0; i<200; i++)); do printf '0123456789\\n'; done"
+        limits: SandboxLimits { max_output_bytes: 64 }
+    })
+    assert r_loop.exit_code == 0
+    assert r_loop.stdout.len() <= 64
+    assert r_loop.stdout_truncated
+    assert !r_loop.stderr_truncated
+
+    // Stderr truncation
+    let r_err = run(RunRequest {
+        script: "for ((i=0; i<40; i++)); do echo 'error_line_12345' 1>&2; done"
+        limits: SandboxLimits { max_output_bytes: 40 }
+    })
+    assert r_err.exit_code == 0
+    assert r_err.stderr.len() <= 40
+    assert r_err.stderr_truncated
+    assert !r_err.stdout_truncated
+
+    // UTF-8 multi-byte boundary safety during truncation + JSON encoding
+    let r_utf8 = run(RunRequest {
+        script: "printf 'şğüöçıŞĞÜÖÇİ'"
+        limits: SandboxLimits { max_output_bytes: 5 }
+    })
+    assert r_utf8.stdout_truncated
+    assert r_utf8.stdout.len() <= 5
+    let encoded = std.json.encode(r_utf8)
+    let decoded = std.json.decode<RunResponse>(encoded)?
+    assert decoded.stdout_truncated
+    assert decoded.stdout == r_utf8.stdout
+
+    // Under-limit output is not truncated
+    let r_ok = run(RunRequest {
+        script: "echo small"
+        limits: SandboxLimits { max_output_bytes: 1024 }
+    })
+    assert !r_ok.stdout_truncated
+    assert !r_ok.stderr_truncated
+    assert r_ok.stdout == "small\n"
+}
+
+test "security vfs limits max_file_size max_vfs_bytes max_file_count" {
+    // max_file_size via redirection
+    let r_fsize = run(RunRequest {
+        script: "printf '0123456789012345678901234567890123456789' > big.txt"
+        limits: SandboxLimits { max_file_size: 20 }
+    })
+    assert r_fsize.exit_code == 1
+    assert r_fsize.stderr.contains("file size limit")
+    assert r_fsize.changes.is_empty()
+
+    // max_vfs_bytes across multiple files
+    let r_total = run(RunRequest {
+        script: "printf '12345678901234567890' > f1.txt && printf '12345678901234567890' > f2.txt && printf '12345678901234567890' > f3.txt"
+        limits: SandboxLimits { max_file_size: 100, max_vfs_bytes: 45 }
+    })
+    assert r_total.exit_code == 1
+    assert r_total.stderr.contains("VFS total size limit")
+    assert r_total.changes.len() == 2
+
+    // max_file_count via redirection and touch
+    let r_cnt = run(RunRequest {
+        script: "touch a.txt b.txt && touch c.txt"
+        limits: SandboxLimits { max_file_count: 2 }
+    })
+    assert r_cnt.exit_code == 1
+    assert r_cnt.stderr.contains("file count limit")
+    assert r_cnt.changes.len() == 2
+
+    // tee enforces max_file_size
+    let r_tee = run(RunRequest {
+        script: "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' | tee out.txt > /dev/null"
+        limits: SandboxLimits { max_file_size: 10 }
+    })
+    assert r_tee.exit_code == 1
+    assert r_tee.stderr.contains("file size limit")
+
+    // cp enforces max_vfs_bytes
+    let r_cp = run(RunRequest {
+        script: "cp seed.txt copy.txt"
+        files: [FileEntry { path: "seed.txt", content: "12345678901234567890" }]
+        limits: SandboxLimits { max_vfs_bytes: 30 }
+    })
+    assert r_cp.exit_code == 1
+    assert r_cp.stderr.contains("VFS total size limit")
+}
+
+test "security guardfs read_only_paths and read_only_prefixes" {
+    let pol = GuardPolicy {
+        read_only_paths: ["/work/secret.txt"]
+        read_only_prefixes: ["/work/ro", "/etc"]
+    }
+
+    // Direct helper checks including traversal normalization & prefix boundary
+    assert check_vfs_write_allowed(pol, "/work/secret.txt").is_err()
+    assert check_vfs_write_allowed(pol, "/work/sub/../secret.txt").is_err()
+    assert check_vfs_write_allowed(pol, "/work/ro/cfg.json").is_err()
+    assert check_vfs_write_allowed(pol, "/work/ro").is_err()
+    assert check_vfs_write_allowed(pol, "/etc/passwd").is_err()
+    assert check_vfs_write_allowed(pol, "/work/ro2/allowed.txt").is_ok()
+    assert check_vfs_remove_allowed(pol, "/work", true).is_err()
+
+    // Reading read-only files is allowed; mutating them via redir/rm/mv/cp/tee/sed/touch/mkdir is blocked
+    let r = run(RunRequest {
+        script: "cat secret.txt; echo hack > secret.txt; echo r1=$$?; echo hack >> sub/../secret.txt; echo r2=$$?; rm secret.txt; echo r3=$$?; mv secret.txt moved.txt; echo r4=$$?; cp writable.txt secret.txt; echo r5=$$?; echo x | tee ro/new.txt > /dev/null; echo r6=$$?; touch ro/t.txt; echo r7=$$?; mkdir ro/dir; echo r8=$$?; sed -i 's/top/bad/' secret.txt; echo r9=$$?; rm -rf /work/ro; echo r10=$$?; echo ok > ro2/ok.txt; cat ro2/ok.txt; cat secret.txt"
+        files: [
+            FileEntry { path: "secret.txt", content: "top-secret\n" }
+            FileEntry { path: "writable.txt", content: "hello\n" }
+            FileEntry { path: "ro/locked.txt", content: "locked\n" }
+            FileEntry { path: "sub/placeholder.txt", content: "p\n" }
+            FileEntry { path: "ro2/init.txt", content: "i\n" }
+        ]
+        policy: pol
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "top-secret\nr1=1\nr2=1\nr3=1\nr4=1\nr5=1\nr6=1\nr7=1\nr8=1\nr9=1\nr10=1\nok\ntop-secret\n"
+    assert r.stderr.contains("Read-only file system")
+    // Only ro2/ok.txt should be in changes
+    assert r.changes.len() == 1
+    assert r.changes[0].path == "ro2/ok.txt"
+}
+
+test "security command allowlist denylist and custom deny hints" {
+    // Denylist with per-command hint + default hint
+    let r_deny = run(RunRequest {
+        script: "echo allowed; rm a.txt; echo rc_rm=$$?; mv a.txt b.txt; echo rc_mv=$$?"
+        files: [FileEntry { path: "a.txt", content: "keep\n" }]
+        policy: GuardPolicy {
+            deny_commands: ["rm", "mv"]
+            deny_hints: [DenyHint { command: "rm", hint: "use archive instead of rm" }]
+            default_deny_hint: "operation disabled in read-only sandbox"
+        }
+    })
+    assert r_deny.exit_code == 0
+    assert r_deny.stdout == "allowed\nrc_rm=126\nrc_mv=126\n"
+    assert r_deny.stderr.contains("use archive instead of rm")
+    assert r_deny.stderr.contains("operation disabled in read-only sandbox")
+    assert r_deny.changes.is_empty()
+
+    // Allowlist blocks unlisted commands + deny overrides allow
+    let r_allow = run(RunRequest {
+        script: "echo hi; touch nope.txt; echo rc_touch=$$?; cat a.txt; echo rc_cat=$$?"
+        files: [FileEntry { path: "a.txt", content: "data\n" }]
+        policy: GuardPolicy {
+            allow_commands: ["echo", "cat"]
+            deny_commands: ["cat"]
+            default_deny_hint: "only echo is permitted"
+        }
+    })
+    assert r_allow.exit_code == 0
+    assert r_allow.stdout == "hi\nrc_touch=126\nrc_cat=126\n"
+    assert r_allow.stderr.contains("only echo is permitted")
+    assert r_allow.changes.is_empty()
+}
+
+test "security json roundtrip with limits policy virtual_epoch" {
+    let raw = run_json("{\"script\":\"echo ok; rm x\",\"limits\":{\"max_steps\":5000,\"max_output_bytes\":128},\"policy\":{\"deny_commands\":[\"rm\"],\"deny_hints\":[{\"command\":\"rm\",\"hint\":\"no deletions\"}]},\"virtual_epoch\":1700001234}")
+    let resp = std.json.decode<RunResponse>(raw)?
+    assert resp.exit_code == 126
+    assert resp.stdout == "ok\n"
+    assert resp.stderr.contains("no deletions")
+    assert !resp.stdout_truncated
+    assert !resp.stderr_truncated
+}
+
+test "security hashdos many keys stress test on secure map" {
+    // 1. Direct SecureMap stress test with 2000 adversarial-like keys
+    let key = derive_sip_key("/work", 1700000000)
+    let sm = std.SecureMap.with_key<str, str>(key)
+    for i in 0..2000 {
+        let k = "key_${std.text.show(i)}"
+        let v = "val_${std.text.show(i)}"
+        sm.insert(k, v)
+    }
+    assert sm.len() == 2000
+    assert sm.get_cloned("key_0") == .Some("val_0")
+    assert sm.get_cloned("key_1999") == .Some("val_1999")
+
+    // 2. Shell variables + associative array stress test via interpreter
+    let script = "declare -A map\nfor ((i=0; i<300; i++)); do eval \"v_$$i=$$i\"; map[k_$$i]=\"val_$$i\"; done\necho \"$$v_0|$$v_299|$${map[k_0]}|$${map[k_299]}|$${#map[@]}\""
+    let r = run(RunRequest {
+        script
+        limits: SandboxLimits { max_steps: 200000 }
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "0|299|val_0|val_299|300\n"
+}
+
+// =========================================================================
+// Pillar 2 Shell Language Additions: declare -A & getopts
+// =========================================================================
+
+test "associative arrays declare -A full operations" {
+    let r = run(RunRequest {
+        script: "declare -A m=([a]=1 [b]=\"two\")\nm[key]=val\nm[\"k 1\"]=v\nm[a]+=0\necho \"$${m[a]}|$${m[b]}|$${m[key]}|$${m[\"k 1\"]}|$${#m[@]}\"\necho \"keys=$${!m[@]}\"\necho \"vals=$${m[@]}\"\nIFS=,\necho \"star=$${m[*]}\""
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "10|two|val|v|4\nkeys=a b k 1 key\nvals=10 two v val\nstar=10,two,v,val\n"
+
+    // unset, -v checks, parameter ops, and arithmetic on assoc arrays
+    let r2 = run(RunRequest {
+        script: "declare -A cfg=([host]=localhost [port]=8080 [\"user name\"]=alice)\n[[ -v cfg[host] ]] && echo h_yes\n[[ -v cfg[\"user name\"] ]] && echo u_yes\n[[ -v cfg[missing] ]] || echo m_no\n[[ -v cfg[@] ]] && echo any_yes\nunset 'cfg[port]'\n[[ -v cfg[port] ]] || echo p_gone\necho \"$${#cfg[@]}|$${cfg[port]:-9090}|$${cfg[host]^^}\"\n(( cfg[hits] = 5 ))\n(( cfg[hits]++ ))\necho \"hits=$${cfg[hits]}\""
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "h_yes\nu_yes\nm_no\nany_yes\np_gone\n2|9090|LOCALHOST\nhits=6\n"
+
+    // local -A scoping inside functions
+    let r3 = run(RunRequest {
+        script: "declare -A g=([x]=outer)\nfn() { local -A g=([x]=inner [y]=local); echo \"in:$${g[x]}:$${g[y]}:$${#g[@]}\"; }\nfn\necho \"out:$${g[x]}:$${g[y]:-none}:$${#g[@]}\""
+    })
+    assert r3.exit_code == 0
+    assert r3.stdout == "in:inner:local:2\nout:outer:none:1\n"
+}
+
+test "getopts gnu bash parity" {
+    // Combined flags, option args (separate & attached), -- terminator, shift
+    let r1 = run(RunRequest {
+        script: "set -- -ab -f val -gattached -- -c rest\nwhile getopts ':abf:g:' opt; do\n  echo \"$$opt:$${OPTARG:-_}:$$OPTIND\"\ndone\nshift $$((OPTIND - 1))\necho \"rem=$$*\""
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "a:_:1\nb:_:2\nf:val:4\ng:attached:5\nrem=-c rest\n"
+
+    // Silent mode (:optstring) for unknown option & missing argument
+    let r2 = run(RunRequest {
+        script: "while getopts ':a:b' opt -x -a; do\n  echo \"$$opt:$${OPTARG:-_}:$$OPTIND\"\ndone"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "?:x:2\n::a:3\n"
+    assert r2.stderr == ""
+
+    // Non-silent mode prints diagnostics to stderr and unsets OPTARG
+    let r3 = run(RunRequest {
+        script: "while getopts 'a:b' opt -x -a; do\n  echo \"$$opt:$${OPTARG-<unset>}:$$OPTIND\"\ndone"
+    })
+    assert r3.exit_code == 0
+    assert r3.stdout == "?:<unset>:2\n?:<unset>:3\n"
+    assert r3.stderr.contains("illegal option -- x")
+    assert r3.stderr.contains("option requires an argument -- a")
+
+    // OPTERR=0 suppresses stderr in non-silent mode
+    let r4 = run(RunRequest {
+        script: "OPTERR=0\nwhile getopts 'ab' opt -z; do echo \"$$opt\"; done"
+    })
+    assert r4.exit_code == 0
+    assert r4.stdout == "?\n"
+    assert r4.stderr == ""
+
+    // OPTIND reset & local OPTIND inside function + single '-' stops parsing
+    let r5 = run(RunRequest {
+        script: "parse() { local OPTIND=1 opt; while getopts ':v' opt \"$$@\"; do echo \"fn:$$opt\"; done; echo \"idx=$$OPTIND\"; }\nparse -v - tail\nparse -v"
+    })
+    assert r5.exit_code == 0
+    assert r5.stdout == "fn:v\nidx=2\nfn:v\nidx=2\n"
+}

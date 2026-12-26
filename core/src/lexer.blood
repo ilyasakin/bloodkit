@@ -1345,7 +1345,7 @@ priv fn subscript_is_at_or_star(sub: Option<Word>) -> bool {
         return false
     }
     match w.parts[0] {
-        WordPart.Literal { text, .. } => text == "@" || text == "*"
+        WordPart.Literal { text, quoted } => !quoted && (text == "@" || text == "*")
         _ => false
     }
 }

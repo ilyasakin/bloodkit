@@ -1,0 +1,556 @@
+namespace bloodkit
+
+@derive(Copy, std.Json)
+pub struct SandboxLimits {
+    max_steps: u64 = 100000
+    max_output_bytes: u64 = 1048576
+    max_vfs_bytes: u64 = 16777216
+    max_file_size: u64 = 4194304
+    max_file_count: u64 = 4096
+    max_call_depth: u64 = 64
+    max_regex_steps: u64 = 50000
+    max_loop_iters: u64 = 50000
+}
+
+@derive(std.Json)
+pub struct DenyHint {
+    command: str
+    hint: str
+}
+
+@derive(std.Json)
+pub struct GuardPolicy {
+    read_only_paths: Vec<str> = []
+    read_only_prefixes: Vec<str> = []
+    allow_commands: Vec<str> = []
+    deny_commands: Vec<str> = []
+    deny_hints: Vec<DenyHint> = []
+    default_deny_hint: str = ""
+}
+
+pub fn SandboxLimits.effective_max_steps(lim: SandboxLimits) -> u64 {
+    if lim.max_steps == 0 { 100000 } else { lim.max_steps }
+}
+
+pub fn SandboxLimits.effective_max_output_bytes(lim: SandboxLimits) -> u64 {
+    if lim.max_output_bytes == 0 { 1048576 } else { lim.max_output_bytes }
+}
+
+pub fn SandboxLimits.effective_max_vfs_bytes(lim: SandboxLimits) -> u64 {
+    if lim.max_vfs_bytes == 0 { 16777216 } else { lim.max_vfs_bytes }
+}
+
+pub fn SandboxLimits.effective_max_file_size(lim: SandboxLimits) -> u64 {
+    if lim.max_file_size == 0 { 4194304 } else { lim.max_file_size }
+}
+
+pub fn SandboxLimits.effective_max_file_count(lim: SandboxLimits) -> u64 {
+    if lim.max_file_count == 0 { 4096 } else { lim.max_file_count }
+}
+
+pub fn SandboxLimits.effective_max_call_depth(lim: SandboxLimits) -> u64 {
+    if lim.max_call_depth == 0 { 64 } else { lim.max_call_depth }
+}
+
+pub fn SandboxLimits.effective_max_regex_steps(lim: SandboxLimits) -> u64 {
+    if lim.max_regex_steps == 0 { 50000 } else { lim.max_regex_steps }
+}
+
+pub fn SandboxLimits.effective_max_loop_iters(lim: SandboxLimits) -> u64 {
+    if lim.max_loop_iters == 0 { 50000 } else { lim.max_loop_iters }
+}
+
+pub fn derive_sip_key(cwd: str, virtual_epoch: i64) -> std.crypto.SipKey {
+    // Pure deterministic 128-bit SipHash key (zero host syscalls, Native === Wasm,
+    // resists unseeded hash collision tables).
+    let base = std.crypto.SipKey.from_bytes([
+        0x42, 0x6c, 0x6f, 0x6f, 0x64, 0x4b, 0x69, 0x74,
+        0x53, 0x65, 0x63, 0x75, 0x72, 0x65, 0x56, 0x31
+    ])
+    let seed_buf = std.bytes.Bytes.new()
+    seed_buf.push_str(cwd)
+    seed_buf.push_byte(0x1f)
+    seed_buf.push_i64(virtual_epoch)
+    let h0 = base.hash24(seed_buf.view_of())
+    seed_buf.push_byte(0x2a)
+    let h1 = base.hash24(seed_buf.view_of())
+    let raw: [u8; 16] = [
+        (h0 & 255).to_u8(),
+        ((h0 >> 8) & 255).to_u8(),
+        ((h0 >> 16) & 255).to_u8(),
+        ((h0 >> 24) & 255).to_u8(),
+        ((h0 >> 32) & 255).to_u8(),
+        ((h0 >> 40) & 255).to_u8(),
+        ((h0 >> 48) & 255).to_u8(),
+        ((h0 >> 56) & 255).to_u8(),
+        (h1 & 255).to_u8(),
+        ((h1 >> 8) & 255).to_u8(),
+        ((h1 >> 16) & 255).to_u8(),
+        ((h1 >> 24) & 255).to_u8(),
+        ((h1 >> 32) & 255).to_u8(),
+        ((h1 >> 40) & 255).to_u8(),
+        ((h1 >> 48) & 255).to_u8(),
+        ((h1 >> 56) & 255).to_u8()
+    ]
+    std.crypto.SipKey.from_bytes(raw)
+}
+
+pub fn format_command_deny_error(policy: GuardPolicy, cmd_name: str) -> str {
+    for dh in policy.deny_hints {
+        if dh.command == cmd_name && !dh.hint.is_empty() {
+            return "bloodkit: $cmd_name: command denied by policy (${dh.hint})\n"
+        }
+    }
+    if !policy.default_deny_hint.is_empty() {
+        return "bloodkit: $cmd_name: command denied by policy (${policy.default_deny_hint})\n"
+    }
+    "bloodkit: $cmd_name: command denied by policy\n"
+}
+
+pub fn check_command_allowed(policy: GuardPolicy, cmd_name: str) -> Result<(), str> {
+    for denied in policy.deny_commands {
+        if denied == cmd_name {
+            return .Err(format_command_deny_error(policy, cmd_name))
+        }
+    }
+    if !policy.allow_commands.is_empty() {
+        let allowed = for ok_cmd in policy.allow_commands {
+            if ok_cmd == cmd_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if !allowed {
+            return .Err(format_command_deny_error(policy, cmd_name))
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_vfs_write_allowed(policy: GuardPolicy, abs_path: str) -> Result<(), str> {
+    if policy.read_only_paths.is_empty() && policy.read_only_prefixes.is_empty() {
+        return .Ok(())
+    }
+    let norm = normalize_path("/", abs_path)
+    for ro in policy.read_only_paths {
+        let ro_norm = normalize_path("/", ro)
+        if norm == ro_norm {
+            return .Err("bloodkit: $norm: Read-only file system (blocked by GuardPolicy)\n")
+        }
+    }
+    for pref in policy.read_only_prefixes {
+        let pref_norm = normalize_path("/", pref)
+        if pref_norm == "/" {
+            return .Err("bloodkit: $norm: Read-only file system (blocked by GuardPolicy)\n")
+        }
+        if norm == pref_norm || norm.starts_with("${pref_norm}/") {
+            return .Err("bloodkit: $norm: Read-only file system (blocked by GuardPolicy)\n")
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_vfs_remove_allowed(policy: GuardPolicy, abs_path: str, recursive: bool) -> Result<(), str> {
+    check_vfs_write_allowed(policy, abs_path)?
+    if !recursive || (policy.read_only_paths.is_empty() && policy.read_only_prefixes.is_empty()) {
+        return .Ok(())
+    }
+    let norm = normalize_path("/", abs_path)
+    let dir_prefix = if norm == "/" { "/" } else { "${norm}/" }
+    for ro in policy.read_only_paths {
+        let ro_norm = normalize_path("/", ro)
+        if ro_norm == norm || ro_norm.starts_with(dir_prefix) {
+            return .Err("bloodkit: $norm: Read-only file system (contains protected path $ro_norm)\n")
+        }
+    }
+    for pref in policy.read_only_prefixes {
+        let pref_norm = normalize_path("/", pref)
+        if pref_norm == norm || pref_norm.starts_with(dir_prefix) {
+            return .Err("bloodkit: $norm: Read-only file system (contains protected prefix $pref_norm)\n")
+        }
+    }
+    .Ok(())
+}
+
+pub fn vfs_total_bytes(v: Vfs) -> u64 {
+    let total: u64 = 0
+    for k in v.files.keys_view() {
+        total += v.file_size(k) ?? 0
+    }
+    total
+}
+
+pub fn check_vfs_write_limits(
+    v: Vfs,
+    limits: SandboxLimits,
+    abs_path: str,
+    new_size: u64
+) -> Result<(), str> {
+    let max_file = limits.effective_max_file_size()
+    if new_size > max_file {
+        return .Err("bloodkit: $abs_path: file size limit exceeded ($new_size > $max_file bytes)\n")
+    }
+    let existing_size = v.file_size(abs_path) ?? 0
+    let is_new_file = !v.is_file(abs_path)
+    let max_count = limits.effective_max_file_count()
+    if is_new_file && v.files.len() >= max_count {
+        return .Err("bloodkit: $abs_path: file count limit exceeded (max $max_count files)\n")
+    }
+    let max_total = limits.effective_max_vfs_bytes()
+    let cur_total = vfs_total_bytes(v)
+    let projected = if cur_total >= existing_size {
+        (cur_total - existing_size) + new_size
+    } else {
+        new_size
+    }
+    if projected > max_total {
+        return .Err("bloodkit: $abs_path: VFS total size limit exceeded ($projected > $max_total bytes)\n")
+    }
+    .Ok(())
+}
+
+pub fn push_bounded_str(mut dst: str, chunk: str, max_bytes: u64, mut truncated: bool) -> () {
+    if chunk.is_empty() {
+        return
+    }
+    if dst.len() >= max_bytes {
+        truncated = true
+        return
+    }
+    let avail = max_bytes - dst.len()
+    if chunk.len() <= avail {
+        dst.push(chunk)
+    } else {
+        let cut = chunk.floor_char_boundary(avail)
+        dst.push(slice_str(chunk, 0, cut))
+        truncated = true
+    }
+}
+
+pub fn truncate_str_bounded(s: str, max_bytes: u64, mut truncated: bool) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    truncated = true
+    let cut = s.floor_char_boundary(max_bytes)
+    slice_str(s, 0, cut)
+}
+
+pub fn check_mutating_builtin_guard(
+    v: Vfs,
+    cwd: str,
+    policy: GuardPolicy,
+    limits: SandboxLimits,
+    cmd_name: str,
+    args: Vec<str>,
+    stdin_len: u64
+) -> Result<(), str> {
+    if cmd_name == "rm" {
+        let recursive = false
+        let end_opts = false
+        let paths: Vec<str> = []
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+                if a == "--recursive" {
+                    recursive = true
+                } else if !a.starts_with("--") {
+                    for j in 1..a.len() {
+                        let c = a.byte(j)
+                        if c == 'r' || c == 'R' { recursive = true }
+                    }
+                }
+                continue
+            }
+            paths.push(a.clone())
+        }
+        for p in paths {
+            let abs = v.resolve(cwd, p)
+            check_vfs_remove_allowed(policy, abs, recursive)?
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "rmdir" {
+        let end_opts = false
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' { continue }
+            let abs = v.resolve(cwd, a)
+            check_vfs_remove_allowed(policy, abs, false)?
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "mkdir" {
+        let end_opts = false
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' { continue }
+            let abs = v.resolve(cwd, a)
+            check_vfs_write_allowed(policy, abs)?
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "touch" {
+        let end_opts = false
+        let i: u64 = 0
+        let new_count: u64 = 0
+        let max_count = limits.effective_max_file_count()
+        while i < args.len() {
+            let a = args[i]
+            if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+                if (a == "-d" || a == "-r" || a == "-t") && i + 1 < args.len() {
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            let abs = v.resolve(cwd, a)
+            check_vfs_write_allowed(policy, abs)?
+            if !v.is_file(abs) {
+                if v.files.len() + new_count >= max_count {
+                    return .Err("bloodkit: $abs: file count limit exceeded (max $max_count files)\n")
+                }
+                new_count += 1
+            }
+            i += 1
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "cp" || cmd_name == "mv" {
+        let is_mv = cmd_name == "mv"
+        let end_opts = false
+        let operands: Vec<str> = []
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' { continue }
+            operands.push(a.clone())
+        }
+        if operands.len() < 2 {
+            return .Ok(())
+        }
+        let dst_raw = operands[operands.len() - 1]
+        let dst_abs = v.resolve(cwd, dst_raw)
+        let dst_is_dir = v.is_dir(dst_abs)
+        check_vfs_write_allowed(policy, dst_abs)?
+        let extra_bytes: u64 = 0
+        let extra_files: u64 = 0
+        let cur_total = vfs_total_bytes(v)
+        let max_total = limits.effective_max_vfs_bytes()
+        let max_file = limits.effective_max_file_size()
+        let max_count = limits.effective_max_file_count()
+        for idx in 0..(operands.len() - 1) {
+            let src_abs = v.resolve(cwd, operands[idx])
+            if is_mv {
+                check_vfs_remove_allowed(policy, src_abs, v.is_dir(src_abs))?
+            }
+            if dst_is_dir {
+                let b = base_name(src_abs)
+                let target_abs = if dst_abs == "/" { "/$b" } else { "$dst_abs/$b" }
+                check_vfs_write_allowed(policy, target_abs)?
+                if !is_mv && v.is_file(src_abs) {
+                    let sz = v.file_size(src_abs) ?? 0
+                    if sz > max_file {
+                        return .Err("bloodkit: $target_abs: file size limit exceeded ($sz > $max_file bytes)\n")
+                    }
+                    let existing_sz = v.file_size(target_abs) ?? 0
+                    if !v.is_file(target_abs) {
+                        if v.files.len() + extra_files >= max_count {
+                            return .Err("bloodkit: $target_abs: file count limit exceeded (max $max_count files)\n")
+                        }
+                        extra_files += 1
+                    }
+                    let delta = if sz > existing_sz { sz - existing_sz } else { 0 }
+                    if cur_total + extra_bytes + delta > max_total {
+                        return .Err("bloodkit: $target_abs: VFS total size limit exceeded\n")
+                    }
+                    extra_bytes += delta
+                }
+            } else {
+                if !is_mv && v.is_file(src_abs) {
+                    let sz = v.file_size(src_abs) ?? 0
+                    if sz > max_file {
+                        return .Err("bloodkit: $dst_abs: file size limit exceeded ($sz > $max_file bytes)\n")
+                    }
+                    let existing_sz = v.file_size(dst_abs) ?? 0
+                    if !v.is_file(dst_abs) {
+                        if v.files.len() + extra_files >= max_count {
+                            return .Err("bloodkit: $dst_abs: file count limit exceeded (max $max_count files)\n")
+                        }
+                        extra_files += 1
+                    }
+                    let delta = if sz > existing_sz { sz - existing_sz } else { 0 }
+                    if cur_total + extra_bytes + delta > max_total {
+                        return .Err("bloodkit: $dst_abs: VFS total size limit exceeded\n")
+                    }
+                    extra_bytes += delta
+                }
+            }
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "tee" {
+        let append = false
+        let end_opts = false
+        let files: Vec<str> = []
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+                if a == "-a" || a == "--append" { append = true }
+                continue
+            }
+            files.push(a.clone())
+        }
+        let cur_total = vfs_total_bytes(v)
+        let extra_bytes: u64 = 0
+        let extra_files: u64 = 0
+        let max_total = limits.effective_max_vfs_bytes()
+        let max_file = limits.effective_max_file_size()
+        let max_count = limits.effective_max_file_count()
+        for f in files {
+            if f == "-" { continue }
+            let abs = v.resolve(cwd, f)
+            check_vfs_write_allowed(policy, abs)?
+            let existing = v.file_size(abs) ?? 0
+            let next_sz = if append { existing + stdin_len } else { stdin_len }
+            if next_sz > max_file {
+                return .Err("bloodkit: $abs: file size limit exceeded ($next_sz > $max_file bytes)\n")
+            }
+            if !v.is_file(abs) {
+                if v.files.len() + extra_files >= max_count {
+                    return .Err("bloodkit: $abs: file count limit exceeded (max $max_count files)\n")
+                }
+                extra_files += 1
+            }
+            let delta = if next_sz > existing { next_sz - existing } else { 0 }
+            if cur_total + extra_bytes + delta > max_total {
+                return .Err("bloodkit: $abs: VFS total size limit exceeded\n")
+            }
+            extra_bytes += delta
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "sed" {
+        let in_place = false
+        let has_script_flag = false
+        let end_opts = false
+        let i: u64 = 0
+        let positionals: Vec<str> = []
+        while i < args.len() {
+            let a = args[i]
+            if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+                if a == "-i" || a.starts_with("-i") || a == "--in-place" || a.starts_with("--in-place=") {
+                    in_place = true
+                    i += 1
+                    continue
+                }
+                if (a == "-e" || a == "-f") && i + 1 < args.len() {
+                    has_script_flag = true
+                    i += 2
+                    continue
+                }
+                if a.starts_with("-e") || a.starts_with("-f") {
+                    has_script_flag = true
+                }
+                i += 1
+                continue
+            }
+            positionals.push(a.clone())
+            i += 1
+        }
+        if in_place {
+            let start_idx: u64 = if has_script_flag { 0 } else { 1 }
+            if start_idx < positionals.len() {
+                for j in start_idx..positionals.len() {
+                    let abs = v.resolve(cwd, positionals[j])
+                    check_vfs_write_allowed(policy, abs)?
+                }
+            }
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "ln" {
+        let end_opts = false
+        let operands: Vec<str> = []
+        for a in args {
+            if !end_opts && a == "--" { end_opts = true; continue }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' { continue }
+            operands.push(a.clone())
+        }
+        if operands.len() >= 2 {
+            let dst_abs = v.resolve(cwd, operands[operands.len() - 1])
+            check_vfs_write_allowed(policy, dst_abs)?
+        } else if operands.len() == 1 {
+            let b = base_name(v.resolve(cwd, operands[0]))
+            let dst_abs = v.resolve(cwd, b)
+            check_vfs_write_allowed(policy, dst_abs)?
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "patch" {
+        let end_opts = false
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+            if !end_opts && a == "-o" && i + 1 < args.len() {
+                let abs = v.resolve(cwd, args[i + 1])
+                check_vfs_write_allowed(policy, abs)?
+                i += 2
+                continue
+            }
+            if !end_opts && (a == "-p" || a == "-i") && i + 1 < args.len() {
+                i += 2
+                continue
+            }
+            if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+                i += 1
+                continue
+            }
+            let abs = v.resolve(cwd, a)
+            check_vfs_write_allowed(policy, abs)?
+            i += 1
+        }
+        return .Ok(())
+    }
+
+    if cmd_name == "find" {
+        let has_delete = false
+        let roots: Vec<str> = []
+        let in_expr = false
+        for a in args {
+            if a == "-delete" { has_delete = true }
+            if !in_expr {
+                if a.starts_with("-") || a == "!" || a == "(" || a == ")" {
+                    in_expr = true
+                } else {
+                    roots.push(a.clone())
+                }
+            }
+        }
+        if has_delete {
+            if roots.is_empty() {
+                check_vfs_remove_allowed(policy, cwd, true)?
+            } else {
+                for r in roots {
+                    let abs = v.resolve(cwd, r)
+                    check_vfs_remove_allowed(policy, abs, true)?
+                }
+            }
+        }
+        return .Ok(())
+    }
+
+    .Ok(())
+}
