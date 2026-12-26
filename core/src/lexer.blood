@@ -1,10 +1,39 @@
 namespace bloodkit
 
+pub enum ParamOp {
+    Plain
+    Len
+    DefaultUnsetOrEmpty { word: Word }
+    DefaultUnset { word: Word }
+    AssignUnsetOrEmpty { word: Word }
+    AssignUnset { word: Word }
+    AltSetNonEmpty { word: Word }
+    AltSet { word: Word }
+    ErrUnsetOrEmpty { word: Word }
+    ErrUnset { word: Word }
+    TrimPrefixShort { pat: Word }
+    TrimPrefixLong { pat: Word }
+    TrimSuffixShort { pat: Word }
+    TrimSuffixLong { pat: Word }
+    ReplaceFirst { pat: Word, rep: Word }
+    ReplaceAll { pat: Word, rep: Word }
+    ReplacePrefix { pat: Word, rep: Word }
+    ReplaceSuffix { pat: Word, rep: Word }
+    Substring { offset: str, length: Option<str> }
+    UpperFirst { pat: Word }
+    UpperAll { pat: Word }
+    LowerFirst { pat: Word }
+    LowerAll { pat: Word }
+    ArrayKeys
+    Indirect
+}
+
 pub enum WordPart {
     Literal { text: str, quoted: bool }
-    Var { name: str, quoted: bool }
-    VarDefault { name: str, fallback: str, quoted: bool }
-    LastStatus { quoted: bool }
+    Param { name: str, subscript: Option<Word>, op: ParamOp, quoted: bool }
+    CmdSub { script: str, quoted: bool }
+    Arith { expr: str, quoted: bool }
+    Tilde { user: str }
 }
 
 pub struct Word {
@@ -12,18 +41,31 @@ pub struct Word {
 }
 
 pub enum Token {
-    Word { word: Word }
+    Word { word: Word, adjacent_lparen: bool }
     Pipe
+    PipeAmp
     AndIf
     OrIf
     Semi
+    DoubleSemi
+    SemiAmp
+    DoubleSemiAmp
     Newline
+    LParen
+    RParen
+    ArithCmd { expr: str }
     RedirOut
     RedirAppend
     RedirIn
     RedirErrOut
     RedirErrAppend
+    RedirBothOut
+    RedirBothAppend
     RedirErrToOut
+    RedirOutToErr
+    RedirNop
+    HereDoc { body: str, quoted: bool, strip_tabs: bool }
+    HereString
     Eof
 }
 
@@ -31,17 +73,32 @@ pub struct LexError {
     message: str
 }
 
+struct PendingHereDoc {
+    token_idx: u64
+    delim: str
+    quoted: bool
+    strip_tabs: bool
+}
+
 pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
     let tokens: Vec<Token> = []
+    let pending: Vec<PendingHereDoc> = []
     let n = src.len()
     let i: u64 = 0
+    let dbl_bracket_depth: u64 = 0
+    let expect_regex = false
+
     while i < n {
         let ch = src.byte(i)
         if ch == ' ' || ch == '\t' || ch == '\r' {
             i += 1
             continue
         }
-        if ch == '#' {
+        if ch == '\\' && i + 1 < n && src.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if ch == '#' && !expect_regex {
             while i < n && src.byte(i) != '\n' {
                 i += 1
             }
@@ -50,16 +107,42 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
         if ch == '\n' {
             tokens.push(Token.Newline)
             i += 1
+            if !pending.is_empty() {
+                i = consume_pending_heredocs(src, i, mut pending, mut tokens)
+            }
             continue
         }
+
+        if expect_regex {
+            let (word, next_i) = lex_regex_word(src, i)?
+            expect_regex = false
+            tokens.push(Token.Word { word, adjacent_lparen: false })
+            i = next_i
+            continue
+        }
+
         if ch == ';' {
-            tokens.push(Token.Semi)
-            i += 1
+            if i + 2 < n && src.byte(i + 1) == ';' && src.byte(i + 2) == '&' {
+                tokens.push(Token.DoubleSemiAmp)
+                i += 3
+            } else if i + 1 < n && src.byte(i + 1) == ';' {
+                tokens.push(Token.DoubleSemi)
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '&' {
+                tokens.push(Token.SemiAmp)
+                i += 2
+            } else {
+                tokens.push(Token.Semi)
+                i += 1
+            }
             continue
         }
         if ch == '|' {
             if i + 1 < n && src.byte(i + 1) == '|' {
                 tokens.push(Token.OrIf)
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '&' {
+                tokens.push(Token.PipeAmp)
                 i += 2
             } else {
                 tokens.push(Token.Pipe)
@@ -73,11 +156,116 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
                 i += 2
                 continue
             }
+            if i + 2 < n && src.byte(i + 1) == '>' && src.byte(i + 2) == '>' {
+                tokens.push(Token.RedirBothAppend)
+                i += 3
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                tokens.push(Token.RedirBothOut)
+                i += 2
+                continue
+            }
             fail LexError { message: "unexpected '&'" }
         }
+        if ch == '(' {
+            if i + 1 < n && src.byte(i + 1) == '(' {
+                if try_scan_dbl_paren(src, i) is .Some((expr, end_i)) {
+                    tokens.push(Token.ArithCmd { expr })
+                    i = end_i
+                    continue
+                }
+            }
+            tokens.push(Token.LParen)
+            i += 1
+            continue
+        }
+        if ch == ')' {
+            tokens.push(Token.RParen)
+            i += 1
+            continue
+        }
+
+        // Redirections with optional fd prefix 0, 1, 2
+        if (ch == '0' || ch == '1' || ch == '2') && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if ch == '2' && nxt == '>' {
+                if i + 3 < n && src.byte(i + 2) == '&' && src.byte(i + 3) == '1' {
+                    tokens.push(Token.RedirErrToOut)
+                    i += 4
+                    continue
+                }
+                if i + 3 < n && src.byte(i + 2) == '&' && src.byte(i + 3) == '2' {
+                    tokens.push(Token.RedirNop)
+                    i += 4
+                    continue
+                }
+                if i + 2 < n && src.byte(i + 2) == '>' {
+                    tokens.push(Token.RedirErrAppend)
+                    i += 3
+                    continue
+                }
+                if i + 2 < n && src.byte(i + 2) == '|' {
+                    tokens.push(Token.RedirErrOut)
+                    i += 3
+                    continue
+                }
+                tokens.push(Token.RedirErrOut)
+                i += 2
+                continue
+            }
+            if ch == '1' && nxt == '>' {
+                if i + 3 < n && src.byte(i + 2) == '&' && src.byte(i + 3) == '2' {
+                    tokens.push(Token.RedirOutToErr)
+                    i += 4
+                    continue
+                }
+                if i + 3 < n && src.byte(i + 2) == '&' && src.byte(i + 3) == '1' {
+                    tokens.push(Token.RedirNop)
+                    i += 4
+                    continue
+                }
+                if i + 2 < n && src.byte(i + 2) == '>' {
+                    tokens.push(Token.RedirAppend)
+                    i += 3
+                    continue
+                }
+                if i + 2 < n && src.byte(i + 2) == '|' {
+                    tokens.push(Token.RedirOut)
+                    i += 3
+                    continue
+                }
+                tokens.push(Token.RedirOut)
+                i += 2
+                continue
+            }
+            if ch == '0' && nxt == '<' {
+                if i + 2 < n && src.byte(i + 2) == '<' {
+                    // fall through to let 0 be handled or advance past 0
+                    i += 1
+                    continue
+                }
+                tokens.push(Token.RedirIn)
+                i += 2
+                continue
+            }
+        }
+
         if ch == '>' {
-            if i + 1 < n && src.byte(i + 1) == '>' {
+            if i + 2 < n && src.byte(i + 1) == '&' && src.byte(i + 2) == '2' {
+                tokens.push(Token.RedirOutToErr)
+                i += 3
+            } else if i + 2 < n && src.byte(i + 1) == '&' && src.byte(i + 2) == '1' {
+                tokens.push(Token.RedirNop)
+                i += 3
+            } else if i + 1 < n && src.byte(i + 1) == '&' {
+                tokens.push(Token.RedirBothOut)
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '>' {
                 tokens.push(Token.RedirAppend)
+                i += 2
+            } else if i + 1 < n && src.byte(i + 1) == '|' {
+                tokens.push(Token.RedirOut)
                 i += 2
             } else {
                 tokens.push(Token.RedirOut)
@@ -86,130 +274,792 @@ pub fn tokenize(src: str) -> Vec<Token> fails { LexError } {
             continue
         }
         if ch == '<' {
+            if i + 2 < n && src.byte(i + 1) == '<' && src.byte(i + 2) == '<' {
+                tokens.push(Token.HereString)
+                i += 3
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '<' {
+                let strip_tabs = false
+                i += 2
+                if i < n && src.byte(i) == '-' {
+                    strip_tabs = true
+                    i += 1
+                }
+                while i < n && (src.byte(i) == ' ' || src.byte(i) == '\t') {
+                    i += 1
+                }
+                let (delim, hd_quoted, next_i) = lex_heredoc_delim(src, i)?
+                if delim.is_empty() {
+                    fail LexError { message: "syntax error near unexpected token `newline'" }
+                }
+                let idx = tokens.len()
+                tokens.push(Token.HereDoc { body: "", quoted: hd_quoted, strip_tabs })
+                pending.push(PendingHereDoc { token_idx: idx, delim, quoted: hd_quoted, strip_tabs })
+                i = next_i
+                continue
+            }
             tokens.push(Token.RedirIn)
             i += 1
             continue
         }
-        if ch == '2' && i + 1 < n && src.byte(i + 1) == '>' {
-            if i + 3 < n && src.byte(i + 2) == '&' && src.byte(i + 3) == '1' {
-                tokens.push(Token.RedirErrToOut)
-                i += 4
-                continue
-            }
-            if i + 2 < n && src.byte(i + 2) == '>' {
-                tokens.push(Token.RedirErrAppend)
-                i += 3
-                continue
-            }
-            tokens.push(Token.RedirErrOut)
-            i += 2
+
+        // Lex a word token
+        let (word, next_i) = lex_word(src, i)?
+        i = next_i
+        let adjacent_lparen = i < n && src.byte(i) == '('
+        if word_is_unquoted_lit(word, "[[") {
+            dbl_bracket_depth += 1
+        } else if word_is_unquoted_lit(word, "]]") && dbl_bracket_depth > 0 {
+            dbl_bracket_depth -= 1
+        } else if dbl_bracket_depth > 0 && word_is_unquoted_lit(word, "=~") {
+            expect_regex = true
+        }
+        tokens.push(Token.Word { word, adjacent_lparen })
+    }
+
+    if !pending.is_empty() {
+        let _ = consume_pending_heredocs(src, i, mut pending, mut tokens)
+    }
+
+    tokens.push(Token.Eof)
+    tokens
+}
+
+priv fn word_is_unquoted_lit(w: Word, expected: str) -> bool {
+    if w.parts.len() != 1 {
+        return false
+    }
+    match w.parts[0] {
+        WordPart.Literal { text, quoted } => !quoted && text == expected
+        _ => false
+    }
+}
+
+priv fn is_metachar(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+        c == '|' || c == '&' || c == ';' || c == '>' || c == '<' ||
+        c == '(' || c == ')'
+}
+
+priv fn lex_word(src: str, start: u64) -> (Word, u64) fails { LexError } {
+    let n = src.len()
+    let i = start
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+
+    // Leading unquoted tilde
+    if i < n && src.byte(i) == '~' {
+        let next_pos = i + 1
+        if next_pos >= n || src.byte(next_pos) == '/' || is_metachar(src.byte(next_pos)) {
+            parts.push(WordPart.Tilde { user: "" })
+            i += 1
+        }
+    }
+
+    while i < n {
+        let c = src.byte(i)
+        if is_metachar(c) {
+            break
+        }
+        if c == '\'' {
+            flush_literal(mut buf, mut parts, false)
+            let (lit, next_i) = lex_single_quoted(src, i)?
+            parts.push(WordPart.Literal { text: lit, quoted: true })
+            i = next_i
             continue
         }
-        let parts: Vec<WordPart> = []
-        let buf = std.bytes.Bytes.new()
-        while i < n {
-            let c = src.byte(i)
-            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '|' || c == '&' || c == ';' || c == '>' || c == '<' {
-                break
-            }
-            if c == '\'' {
-                flush_literal(mut buf, mut parts, false)
-                i += 1
-                let q = std.bytes.Bytes.new()
-                let closed = false
-                while i < n {
-                    let qc = src.byte(i)
-                    if qc == '\'' {
-                        closed = true
-                        i += 1
-                        break
-                    }
-                    q.push_byte(qc)
-                    i += 1
-                }
-                if !closed {
-                    fail LexError { message: "unexpected EOF while looking for matching `''" }
-                }
-                parts.push(WordPart.Literal { text: q.to_str() ?? "", quoted: true })
-                continue
-            }
-            if c == '"' {
-                flush_literal(mut buf, mut parts, false)
-                i += 1
-                let dq = std.bytes.Bytes.new()
-                let closed = false
-                let pushed_any = false
-                while i < n {
-                    let qc = src.byte(i)
-                    if qc == '"' {
-                        closed = true
-                        i += 1
-                        break
-                    }
-                    if qc == '\\' && i + 1 < n {
-                        let nxt = src.byte(i + 1)
-                        if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
-                            dq.push_byte(nxt)
-                            i += 2
-                            continue
-                        }
-                        if nxt == '\n' {
-                            i += 2
-                            continue
-                        }
-                    }
-                    if qc == '$' {
-                        if !dq.is_empty() {
-                            parts.push(WordPart.Literal { text: dq.to_str() ?? "", quoted: true })
-                            dq.clear()
-                            pushed_any = true
-                        }
-                        let (part, next_i) = parse_dollar(src, i, true)?
-                        parts.push(part)
-                        pushed_any = true
-                        i = next_i
-                        continue
-                    }
-                    dq.push_byte(qc)
-                    i += 1
-                }
-                if !closed {
-                    fail LexError { message: "unexpected EOF while looking for matching `\"'" }
-                }
-                if !dq.is_empty() || !pushed_any {
-                    parts.push(WordPart.Literal { text: dq.to_str() ?? "", quoted: true })
-                }
-                continue
-            }
-            if c == '\\' {
-                if i + 1 < n {
-                    let nxt = src.byte(i + 1)
-                    if nxt == '\n' {
-                        i += 2
-                        continue
-                    }
-                    buf.push_byte(nxt)
+        if c == '"' {
+            flush_literal(mut buf, mut parts, false)
+            let next_i = lex_double_quoted(src, i, mut parts)?
+            i = next_i
+            continue
+        }
+        if c == '\\' {
+            if i + 1 < n {
+                let nxt = src.byte(i + 1)
+                if nxt == '\n' {
                     i += 2
                     continue
                 }
+                flush_literal(mut buf, mut parts, false)
+                parts.push(WordPart.Literal { text: byte_to_str(nxt), quoted: true })
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '`' {
+            flush_literal(mut buf, mut parts, false)
+            let (script, next_i) = scan_backtick(src, i, false)?
+            parts.push(WordPart.CmdSub { script, quoted: false })
+            i = next_i
+            continue
+        }
+        if c == '$' {
+            if i + 1 < n && src.byte(i + 1) == '\'' {
+                flush_literal(mut buf, mut parts, false)
+                let (decoded, next_i) = lex_ansi_c_quote(src, i)?
+                parts.push(WordPart.Literal { text: decoded, quoted: true })
+                i = next_i
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '"' {
+                flush_literal(mut buf, mut parts, false)
+                let next_i = lex_double_quoted(src, i + 1, mut parts)?
+                i = next_i
+                continue
+            }
+            flush_literal(mut buf, mut parts, false)
+            let (part, next_i) = parse_dollar(src, i, false)?
+            parts.push(part)
+            i = next_i
+            continue
+        }
+        buf.push_byte(c)
+        i += 1
+    }
+    flush_literal(mut buf, mut parts, false)
+    (Word { parts }, i)
+}
+
+priv fn lex_regex_word(src: str, start: u64) -> (Word, u64) fails { LexError } {
+    let n = src.len()
+    let i = start
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+    let paren_depth: u64 = 0
+    let in_bracket = false
+
+    while i < n {
+        let c = src.byte(i)
+        if !in_bracket && paren_depth == 0 {
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == ')' {
+                break
+            }
+            if c == '&' && i + 1 < n && src.byte(i + 1) == '&' {
+                break
+            }
+            if c == '|' && i + 1 < n && src.byte(i + 1) == '|' {
+                break
+            }
+        }
+        if c == '[' && !in_bracket {
+            in_bracket = true
+            buf.push_byte(c)
+            i += 1
+            // Handle leading ^ or ] inside [...]
+            if i < n && src.byte(i) == '^' {
+                buf.push_byte('^')
+                i += 1
+            }
+            if i < n && src.byte(i) == ']' {
+                buf.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        if c == ']' && in_bracket {
+            in_bracket = false
+            buf.push_byte(c)
+            i += 1
+            continue
+        }
+        if !in_bracket && c == '(' {
+            paren_depth += 1
+            buf.push_byte(c)
+            i += 1
+            continue
+        }
+        if !in_bracket && c == ')' {
+            if paren_depth > 0 {
+                paren_depth -= 1
+                buf.push_byte(c)
                 i += 1
                 continue
             }
-            if c == '$' {
+            break
+        }
+        if !in_bracket && c == '\'' {
+            flush_literal(mut buf, mut parts, false)
+            let (lit, next_i) = lex_single_quoted(src, i)?
+            parts.push(WordPart.Literal { text: lit, quoted: true })
+            i = next_i
+            continue
+        }
+        if !in_bracket && c == '"' {
+            flush_literal(mut buf, mut parts, false)
+            let next_i = lex_double_quoted(src, i, mut parts)?
+            i = next_i
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '\n' {
+                i += 2
+                continue
+            }
+            if !in_bracket {
+                flush_literal(mut buf, mut parts, false)
+                parts.push(WordPart.Literal { text: byte_to_str(nxt), quoted: true })
+            } else {
+                buf.push_byte('\\')
+                buf.push_byte(nxt)
+            }
+            i += 2
+            continue
+        }
+        if !in_bracket && c == '$' {
+            if i + 1 < n && (is_var_start(src.byte(i + 1)) || src.byte(i + 1) == '{' ||
+                src.byte(i + 1) == '(' || src.byte(i + 1) == '?' || src.byte(i + 1) == '#' ||
+                src.byte(i + 1) == '@' || src.byte(i + 1) == '*' ||
+                (src.byte(i + 1) >= '0' && src.byte(i + 1) <= '9')) {
                 flush_literal(mut buf, mut parts, false)
                 let (part, next_i) = parse_dollar(src, i, false)?
                 parts.push(part)
                 i = next_i
                 continue
             }
-            buf.push_byte(c)
-            i += 1
         }
-        flush_literal(mut buf, mut parts, false)
-        tokens.push(Token.Word { word: Word { parts } })
+        buf.push_byte(c)
+        i += 1
     }
-    tokens.push(Token.Eof)
-    tokens
+    flush_literal(mut buf, mut parts, false)
+    (Word { parts }, i)
+}
+
+priv fn lex_single_quoted(src: str, start: u64) -> (str, u64) fails { LexError } {
+    let n = src.len()
+    let i = start + 1
+    let q = std.bytes.Bytes.new()
+    let closed = false
+    while i < n {
+        let qc = src.byte(i)
+        if qc == '\'' {
+            closed = true
+            i += 1
+            break
+        }
+        q.push_byte(qc)
+        i += 1
+    }
+    if !closed {
+        fail LexError { message: "unexpected EOF while looking for matching `''" }
+    }
+    (q.to_str() ?? "", i)
+}
+
+priv fn lex_double_quoted(src: str, start: u64, mut parts: Vec<WordPart>) -> u64 fails { LexError } {
+    let n = src.len()
+    let i = start + 1
+    let dq = std.bytes.Bytes.new()
+    let closed = false
+    let pushed_any = false
+    while i < n {
+        let qc = src.byte(i)
+        if qc == '"' {
+            closed = true
+            i += 1
+            break
+        }
+        if qc == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '"' || nxt == '\\' || nxt == '$' || nxt == '`' {
+                dq.push_byte(nxt)
+                i += 2
+                continue
+            }
+            if nxt == '\n' {
+                i += 2
+                continue
+            }
+        }
+        if qc == '`' {
+            if !dq.is_empty() {
+                parts.push(WordPart.Literal { text: dq.to_str() ?? "", quoted: true })
+                dq.clear()
+                pushed_any = true
+            }
+            let (script, next_i) = scan_backtick(src, i, true)?
+            parts.push(WordPart.CmdSub { script, quoted: true })
+            pushed_any = true
+            i = next_i
+            continue
+        }
+        if qc == '$' {
+            if !dq.is_empty() {
+                parts.push(WordPart.Literal { text: dq.to_str() ?? "", quoted: true })
+                dq.clear()
+                pushed_any = true
+            }
+            let (part, next_i) = parse_dollar(src, i, true)?
+            parts.push(part)
+            pushed_any = true
+            i = next_i
+            continue
+        }
+        dq.push_byte(qc)
+        i += 1
+    }
+    if !closed {
+        fail LexError { message: "unexpected EOF while looking for matching `\"'" }
+    }
+    if !dq.is_empty() || !pushed_any {
+        parts.push(WordPart.Literal { text: dq.to_str() ?? "", quoted: true })
+    }
+    i
+}
+
+priv fn lex_ansi_c_quote(src: str, start: u64) -> (str, u64) fails { LexError } {
+    let n = src.len()
+    let i = start + 2
+    let b = std.bytes.Bytes.new()
+    let closed = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '\'' {
+            closed = true
+            i += 1
+            break
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == 'a' { b.push_byte(7); i += 2; continue }
+            if nxt == 'b' { b.push_byte(8); i += 2; continue }
+            if nxt == 'e' || nxt == 'E' { b.push_byte(27); i += 2; continue }
+            if nxt == 'f' { b.push_byte(12); i += 2; continue }
+            if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
+            if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); i += 2; continue }
+            if nxt == 'v' { b.push_byte(11); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+            if nxt == '\'' { b.push_byte('\''); i += 2; continue }
+            if nxt == '"' { b.push_byte('"'); i += 2; continue }
+            if nxt == '?' { b.push_byte('?'); i += 2; continue }
+            if nxt == 'x' {
+                let val: u64 = 0
+                let digits: u64 = 0
+                let j = i + 2
+                while j < n && digits < 2 {
+                    if hex_digit(src.byte(j)) is .Some(d) {
+                        val = val * 16 + d
+                        digits += 1
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if digits > 0 {
+                    b.push_byte((val & 255).to_u8())
+                    i = j
+                    continue
+                }
+            }
+            if nxt == 'u' || nxt == 'U' {
+                let max_d: u64 = if nxt == 'u' { 4 } else { 8 }
+                let val: u64 = 0
+                let digits: u64 = 0
+                let j = i + 2
+                while j < n && digits < max_d {
+                    if hex_digit(src.byte(j)) is .Some(d) {
+                        val = val * 16 + d
+                        digits += 1
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if digits > 0 {
+                    push_utf8_codepoint(mut b, val)
+                    i = j
+                    continue
+                }
+            }
+            if nxt >= '0' && nxt <= '7' {
+                let val: u64 = 0
+                let digits: u64 = 0
+                let j = i + 1
+                while j < n && digits < 3 {
+                    let oc = src.byte(j)
+                    if oc >= '0' && oc <= '7' {
+                        val = val * 8 + (oc - '0').to_u64()
+                        digits += 1
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                b.push_byte((val & 255).to_u8())
+                i = j
+                continue
+            }
+            if nxt == 'c' && i + 2 < n {
+                let ctrl = src.byte(i + 2)
+                b.push_byte(ctrl & 31)
+                i += 3
+                continue
+            }
+            b.push_byte('\\')
+            b.push_byte(nxt)
+            i += 2
+            continue
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    if !closed {
+        fail LexError { message: "unexpected EOF while looking for matching `''" }
+    }
+    (b.to_str() ?? "", i)
+}
+
+priv fn push_utf8_codepoint(mut b: std.bytes.Bytes, cp: u64) -> () {
+    if cp <= 127 {
+        b.push_byte(cp.to_u8())
+    } else if cp <= 2047 {
+        b.push_byte((192 | (cp >> 6)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp <= 65535 {
+        b.push_byte((224 | (cp >> 12)).to_u8())
+        b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp <= 1114111 {
+        b.push_byte((240 | (cp >> 18)).to_u8())
+        b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        b.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' {
+        return .Some((c - '0').to_u64())
+    }
+    if c >= 'a' && c <= 'f' {
+        return .Some((c - 'a' + 10).to_u64())
+    }
+    if c >= 'A' && c <= 'F' {
+        return .Some((c - 'A' + 10).to_u64())
+    }
+    .None
+}
+
+priv fn scan_backtick(src: str, start: u64, in_dquote: bool) -> (str, u64) fails { LexError } {
+    let n = src.len()
+    let i = start + 1
+    let b = std.bytes.Bytes.new()
+    let closed = false
+    while i < n {
+        let c = src.byte(i)
+        if c == '`' {
+            closed = true
+            i += 1
+            break
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '$' || nxt == '`' || nxt == '\\' || (in_dquote && nxt == '"') {
+                b.push_byte(nxt)
+                i += 2
+                continue
+            }
+            if nxt == '\n' {
+                i += 2
+                continue
+            }
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    if !closed {
+        fail LexError { message: "unexpected EOF while looking for matching ``'" }
+    }
+    (b.to_str() ?? "", i)
+}
+
+priv fn try_scan_dbl_paren(src: str, start: u64) -> Option<(str, u64)> {
+    // start points to first '(' of "(("
+    let n = src.len()
+    let i = start + 2
+    let depth: u64 = 2
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = src.byte(i)
+        if in_sq {
+            if c == '\'' {
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                in_dq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' {
+            in_sq = true
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_dq = true
+            i += 1
+            continue
+        }
+        if c == '(' {
+            depth += 1
+            i += 1
+            continue
+        }
+        if c == ')' {
+            depth -= 1
+            if depth == 1 {
+                if i + 1 < n && src.byte(i + 1) == ')' {
+                    let expr = slice_str(src, start + 2, i)
+                    return .Some((expr, i + 2))
+                }
+                // Premature single ')' -> nested subshell, not ((...))
+                return .None
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn scan_cmd_sub(src: str, start: u64) -> (str, u64) fails { LexError } {
+    // start points to '(' of "$("
+    let n = src.len()
+    let i = start + 1
+    let depth: u64 = 1
+    let in_sq = false
+    let in_dq = false
+    let case_depth: u64 = 0
+    let in_case_pat = false
+    let prev_delim = true
+
+    while i < n {
+        let c = src.byte(i)
+        if in_sq {
+            if c == '\'' {
+                in_sq = false
+            }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            prev_delim = false
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                in_dq = false
+                i += 1
+                continue
+            }
+            if c == '$' && i + 1 < n && src.byte(i + 1) == '(' {
+                let (_, end_i) = scan_cmd_sub(src, i + 1)?
+                i = end_i
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' {
+            in_sq = true
+            prev_delim = false
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_dq = true
+            prev_delim = false
+            i += 1
+            continue
+        }
+        if c == '#' && prev_delim {
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            prev_delim = true
+            continue
+        }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '\'' {
+            let (_, end_i) = lex_ansi_c_quote(src, i)?
+            i = end_i
+            prev_delim = false
+            continue
+        }
+        if c == '(' {
+            if !in_case_pat {
+                depth += 1
+            }
+            prev_delim = true
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if in_case_pat {
+                in_case_pat = false
+                prev_delim = true
+                i += 1
+                continue
+            }
+            depth -= 1
+            if depth == 0 {
+                return (slice_str(src, start + 1, i), i + 1)
+            }
+            prev_delim = true
+            i += 1
+            continue
+        }
+        if c == ';' && i + 1 < n && src.byte(i + 1) == ';' {
+            if case_depth > 0 {
+                in_case_pat = true
+            }
+            prev_delim = true
+            i += 2
+            continue
+        }
+        if is_var_start(c) && prev_delim {
+            let w_start = i
+            while i < n && is_var_char(src.byte(i)) {
+                i += 1
+            }
+            let word = slice_str(src, w_start, i)
+            if word == "case" {
+                case_depth += 1
+            } else if word == "in" && case_depth > 0 {
+                in_case_pat = true
+            } else if word == "esac" && case_depth > 0 {
+                case_depth -= 1
+                in_case_pat = false
+            }
+            prev_delim = false
+            continue
+        }
+        prev_delim = c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == ';' || c == '|' || c == '&'
+        i += 1
+    }
+    fail LexError { message: "unexpected EOF while looking for matching `)'" }
+}
+
+priv fn lex_heredoc_delim(src: str, start: u64) -> (str, bool, u64) fails { LexError } {
+    let n = src.len()
+    let i = start
+    let b = std.bytes.Bytes.new()
+    let quoted = false
+    while i < n {
+        let c = src.byte(i)
+        if is_metachar(c) {
+            break
+        }
+        if c == '\'' {
+            quoted = true
+            let (lit, next_i) = lex_single_quoted(src, i)?
+            b.push_str(lit)
+            i = next_i
+            continue
+        }
+        if c == '"' {
+            quoted = true
+            i += 1
+            let closed = false
+            while i < n {
+                let qc = src.byte(i)
+                if qc == '"' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if qc == '\\' && i + 1 < n {
+                    let nxt = src.byte(i + 1)
+                    if nxt == '"' || nxt == '\\' {
+                        b.push_byte(nxt)
+                        i += 2
+                        continue
+                    }
+                }
+                b.push_byte(qc)
+                i += 1
+            }
+            if !closed {
+                fail LexError { message: "unexpected EOF while looking for matching `\"'" }
+            }
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            quoted = true
+            b.push_byte(src.byte(i + 1))
+            i += 2
+            continue
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    (b.to_str() ?? "", quoted, i)
+}
+
+priv fn consume_pending_heredocs(
+    src: str,
+    start: u64,
+    mut pending: Vec<PendingHereDoc>,
+    mut tokens: Vec<Token>
+) -> u64 {
+    let n = src.len()
+    let i = start
+    for hd in pending {
+        let body = std.bytes.Bytes.new()
+        while i < n {
+            let line_start = i
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            let line_end = i
+            let had_nl = i < n && src.byte(i) == '\n'
+            if had_nl {
+                i += 1
+            }
+            let trim_start = line_start
+            if hd.strip_tabs {
+                while trim_start < line_end && src.byte(trim_start) == '\t' {
+                    trim_start += 1
+                }
+            }
+            let line_text = slice_str(src, trim_start, line_end)
+            if line_text == hd.delim {
+                break
+            }
+            body.push_str(line_text)
+            if had_nl {
+                body.push_byte('\n')
+            }
+        }
+        let body_str = body.to_str() ?? ""
+        let _ = std.mem.replace(
+            mut tokens[hd.token_idx],
+            move Token.HereDoc {
+                body: body_str
+                quoted: hd.quoted
+                strip_tabs: hd.strip_tabs
+            }
+        )
+    }
+    pending.clear()
+    i
 }
 
 priv fn flush_literal(mut buf: std.bytes.Bytes, mut parts: Vec<WordPart>, quoted: bool) -> () {
@@ -219,6 +1069,12 @@ priv fn flush_literal(mut buf: std.bytes.Bytes, mut parts: Vec<WordPart>, quoted
     }
 }
 
+priv fn byte_to_str(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(1)
+    buf.push_byte(b)
+    buf.to_str() ?? ""
+}
+
 priv fn parse_dollar(src: str, start: u64, quoted: bool) -> (WordPart, u64) fails { LexError } {
     let n = src.len()
     let i = start + 1
@@ -226,43 +1082,39 @@ priv fn parse_dollar(src: str, start: u64, quoted: bool) -> (WordPart, u64) fail
         return (WordPart.Literal { text: "$", quoted }, i)
     }
     let ch = src.byte(i)
-    if ch == '?' {
-        return (WordPart.LastStatus { quoted }, i + 1)
+    if ch == '(' {
+        if i + 1 < n && src.byte(i + 1) == '(' {
+            if try_scan_dbl_paren(src, i) is .Some((expr, end_i)) {
+                return (WordPart.Arith { expr, quoted }, end_i)
+            }
+        }
+        let (script, end_i) = scan_cmd_sub(src, i)?
+        return (WordPart.CmdSub { script, quoted }, end_i)
     }
     if ch == '{' {
-        i += 1
-        let name_b = std.bytes.Bytes.new()
-        while i < n && is_var_char(src.byte(i)) {
-            name_b.push_byte(src.byte(i))
-            i += 1
-        }
-        if i < n && src.byte(i) == '}' {
-            let name = name_b.to_str() ?? ""
-            if name.is_empty() {
-                fail LexError { message: "bad substitution" }
-            }
-            return (WordPart.Var { name, quoted }, i + 1)
-        }
-        if i + 1 < n && src.byte(i) == ':' && src.byte(i + 1) == '-' {
-            let name = name_b.to_str() ?? ""
-            i += 2
-            let fb = std.bytes.Bytes.new()
-            let closed = false
-            while i < n {
-                if src.byte(i) == '}' {
-                    closed = true
-                    i += 1
-                    break
-                }
-                fb.push_byte(src.byte(i))
-                i += 1
-            }
-            if !closed {
-                fail LexError { message: "bad substitution" }
-            }
-            return (WordPart.VarDefault { name, fallback: fb.to_str() ?? "", quoted }, i)
-        }
-        fail LexError { message: "bad substitution" }
+        return parse_brace_param(src, i, quoted)?
+    }
+    if ch == '?' || ch == '#' || ch == '@' || ch == '*' || ch == '$' || ch == '-' || ch == '!' {
+        return (
+            WordPart.Param {
+                name: byte_to_str(ch)
+                subscript: .None
+                op: ParamOp.Plain
+                quoted
+            },
+            i + 1
+        )
+    }
+    if ch >= '0' && ch <= '9' {
+        return (
+            WordPart.Param {
+                name: byte_to_str(ch)
+                subscript: .None
+                op: ParamOp.Plain
+                quoted
+            },
+            i + 1
+        )
     }
     if is_var_start(ch) {
         let name_b = std.bytes.Bytes.new()
@@ -270,9 +1122,558 @@ priv fn parse_dollar(src: str, start: u64, quoted: bool) -> (WordPart, u64) fail
             name_b.push_byte(src.byte(i))
             i += 1
         }
-        return (WordPart.Var { name: name_b.to_str() ?? "", quoted }, i)
+        return (
+            WordPart.Param {
+                name: name_b.to_str() ?? ""
+                subscript: .None
+                op: ParamOp.Plain
+                quoted
+            },
+            i
+        )
     }
     (WordPart.Literal { text: "$", quoted }, start + 1)
+}
+
+priv fn parse_brace_param(src: str, brace_pos: u64, quoted: bool) -> (WordPart, u64) fails { LexError } {
+    let n = src.len()
+    let i = brace_pos + 1
+    if i >= n {
+        fail LexError { message: "bad substitution" }
+    }
+
+    let is_len = false
+    let is_bang = false
+    let first = src.byte(i)
+    if first == '#' {
+        // Distinguish ${#} / ${#:-x} from ${#var}
+        if i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt != '}' && nxt != ':' && nxt != '-' && nxt != '+' && nxt != '=' && nxt != '?' {
+                is_len = true
+                i += 1
+            }
+        }
+    } else if first == '!' {
+        if i + 1 < n && src.byte(i + 1) != '}' {
+            is_bang = true
+            i += 1
+        }
+    }
+
+    if i >= n {
+        fail LexError { message: "bad substitution" }
+    }
+
+    let name = ""
+    let ch = src.byte(i)
+    if ch == '?' || ch == '#' || ch == '@' || ch == '*' || ch == '$' || ch == '-' || ch == '!' {
+        name = byte_to_str(ch)
+        i += 1
+    } else if ch >= '0' && ch <= '9' {
+        let nb = std.bytes.Bytes.new()
+        while i < n && src.byte(i) >= '0' && src.byte(i) <= '9' {
+            nb.push_byte(src.byte(i))
+            i += 1
+        }
+        name = nb.to_str() ?? ""
+    } else if is_var_start(ch) {
+        let nb = std.bytes.Bytes.new()
+        while i < n && is_var_char(src.byte(i)) {
+            nb.push_byte(src.byte(i))
+            i += 1
+        }
+        name = nb.to_str() ?? ""
+    } else {
+        fail LexError { message: "bad substitution" }
+    }
+
+    // Optional array subscript [expr]
+    let subscript: Option<Word> = .None
+    if i < n && src.byte(i) == '[' {
+        let (sub_raw, next_i) = scan_balanced_bracket(src, i)?
+        let sub_word = lex_param_word(sub_raw, false)?
+        subscript = .Some(sub_word)
+        i = next_i
+    }
+
+    if i >= n {
+        fail LexError { message: "bad substitution" }
+    }
+
+    if src.byte(i) == '}' {
+        let op = if is_len {
+            ParamOp.Len
+        } else if is_bang {
+            if subscript_is_at_or_star(subscript) {
+                ParamOp.ArrayKeys
+            } else {
+                ParamOp.Indirect
+            }
+        } else {
+            ParamOp.Plain
+        }
+        return (WordPart.Param { name, subscript, op, quoted }, i + 1)
+    }
+
+    if is_len || is_bang {
+        fail LexError { message: "bad substitution" }
+    }
+
+    let op_ch = src.byte(i)
+    // :- := :+ :? and substring :off[:len]
+    if op_ch == ':' && i + 1 < n {
+        let nxt = src.byte(i + 1)
+        if nxt == '-' || nxt == '=' || nxt == '+' || nxt == '?' {
+            let (raw, end_i) = scan_to_closing_brace(src, i + 2)?
+            let w = lex_param_word(raw, quoted)?
+            let op = if nxt == '-' {
+                ParamOp.DefaultUnsetOrEmpty { word: w }
+            } else if nxt == '=' {
+                ParamOp.AssignUnsetOrEmpty { word: w }
+            } else if nxt == '+' {
+                ParamOp.AltSetNonEmpty { word: w }
+            } else {
+                ParamOp.ErrUnsetOrEmpty { word: w }
+            }
+            return (WordPart.Param { name, subscript, op, quoted }, end_i)
+        }
+        // Substring ${var:off} or ${var:off:len}
+        let (raw, end_i) = scan_to_closing_brace(src, i + 1)?
+        let (off_s, len_opt) = split_substring_args(raw)
+        return (
+            WordPart.Param {
+                name
+                subscript
+                op: ParamOp.Substring { offset: off_s, length: len_opt }
+                quoted
+            },
+            end_i
+        )
+    }
+
+    if op_ch == '-' || op_ch == '=' || op_ch == '+' || op_ch == '?' {
+        let (raw, end_i) = scan_to_closing_brace(src, i + 1)?
+        let w = lex_param_word(raw, quoted)?
+        let op = if op_ch == '-' {
+            ParamOp.DefaultUnset { word: w }
+        } else if op_ch == '=' {
+            ParamOp.AssignUnset { word: w }
+        } else if op_ch == '+' {
+            ParamOp.AltSet { word: w }
+        } else {
+            ParamOp.ErrUnset { word: w }
+        }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    if op_ch == '#' {
+        let is_long = i + 1 < n && src.byte(i + 1) == '#'
+        let pat_start = if is_long { i + 2 } else { i + 1 }
+        let (raw, end_i) = scan_to_closing_brace(src, pat_start)?
+        let pat = lex_param_word(raw, false)?
+        let op = if is_long { ParamOp.TrimPrefixLong { pat } } else { ParamOp.TrimPrefixShort { pat } }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    if op_ch == '%' {
+        let is_long = i + 1 < n && src.byte(i + 1) == '%'
+        let pat_start = if is_long { i + 2 } else { i + 1 }
+        let (raw, end_i) = scan_to_closing_brace(src, pat_start)?
+        let pat = lex_param_word(raw, false)?
+        let op = if is_long { ParamOp.TrimSuffixLong { pat } } else { ParamOp.TrimSuffixShort { pat } }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    if op_ch == '/' {
+        let mode: u8 = 0 // 0=first, 1=all, 2=prefix, 3=suffix
+        let pat_start = i + 1
+        if pat_start < n {
+            let m = src.byte(pat_start)
+            if m == '/' {
+                mode = 1
+                pat_start += 1
+            } else if m == '#' {
+                mode = 2
+                pat_start += 1
+            } else if m == '%' {
+                mode = 3
+                pat_start += 1
+            }
+        }
+        let (pat_raw, rep_raw, end_i) = scan_replace_parts(src, pat_start)?
+        let pat = lex_param_word(pat_raw, false)?
+        let rep = lex_param_word(rep_raw, quoted)?
+        let op = if mode == 1 {
+            ParamOp.ReplaceAll { pat, rep }
+        } else if mode == 2 {
+            ParamOp.ReplacePrefix { pat, rep }
+        } else if mode == 3 {
+            ParamOp.ReplaceSuffix { pat, rep }
+        } else {
+            ParamOp.ReplaceFirst { pat, rep }
+        }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    if op_ch == '^' {
+        let is_all = i + 1 < n && src.byte(i + 1) == '^'
+        let pat_start = if is_all { i + 2 } else { i + 1 }
+        let (raw, end_i) = scan_to_closing_brace(src, pat_start)?
+        let pat = lex_param_word(raw, false)?
+        let op = if is_all { ParamOp.UpperAll { pat } } else { ParamOp.UpperFirst { pat } }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    if op_ch == ',' {
+        let is_all = i + 1 < n && src.byte(i + 1) == ','
+        let pat_start = if is_all { i + 2 } else { i + 1 }
+        let (raw, end_i) = scan_to_closing_brace(src, pat_start)?
+        let pat = lex_param_word(raw, false)?
+        let op = if is_all { ParamOp.LowerAll { pat } } else { ParamOp.LowerFirst { pat } }
+        return (WordPart.Param { name, subscript, op, quoted }, end_i)
+    }
+
+    fail LexError { message: "bad substitution" }
+}
+
+priv fn subscript_is_at_or_star(sub: Option<Word>) -> bool {
+    let .Some(w) = sub else {
+        return false
+    }
+    if w.parts.len() != 1 {
+        return false
+    }
+    match w.parts[0] {
+        WordPart.Literal { text, .. } => text == "@" || text == "*"
+        _ => false
+    }
+}
+
+priv fn scan_balanced_bracket(src: str, open_pos: u64) -> (str, u64) fails { LexError } {
+    let n = src.len()
+    let i = open_pos + 1
+    let depth: u64 = 1
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = src.byte(i)
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' { in_dq = false }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '[' { depth += 1; i += 1; continue }
+        if c == ']' {
+            depth -= 1
+            if depth == 0 {
+                return (slice_str(src, open_pos + 1, i), i + 1)
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    fail LexError { message: "bad substitution: unclosed `['" }
+}
+
+priv fn scan_to_closing_brace(src: str, start: u64) -> (str, u64) fails { LexError } {
+    let n = src.len()
+    let i = start
+    let brace_depth: u64 = 1
+    let in_sq = false
+    let in_dq = false
+    while i < n {
+        let c = src.byte(i)
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                in_dq = false
+                i += 1
+                continue
+            }
+            if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+                brace_depth += 1
+                i += 2
+                continue
+            }
+            if c == '$' && i + 1 < n && src.byte(i + 1) == '(' {
+                let (_, end_i) = scan_cmd_sub(src, i + 1)?
+                i = end_i
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            brace_depth += 1
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '(' {
+            let (_, end_i) = scan_cmd_sub(src, i + 1)?
+            i = end_i
+            continue
+        }
+        if c == '}' {
+            brace_depth -= 1
+            if brace_depth == 0 {
+                return (slice_str(src, start, i), i + 1)
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    fail LexError { message: "bad substitution: unclosed `{'" }
+}
+
+priv fn scan_replace_parts(src: str, start: u64) -> (str, str, u64) fails { LexError } {
+    let n = src.len()
+    let i = start
+    let brace_depth: u64 = 1
+    let in_sq = false
+    let in_dq = false
+    let slash_pos: Option<u64> = .None
+    while i < n {
+        let c = src.byte(i)
+        if in_sq {
+            if c == '\'' { in_sq = false }
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if in_dq {
+            if c == '"' {
+                in_dq = false
+                i += 1
+                continue
+            }
+            if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+                brace_depth += 1
+                i += 2
+                continue
+            }
+            if c == '$' && i + 1 < n && src.byte(i + 1) == '(' {
+                let (_, end_i) = scan_cmd_sub(src, i + 1)?
+                i = end_i
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '\'' { in_sq = true; i += 1; continue }
+        if c == '"' { in_dq = true; i += 1; continue }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '{' {
+            brace_depth += 1
+            i += 2
+            continue
+        }
+        if c == '$' && i + 1 < n && src.byte(i + 1) == '(' {
+            let (_, end_i) = scan_cmd_sub(src, i + 1)?
+            i = end_i
+            continue
+        }
+        if c == '/' && brace_depth == 1 && slash_pos.is_none() {
+            slash_pos = .Some(i)
+            i += 1
+            continue
+        }
+        if c == '}' {
+            brace_depth -= 1
+            if brace_depth == 0 {
+                match slash_pos {
+                    .Some(sp) => {
+                        return (slice_str(src, start, sp), slice_str(src, sp + 1, i), i + 1)
+                    }
+                    .None => {
+                        return (slice_str(src, start, i), "", i + 1)
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    fail LexError { message: "bad substitution: unclosed `{'" }
+}
+
+priv fn split_substring_args(raw: str) -> (str, Option<str>) {
+    let n = raw.len()
+    let i: u64 = 0
+    let paren: u64 = 0
+    let q_depth: u64 = 0 // track ternary ? : inside arithmetic offset
+    while i < n {
+        let c = raw.byte(i)
+        if c == '(' { paren += 1 }
+        else if c == ')' && paren > 0 { paren -= 1 }
+        else if c == '?' && paren == 0 { q_depth += 1 }
+        else if c == ':' && paren == 0 {
+            if q_depth > 0 {
+                q_depth -= 1
+            } else {
+                return (slice_str(raw, 0, i), .Some(slice_str(raw, i + 1, n)))
+            }
+        }
+        i += 1
+    }
+    (raw.clone(), .None)
+}
+
+priv fn lex_param_word(raw: str, outer_quoted: bool) -> Word fails { LexError } {
+    let n = raw.len()
+    let i: u64 = 0
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let c = raw.byte(i)
+        if c == '\'' && !outer_quoted {
+            flush_literal(mut buf, mut parts, outer_quoted)
+            let (lit, next_i) = lex_single_quoted(raw, i)?
+            parts.push(WordPart.Literal { text: lit, quoted: true })
+            i = next_i
+            continue
+        }
+        if c == '"' {
+            flush_literal(mut buf, mut parts, outer_quoted)
+            let next_i = lex_double_quoted(raw, i, mut parts)?
+            i = next_i
+            continue
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = raw.byte(i + 1)
+            if nxt == '\n' {
+                i += 2
+                continue
+            }
+            flush_literal(mut buf, mut parts, outer_quoted)
+            parts.push(WordPart.Literal { text: byte_to_str(nxt), quoted: true })
+            i += 2
+            continue
+        }
+        if c == '`' {
+            flush_literal(mut buf, mut parts, outer_quoted)
+            let (script, next_i) = scan_backtick(raw, i, outer_quoted)?
+            parts.push(WordPart.CmdSub { script, quoted: outer_quoted })
+            i = next_i
+            continue
+        }
+        if c == '$' {
+            if !outer_quoted && i + 1 < n && raw.byte(i + 1) == '\'' {
+                flush_literal(mut buf, mut parts, outer_quoted)
+                let (decoded, next_i) = lex_ansi_c_quote(raw, i)?
+                parts.push(WordPart.Literal { text: decoded, quoted: true })
+                i = next_i
+                continue
+            }
+            flush_literal(mut buf, mut parts, outer_quoted)
+            let (part, next_i) = parse_dollar(raw, i, outer_quoted)?
+            parts.push(part)
+            i = next_i
+            continue
+        }
+        buf.push_byte(c)
+        i += 1
+    }
+    flush_literal(mut buf, mut parts, outer_quoted)
+    Word { parts }
+}
+
+pub fn lex_heredoc_parts(body: str) -> Vec<WordPart> fails { LexError } {
+    let n = body.len()
+    let i: u64 = 0
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let c = body.byte(i)
+        if c == '\\' && i + 1 < n {
+            let nxt = body.byte(i + 1)
+            if nxt == '$' || nxt == '`' || nxt == '\\' {
+                buf.push_byte(nxt)
+                i += 2
+                continue
+            }
+            if nxt == '\n' {
+                i += 2
+                continue
+            }
+        }
+        if c == '`' {
+            flush_literal(mut buf, mut parts, true)
+            let (script, next_i) = scan_backtick(body, i, false)?
+            parts.push(WordPart.CmdSub { script, quoted: true })
+            i = next_i
+            continue
+        }
+        if c == '$' {
+            flush_literal(mut buf, mut parts, true)
+            let (part, next_i) = parse_dollar(body, i, true)?
+            parts.push(part)
+            i = next_i
+            continue
+        }
+        buf.push_byte(c)
+        i += 1
+    }
+    flush_literal(mut buf, mut parts, true)
+    parts
+}
+
+pub fn lex_arith_expand_parts(expr: str) -> Vec<WordPart> fails { LexError } {
+    let n = expr.len()
+    let i: u64 = 0
+    let parts: Vec<WordPart> = []
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let c = expr.byte(i)
+        if c == '\\' && i + 1 < n && expr.byte(i + 1) == '\n' {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            flush_literal(mut buf, mut parts, true)
+            let (script, next_i) = scan_backtick(expr, i, false)?
+            parts.push(WordPart.CmdSub { script, quoted: true })
+            i = next_i
+            continue
+        }
+        if c == '$' {
+            flush_literal(mut buf, mut parts, true)
+            let (part, next_i) = parse_dollar(expr, i, true)?
+            parts.push(part)
+            i = next_i
+            continue
+        }
+        buf.push_byte(c)
+        i += 1
+    }
+    flush_literal(mut buf, mut parts, true)
+    parts
 }
 
 pub fn is_var_start(b: u8) -> bool {
@@ -281,4 +1682,16 @@ pub fn is_var_start(b: u8) -> bool {
 
 pub fn is_var_char(b: u8) -> bool {
     is_var_start(b) || (b >= '0' && b <= '9')
+}
+
+pub fn is_valid_var_name(s: str) -> bool {
+    if s.is_empty() || !is_var_start(s.byte(0)) {
+        return false
+    }
+    for i in 1..s.len() {
+        if !is_var_char(s.byte(i)) {
+            return false
+        }
+    }
+    true
 }

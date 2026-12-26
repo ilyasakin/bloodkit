@@ -70,6 +70,13 @@ pub fn Vfs.is_dir(v: Vfs, abs_path: str) -> bool {
     v.dirs.contains(abs_path)
 }
 
+pub fn Vfs.file_size(v: Vfs, abs_path: str) -> Option<u64> {
+    match v.files.get_view(abs_path) {
+        .Some(content) => .Some(content.len())
+        .None => .None
+    }
+}
+
 pub fn Vfs.read_file(v: Vfs, abs_path: str) -> str fails { VfsError } {
     if v.dirs.contains(abs_path) {
         fail VfsError.IsDir { path: abs_path.clone() }
@@ -265,7 +272,7 @@ pub fn normalize_path(cwd: str, input: str) -> str {
         }
         if seg == ".." {
             if !stack.is_empty() {
-                let _ = stack.pop() catch { NotFound {} => "" }
+                stack.truncate(stack.len() - 1)
             }
         } else {
             stack.push(seg.clone())
