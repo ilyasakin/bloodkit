@@ -8,7 +8,8 @@
     "grep": "grep (GNU grep) 3.8",
     "sed": "sed (GNU sed) 4.9",
     "awk": "GNU Awk 5.2.1, API 3.2, PMA Avon 8-g1, (GNU MPFR 4.2.0, GNU MP 6.2.1)",
-    "jq": "jq-1.6"
+    "jq": "jq-1.6",
+    "patch": "GNU patch 2.7.6"
   },
   "results": [
     {
@@ -213,6 +214,748 @@
       "stdout": "verified files=3 errors=6\n",
       "stderr": "",
       "changes": []
+    },
+    {
+      "name": "coding-agent: BOM and CRLF preserved by sed -i in C#",
+      "suite": "coding-agent",
+      "category": "encoding",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "Backend/Order.cs",
+          "deleted": false,
+          "content": "﻿using System;\r\nnamespace App;\r\npublic class Sipariş { }\r\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: CRLF preserved across multi-line sed -i edit",
+      "suite": "coding-agent",
+      "category": "encoding",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "Backend/Service.cs",
+          "deleted": false,
+          "content": "using System;\r\nnamespace App;\r\npublic class InvoiceService\r\n{\r\n    public string Name => \"Invoice\";\r\n}\r\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: CRLF grep match and wc line count",
+      "suite": "coding-agent",
+      "category": "encoding",
+      "exit_code": 0,
+      "stdout": "Backend/Order.cs:2:namespace App;\r\nBackend/Service.cs:2:namespace App;\r\n  3 Backend/Order.cs\n  6 Backend/Service.cs\n  9 total\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: sed -i with Turkish text Sipariş to Ödeme",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst OrderTotal = 1;\nexport const Order = OrderTotal;\n// DELETE me\nexport const sipariş = 'Ödeme';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: Turkish UTF-8 grep -rn and sed replacement",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "src/a.ts:5:export const sipariş = 'Sipariş';\nsrc/a.ts:5:export const odeme = 'Sipariş';\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst OrderTotal = 1;\nexport const Order = OrderTotal;\n// DELETE me\nexport const odeme = 'Sipariş';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sort with Turkish UTF-8 letters under C.UTF-8",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "Iğdır\nistanbul\nİzmir\nışık\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: tr upper on ASCII with Turkish letters",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "ISTANBUL IŞIK ıI İI\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: grep -ic with Turkish dotted I",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "0\nrc=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: UTF-8 emoji and accented chars through grep sed wc",
+      "suite": "coding-agent",
+      "category": "utf8",
+      "exit_code": 0,
+      "stdout": "Türkiye\nİstanbul Türkiye şğüöçıİ OK kahve naïve\n1 unicode.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: strip CRLF to LF with tr -d and verify cmp",
+      "suite": "coding-agent",
+      "category": "encoding",
+      "exit_code": 0,
+      "stdout": "same=1\n6 Backend/Service.lf.cs\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "Backend/Service.lf.cs",
+          "deleted": false,
+          "content": "using System;\nnamespace App;\npublic class OrderService\n{\n    public string Name => \"Order\";\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed BRE capture group OrderTotal to OrderSum",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst OrderSum = 1;\nexport const Order = OrderSum;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -E swap capture groups",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst TotalOrder = 1;\nexport const Order = TotalOrder;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i delete comment line /DELETE/d",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst OrderTotal = 1;\nexport const Order = OrderTotal;\nexport const sipariş = 'Sipariş';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i 1a\\ insert import line at top of file",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "ui/home.tsx",
+          "deleted": false,
+          "content": "import { useState } from \"react\";\nimport { Card } from \"@/card\";\n\nexport function Home() {\n  const [a, setA] = useState(0);\n  return (\n    <div>\n      <button onClick={() => setA(a + 1)}>Add</button>\n    </div>\n  );\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i /useState/a\\ append two state lines",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "ui/home.tsx",
+          "deleted": false,
+          "content": "import { useState } from \"react\";\n\nexport function Home() {\n  const [a, setA] = useState(0);\n  const [b, setB] = useState(1);\n  const c = 2;\n  return (\n    <div>\n      <button onClick={() => setA(a + 1)}>Add</button>\n    </div>\n  );\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i /export function/i\\ insert comment above",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "ui/home.tsx",
+          "deleted": false,
+          "content": "import { useState } from \"react\";\n\n// above\nexport function Home() {\n  const [a, setA] = useState(0);\n  return (\n    <div>\n      <button onClick={() => setA(a + 1)}>Add</button>\n    </div>\n  );\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i range c\\ replace JSX block",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "ui/home.tsx",
+          "deleted": false,
+          "content": "import { useState } from \"react\";\n\nexport function Home() {\n  const [a, setA] = useState(0);\n  return (\n    <span>x</span>\n  );\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i $a\\ append line at EOF",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "notes.txt",
+          "deleted": false,
+          "content": "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -i multiple files in one invocation",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst SaleTotal = 1;\nexport const Sale = SaleTotal;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "src/b.tsx",
+          "deleted": false,
+          "content": "import React from \"react\";\nexport const B = () => <div>Sale</div>;\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: sed -n line range inspect and two -e picks",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "export const Order = OrderTotal;\n// DELETE me\n---\nbeta\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: sed s with \\n newline split in replacement",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "alpha\nb1\nb2\ngamma\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: sed backslash-newline continuation between args",
+      "suite": "coding-agent",
+      "category": "sed-edit",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "notes.txt",
+          "deleted": false,
+          "content": "ALPHA\nbeta\ngamma\ndelta\nepsilon\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: grep -rl | xargs -I{} sed -i Turkish rename",
+      "suite": "coding-agent",
+      "category": "refactor",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst SiparişTotal = 1;\nexport const Sipariş = SiparişTotal;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "src/b.tsx",
+          "deleted": false,
+          "content": "import React from \"react\";\nexport const B = () => <div>Sipariş</div>;\n"
+        },
+        {
+          "path": "src/lib/x.ts",
+          "deleted": false,
+          "content": "export const x = 'Sipariş';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: grep -rl | xargs sed -i batch rename",
+      "suite": "coding-agent",
+      "category": "refactor",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst Order2Total = 1;\nexport const Order2 = Order2Total;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "src/b.tsx",
+          "deleted": false,
+          "content": "import React from \"react\";\nexport const B = () => <div>Order2</div>;\n"
+        },
+        {
+          "path": "src/lib/x.ts",
+          "deleted": false,
+          "content": "export const x = 'Order2';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: grep -rn --include='*.tsx' scoped search",
+      "suite": "coding-agent",
+      "category": "search",
+      "exit_code": 0,
+      "stdout": "src/b.tsx:2:export const B = () => <div>Order</div>;\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: grep -rnE extended regex across codebase",
+      "suite": "coding-agent",
+      "category": "search",
+      "exit_code": 0,
+      "stdout": "src/a.ts:2:const OrderTotal = 1;\nsrc/a.ts:3:export const Order = OrderTotal;\nsrc/b.tsx:2:export const B = () => <div>Order</div>;\nsrc/lib/x.ts:1:export const x = 'Order';\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: grep -w whole-word match avoids OrderTotal",
+      "suite": "coding-agent",
+      "category": "search",
+      "exit_code": 0,
+      "stdout": "export const Order = OrderTotal;\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: grep -rl without operand and on dot",
+      "suite": "coding-agent",
+      "category": "search",
+      "exit_code": 0,
+      "stdout": "Backend/Order.cs\nBackend/Service.cs\nsrc/a.ts\nsrc/b.tsx\nsrc/lib/x.ts\n---\n./Backend/Order.cs\n./Backend/Service.cs\n./src/a.ts\n./src/b.tsx\n./src/lib/x.ts\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: find -name -not -path exclude lib",
+      "suite": "coding-agent",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "src/a.ts\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: find -exec sed -i {} + batch mutate",
+      "suite": "coding-agent",
+      "category": "refactor",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nlet OrderTotal = 1;\nexport let Order = OrderTotal;\n// DELETE me\nexport let sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "src/lib/x.ts",
+          "deleted": false,
+          "content": "export let x = 'Order';\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: find -o and grouped parentheses with -type f",
+      "suite": "coding-agent",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "src/b.tsx\nsrc/lib/x.ts\n---\nsrc/a.ts\nsrc/b.tsx\nsrc/lib/x.ts\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: find -iname case-insensitive match",
+      "suite": "coding-agent",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "./Backend/Order.cs\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: find -prune -o -print skip subdirectory",
+      "suite": "coding-agent",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "./src/a.ts\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: find -print0 | xargs -0 grep -c",
+      "suite": "coding-agent",
+      "category": "find",
+      "exit_code": 0,
+      "stdout": "src/a.ts:2\nsrc/lib/x.ts:1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: jq bump package.json version via /tmp atomic mv",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "package.json",
+          "deleted": false,
+          "content": "{\n  \"name\": \"app\",\n  \"version\": \"1.1.0\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"^3.22.0\"\n  }\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: jq add script and dependency to package.json",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "package.json",
+          "deleted": false,
+          "content": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\",\n    \"lint\": \"eslint .\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"^3.22.0\",\n    \"clsx\": \"^2.1.0\"\n  }\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: jq delete key and emit compact JSON",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "{\"name\":\"app\",\"version\":\"1.0.0\",\"scripts\":{\"build\":\"tsc\"}}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: jq extract dependencies as name@ver sorted",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "react@^18.2.0\nzod@^3.22.0\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: jq recursive merge * overlay onto package.json",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "{\"name\":\"app\",\"version\":\"2.0.0\",\"scripts\":{\"build\":\"tsc\",\"test\":\"vitest\",\"check\":\"tsc --noEmit\"},\"dependencies\":{\"react\":\"^18.2.0\",\"zod\":\"^3.22.0\"}}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: jq conditional update based on current version",
+      "suite": "coding-agent",
+      "category": "config",
+      "exit_code": 0,
+      "stdout": "bumped\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "package.json",
+          "deleted": false,
+          "content": "{\n  \"name\": \"app\",\n  \"version\": \"1.0.1\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\",\n    \"zod\": \"^3.22.0\"\n  }\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: awk extract quoted imports | sort | uniq -c",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "      1 ./lib/x\n      1 react\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: awk CSV revenue sum per item in END",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "apple 7.5\nfig 4\npear 5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: awk insert line after regex match into temp + mv",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "ui/home.tsx",
+          "deleted": false,
+          "content": "import { useState } from \"react\";\n\nexport function Home() {\n  const [a, setA] = useState(0);\n  const z = 0;\n  return (\n    <div>\n      <button onClick={() => setA(a + 1)}>Add</button>\n    </div>\n  );\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: awk regex && flag one-shot insertion",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "alpha\nX\nbeta\ngamma\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: awk printf aligned price table",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "apple | 1.50\npear  | 0.50\napple | 1.50\nfig   | 4.00\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: awk split substr index match extraction",
+      "suite": "coding-agent",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "3 b 5 6 3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: diff -u and patch -p0 single-file round-trip",
+      "suite": "coding-agent",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "alpha\nbeta\nGAMMA\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "notes.txt",
+          "deleted": false,
+          "content": "alpha\nbeta\nGAMMA\ndelta\nepsilon\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: multi-file diff -u and patch -p1 round-trip",
+      "suite": "coding-agent",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "src/a.ts:2:const CartTotal = 1;\nsrc/a.ts:3:export const Cart = CartTotal;\nsrc/b.tsx:2:export const B = () => <div>Cart</div>;\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst CartTotal = 1;\nexport const Cart = CartTotal;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "src/b.tsx",
+          "deleted": false,
+          "content": "import React from \"react\";\nexport const B = () => <div>Cart</div>;\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: diff -u and patch -R revert edit cleanly",
+      "suite": "coding-agent",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "reverted\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: sort -t, -k2,2n CSV numeric column sort",
+      "suite": "coding-agent",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "fig,1,4\napple,2,1.5\napple,3,1.5\npear,10,0.5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: cut | sort | uniq -cd find duplicate keys",
+      "suite": "coding-agent",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "      2 apple\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: long CSV top-1 frequency pipeline",
+      "suite": "coding-agent",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "      2 apple\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: head -n -1 | tail -n +2 strip first and last line",
+      "suite": "coding-agent",
+      "category": "pipeline",
+      "exit_code": 0,
+      "stdout": "beta\ngamma\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: heredoc <<'EOF' preserves JS template literals",
+      "suite": "coding-agent",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "export const n = `${1}`;\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/new.ts",
+          "deleted": false,
+          "content": "export const n = `${1}`;\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: set -e aborts on failed grep in edit script",
+      "suite": "coding-agent",
+      "category": "options",
+      "exit_code": 1,
+      "stdout": "before\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: set -o pipefail catches failing grep before sort",
+      "suite": "coding-agent",
+      "category": "options",
+      "exit_code": 0,
+      "stdout": "rc=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: set -e with || fallback continues cleanly",
+      "suite": "coding-agent",
+      "category": "options",
+      "exit_code": 0,
+      "stdout": "cnt=0\ncontinued\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: while IFS=, read -r CSV loop",
+      "suite": "coding-agent",
+      "category": "control-flow",
+      "exit_code": 0,
+      "stdout": "name:qty\napple:3\npear:10\napple:2\nfig:1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "coding-agent: subshell cd isolation and brace group file write",
+      "suite": "coding-agent",
+      "category": "subshell",
+      "exit_code": 0,
+      "stdout": "a.ts\nb.tsx\nlib\n/work\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "g.txt",
+          "deleted": false,
+          "content": "a\nb\n"
+        }
+      ]
+    },
+    {
+      "name": "coding-agent: mkdir cp -r mv rm -rf directory refactor",
+      "suite": "coding-agent",
+      "category": "vfs",
+      "exit_code": 0,
+      "stdout": "d\nd/e\nd/e/s2\nd/e/s2/a.ts\nd/e/s2/b.tsx\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "d/e/s2/a.ts",
+          "deleted": false,
+          "content": "import { x } from \"./lib/x\";\nconst OrderTotal = 1;\nexport const Order = OrderTotal;\n// DELETE me\nexport const sipariş = 'Sipariş';\n"
+        },
+        {
+          "path": "d/e/s2/b.tsx",
+          "deleted": false,
+          "content": "import React from \"react\";\nexport const B = () => <div>Order</div>;\n"
+        }
+      ]
     },
     {
       "name": "echo: basic args and single quotes",
@@ -486,6 +1229,688 @@
       "category": "pipeline",
       "exit_code": 0,
       "stdout": "l2\nl3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: ANSI-C $'...' escapes hex octal and quotes",
+      "suite": "deep-edge",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "it's\taAB\nline2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: nested double-quoted command substitution",
+      "suite": "deep-edge",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "[outer mid inner 1 2]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: empty args in \"$@\" vs \"$*\" with custom IFS",
+      "suite": "deep-edge",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "argc=4\n<><a b><><c>\nstar=[:a b::c]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: adjacent mixed quotes concatenation",
+      "suite": "deep-edge",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "single_VAL\tplain'inner'\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: variable brace disambiguation and literal dollar",
+      "suite": "deep-edge",
+      "category": "quoting",
+      "exit_code": 0,
+      "stdout": "foo_b bar $a 'foo'\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: param expansion default vs assign empty vs unset",
+      "suite": "deep-edge",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "u1||u2|e2\nset1|set1|set1\n|[]|fill|[fill]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: substring negative offset and negative length",
+      "suite": "deep-edge",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "6789|67|23456|4567\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: greedy vs lazy prefix and suffix strip",
+      "suite": "deep-edge",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "b/c/d.tar.gz|d.tar.gz|a/b/c|a\na/b/c/d.tar|a/b/c/d\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: cmdsub preserves internal newlines strips trailing",
+      "suite": "deep-edge",
+      "category": "cmdsub",
+      "exit_code": 0,
+      "stdout": "     1\t[a\n     2\t\n     3\tb]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-quote: quoting inside parameter expansion replacement",
+      "suite": "deep-edge",
+      "category": "param-exp",
+      "exit_code": 0,
+      "stdout": "a-b-c\na/B B/c\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-redir: ordering 2>&1 >file vs >file 2>&1",
+      "suite": "deep-edge",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "err2\n===r1===\nout1\nerr1\n===r2===\nout2\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "r1.txt",
+          "deleted": false,
+          "content": "out1\nerr1\n"
+        },
+        {
+          "path": "r2.txt",
+          "deleted": false,
+          "content": "out2\n"
+        }
+      ]
+    },
+    {
+      "name": "deep-redir: multiple output redirects last wins and truncates earlier",
+      "suite": "deep-edge",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "0\nhello\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "f1.txt",
+          "deleted": false,
+          "content": ""
+        },
+        {
+          "path": "f2.txt",
+          "deleted": false,
+          "content": "hello\n"
+        }
+      ]
+    },
+    {
+      "name": "deep-redir: /dev/null as stdin and stdout sink",
+      "suite": "deep-edge",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "0\nvisible\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-redir: compound redirect on if and while blocks",
+      "suite": "deep-edge",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "yes1\nyes2\nw0\nw1\nw2\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "if_out.txt",
+          "deleted": false,
+          "content": "yes1\nyes2\nw0\nw1\nw2\n"
+        }
+      ]
+    },
+    {
+      "name": "deep-redir: backslash-escaped heredoc delimiter suppresses expansion",
+      "suite": "deep-edge",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "$X $((1+1))\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-redir: heredoc piped directly into grep and wc",
+      "suite": "deep-edge",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-redir: here-string <<< preserves quotes and spaces",
+      "suite": "deep-edge",
+      "category": "heredoc",
+      "exit_code": 0,
+      "stdout": "[a   b]\n[  a   b  ]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-redir: append creates new file and truncates with >|",
+      "suite": "deep-edge",
+      "category": "redirect",
+      "exit_code": 0,
+      "stdout": "first\nsecond\nreplaced\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "created.txt",
+          "deleted": false,
+          "content": "replaced\n"
+        }
+      ]
+    },
+    {
+      "name": "deep-awk: multi-rule execution order on same record",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "R1:alpha\nR2:alpha\nR3:alpha\nR2:beta\nR2:gamma\nR2:delta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: FS regex and custom OFS output separator",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "4|a|b|c|d\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: sub vs gsub return count and & backreference",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "1 [cat] bat hat\n3 (cat) (bat) (hat)\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: associative array delete and in operator",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "0 1 2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: printf width precision hex and string truncation",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "abc   |00042|ff|  3.14\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: NR vs FNR across two input files",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "a.txt 1 1 line1\na.txt 2 2 line2\na.txt 3 3 line3\nb.txt 4 1 row1\nb.txt 5 2 row2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: ternary operator and string concatenation",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "beta=HI(20)\nalpha=LO(10)\ngamma=LO(10)\ndelta=LO(5)\nepsilon=HI(20)\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: next statement skips remaining rules",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "KEEP:alpha\nSKIP\nKEEP:gamma\nKEEP:delta\nKEEP:epsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-awk: user-defined recursive function",
+      "suite": "deep-edge",
+      "category": "awk",
+      "exit_code": 0,
+      "stdout": "0 1 1 2 3 5 8 13 \n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: hold space h/g/x swap and reverse",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "epsilon\ndelta\ngamma\nbeta\nalpha\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: branch label :a and conditional t loop",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "1,234,567\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: unconditional branch b skips transformation",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "> alpha\n> beta\ngamma\n> delta\n> epsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: negated address /pat/!d and range block negation",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha\nbeta\ngamma\ndelta\n---\nbeta\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: N command joins pairs of lines",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha beta\ngamma delta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: first~step address 1~2 and 2~2",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha\ngamma\nepsilon\n---\nbeta\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: 0,/re/ first-match-only substitution",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "Alpha\nbeta\ngamma\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: regex,+N relative range delete",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sed: -z NUL-separated multiline substitution",
+      "suite": "deep-edge",
+      "category": "sed",
+      "exit_code": 0,
+      "stdout": "alpha\nBG\ndelta\nepsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: reduce summing and object construction",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\"Ada\":90,\"Bob\":70,\"Cy\":85}\n245\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: with_entries key and value transform",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\"B\":20,\"C\":30}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: group_by and unique_by",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[{\"role\":\"eng\",\"names\":[\"Ada\",\"Cy\"]},{\"role\":\"ops\",\"names\":[\"Bob\"]}]\n[\"eng\",\"ops\"]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: @csv and @tsv formatting",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "\"Ada\",\"eng\",90\n\"Bob\",\"ops\",70\n\"Cy\",\"eng\",85\n---\nAda\t90\nBob\t70\nCy\t85\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: string interpolation with computed expressions",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "Ada [ENG] = 95\nBob [OPS] = 75\nCy [ENG] = 90\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: alternative // with false and null semantics",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"fallback1\",\"fallback2\",\"fallback3\",3]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: flatten, add, min_by, max_by",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "15\n{\"min\":\"Bob\",\"max\":\"Ada\"}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: try/catch and optional ? operator",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "[\"err\",\"err\",5]\n[5]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-jq: ascii_downcase, ascii_upcase, split, join, test",
+      "suite": "deep-edge",
+      "category": "jq",
+      "exit_code": 0,
+      "stdout": "{\"lo\":\"hello-world-123\",\"hi\":\"HELLO-WORLD-123\",\"parts\":[\"Hello\",\"World\",\"123\"],\"rejoined\":\"Hello:World:123\",\"has_num\":true}\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: -o multiple matches per line",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "12\n345\n6\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: overlapping -A1 -B1 context merges without separator",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "1-l1\n2:MATCH1\n3-l3\n4:MATCH2\n5-l5\n--\n7-l7\n8:MATCH3\n9-l9\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: -x exact whole-line match",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "beta\nrc=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: -L files without match",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "a.txt\nnotes.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: -m max-count with -n line numbers",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "2:MATCH1\n4:MATCH2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-grep: -F fixed string with regex metacharacters",
+      "suite": "deep-edge",
+      "category": "grep",
+      "exit_code": 0,
+      "stdout": "a[0]+$b\n^a[0]+$b$\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sort: multi-key tie-breaker numeric asc then name desc",
+      "suite": "deep-edge",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "delta,5,ops\ngamma,10,eng\nalpha,10,ops\nepsilon,20,sales\nbeta,20,eng\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sort: -f case-insensitive and -b ignore leading blanks",
+      "suite": "deep-edge",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "  ALPHA\nalpha\n  Beta\ngamma\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-sort: -n negative numbers and decimals",
+      "suite": "deep-edge",
+      "category": "sort",
+      "exit_code": 0,
+      "stdout": "-10\n-2.5\n0\n2\n2.5\n10\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-uniq: -c, -d, -u adjacent-only behavior",
+      "suite": "deep-edge",
+      "category": "uniq",
+      "exit_code": 0,
+      "stdout": "      1 Foo\n      1 foo\n      1 FOO\n      1 bar\n      1 Bar\n      1 baz\n      1 foo\n---\n---\nFoo\nfoo\nFOO\nbar\nBar\nbaz\nfoo\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-uniq: -ic case-insensitive preserves first occurrence",
+      "suite": "deep-edge",
+      "category": "uniq",
+      "exit_code": 0,
+      "stdout": "      3 Foo\n      2 bar\n      1 baz\n      1 foo\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-cut: --complement drops selected fields",
+      "suite": "deep-edge",
+      "category": "cut",
+      "exit_code": 0,
+      "stdout": "beta,eng\nalpha,ops\ngamma,eng\ndelta,ops\nepsilon,sales\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-cut: open-ended ranges -f2- and -f-2",
+      "suite": "deep-edge",
+      "category": "cut",
+      "exit_code": 0,
+      "stdout": "20,eng\n10,ops\n10,eng\n5,ops\n20,sales\n---\nbeta,20\nalpha,10\ngamma,10\ndelta,5\nepsilon,20\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-tr: -cs complement squeeze tokenize words",
+      "suite": "deep-edge",
+      "category": "tr",
+      "exit_code": 0,
+      "stdout": "Hello\nworld\nfoo\nbar\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-tr: delete digits and punctuation classes",
+      "suite": "deep-edge",
+      "category": "tr",
+      "exit_code": 0,
+      "stdout": "abc\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-comm: full 3-column output and -13 column 2 only",
+      "suite": "deep-edge",
+      "category": "comm",
+      "exit_code": 0,
+      "stdout": "alpha\n\t\tbeta\n\t\tdelta\n\teta\n\tgamma\nzeta\n---\neta\ngamma\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-paste: -s serial with cycling multi-char delimiters",
+      "suite": "deep-edge",
+      "category": "paste",
+      "exit_code": 0,
+      "stdout": "alpha,beta;gamma,delta;epsilon\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-nl: -ba number all lines including blanks with -s separator",
+      "suite": "deep-edge",
+      "category": "nl",
+      "exit_code": 0,
+      "stdout": "     1: first\n     2: \n     3: second\n     4: \n     5: \n     6: third\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-fold: -s word boundary wrap vs hard -w wrap",
+      "suite": "deep-edge",
+      "category": "fold",
+      "exit_code": 0,
+      "stdout": "one two \nthree four \nfive six \nseven eight\nshort\n---\none two thre\ne four five \nsix seven ei\nght\nshort\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-wc: multiple files default columns and total",
+      "suite": "deep-edge",
+      "category": "wc",
+      "exit_code": 0,
+      "stdout": " 3  3 18 a.txt\n 2  2 10 b.txt\n 5  5 31 notes.txt\n10 10 59 total\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-head-tail: head -n -2, tail -n +3, and -c bytes",
+      "suite": "deep-edge",
+      "category": "head-tail",
+      "exit_code": 0,
+      "stdout": "alpha\nbeta\ngamma\n---\ngamma\ndelta\nepsilon\n---\nalpha\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-xargs: -n 2, -r on empty, and -I multiple replacements",
+      "suite": "deep-edge",
+      "category": "xargs",
+      "exit_code": 0,
+      "stdout": "pair: a b\npair: c d\npair: e\nx=x\ny=y\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-printf: width, left-align, precision, hex, octal, reuse",
+      "suite": "deep-edge",
+      "category": "printf",
+      "exit_code": 0,
+      "stdout": "[hi   |   wo|0007|100|FF]\n[a    |   bc|0012|10|F]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-printf: %b escape interpretation and %% literal",
+      "suite": "deep-edge",
+      "category": "printf",
+      "exit_code": 0,
+      "stdout": "a\tb\nc 100%\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-arith: precedence, short-circuit &&/||, bitwise ~ ^ & |",
+      "suite": "deep-edge",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "0 0\n1 0\n-1 14\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-arith: base#number and nested ternary",
+      "suite": "deep-edge",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "42 255 35\n-10\n0\n10\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "deep-arith: comma operator and compound shift-assign",
+      "suite": "deep-edge",
+      "category": "arithmetic",
+      "exit_code": 0,
+      "stdout": "5 5\n",
       "stderr": "",
       "changes": []
     },
@@ -1579,6 +3004,617 @@
       "category": "diff",
       "exit_code": 0,
       "stdout": "same=0\ndiff=1\n@@ -1,4 +1,5 @@\n line1\n-line2\n+line2-edited\n line3\n line4\n+line5\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: ln -s relative symlink and cat through it",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "target.txt\nalpha\nbeta\ngamma\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: ln -s absolute symlink and readlink",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "/work/target.txt\nalpha\nbeta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: readlink -f resolves chained symlinks",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "l1.txt\n/work/target.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: realpath resolves symlink to canonical target",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "/work/dir/nested.txt\n/work/dir/nested.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: realpath -s preserves symlink without dereferencing",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "/work/link.txt\n/work/target.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: ln -sf overwrites existing symlink target",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "target.txt\nother.txt\none\ntwo\nthree\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: grep reads through symlinked file",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "3:gamma\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: write through symlink updates target file",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "one\ntwo\nthree\nfour\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "other.txt",
+          "deleted": false,
+          "content": "one\ntwo\nthree\nfour\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-symlink: rm removes symlink but preserves target",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "link_gone\n4 target.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: test -L and -h distinguish symlink vs regular file",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "is_L\nis_h\nis_f\ntarget_not_L\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: dangling symlink test -L true and test -e false",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "is_L\nnot_e\nnonexistent.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: find -type l lists only symlinks",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "./dir/l_b\n./l_a\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: stat -c %F identifies symbolic link",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "symbolic link\nregular file\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: symlink to directory traversal and cat",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "nested line 1\nnested line 2\n/work/dir/nested.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: readlink on regular file exits 1",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "rc=1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-symlink: cyclic symlink loop fails cleanly with nonzero exit",
+      "suite": "v1-features",
+      "category": "symlink",
+      "exit_code": 0,
+      "stdout": "loop_err\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-patch: apply basic unified diff from stdin",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "alpha\nBETA\ngamma\ndelta\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "target.txt",
+          "deleted": false,
+          "content": "alpha\nBETA\ngamma\ndelta\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: apply patch with -p1 stripping a/ and b/",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "foo = 100\nbar = 2\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.txt",
+          "deleted": false,
+          "content": "foo = 100\nbar = 2\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: apply patch with -i patchfile and -s silent",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "one\ntwo\ntwo-and-half\nthree\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "other.txt",
+          "deleted": false,
+          "content": "one\ntwo\ntwo-and-half\nthree\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: reverse applied patch with -R",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "GAMMA\nalpha\nbeta\ngamma\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-patch: multi-file unified diff with -p1",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "foo = 10\nbar = 2\nbaz = 3\nqux = 40\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "src/a.txt",
+          "deleted": false,
+          "content": "foo = 10\nbar = 2\n"
+        },
+        {
+          "path": "src/b.txt",
+          "deleted": false,
+          "content": "baz = 3\nqux = 40\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: create new file from /dev/null",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "hello\nnew file\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "created.txt",
+          "deleted": false,
+          "content": "hello\nnew file\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: delete file to /dev/null",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "deleted\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "other.txt",
+          "deleted": true,
+          "content": ""
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: apply multi-hunk patch to one file",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "line1\nLINE2\nline3\nline4\nline5\nline6\nline7\nline8\nLINE9\nline10\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "multi.txt",
+          "deleted": false,
+          "content": "line1\nLINE2\nline3\nline4\nline5\nline6\nline7\nline8\nLINE9\nline10\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: --dry-run checks patch without modifying file",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "rc=0\nalpha\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-patch: -o writes patched result to alternate output file",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "alpha\nbeta\ngamma\ndelta\n---\nalpha\nbeta\ngamma\nDELTA\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "patched_out.txt",
+          "deleted": false,
+          "content": "alpha\nbeta\ngamma\nDELTA\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-patch: reject mismatched hunk exits 1 and keeps target",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "rc=1\nalpha\nbeta\ngamma\ndelta\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-patch: diff -u piped directly into patch round-trip",
+      "suite": "v1-features",
+      "category": "patch",
+      "exit_code": 0,
+      "stdout": "matched\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "target.txt",
+          "deleted": false,
+          "content": "alpha\nBETA\ngamma\nDELTA\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-assoc: declare -A literal init and key lookup",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "localhost:8080:prod\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: insert, overwrite, and read multiple keys",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "a=99 b=2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: length ${#m[@]} and sorted keys ${!m[@]}",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "len=3\na\nm\nz\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: iterate keys and values deterministically",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "alice=95\nbob=80\ncarol=90\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: unset single key updates length and remaining keys",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "len=2\nx\nz\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: keys with spaces and punctuation",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "1=[hello world] 2=[path_val] len=2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: missing key expands empty and supports :- default",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "[]|def1|def2|v\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: [[ -v m[key] ]] membership test",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "has_present\nhas_empty\nno_absent\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: word frequency counter using declare -A",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "apple:3\nbanana:2\ncherry:1\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-assoc: local -A scoped inside function",
+      "suite": "v1-features",
+      "category": "assoc-array",
+      "exit_code": 0,
+      "stdout": "in=inner\nout=outer\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: short boolean flags and OPTIND",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "opt=a ind=2\nopt=b ind=3\nopt=c ind=4\nfinal_ind=4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: option arguments a:b: with OPTARG",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "a=foo\nb=bar\nrest=baz\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: combined short flags -ab and attached arg -bval",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "a:none\nb:none\nc:val1\nd:val2\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: silent mode leading colon unknown option and missing arg",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "opt=? arg=x\nopt=: arg=a\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: double-dash -- terminates option parsing",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "opt=a\nrest=-b foo\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: custom argument list passed to getopts",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "v=true\nf=config.toml\nind=4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: getopts inside function with local OPTIND",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "fn:v=1\nfn:n=5\nargs=file1 file2\nfn:n=9\nargs=file3\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-getopts: shift OPTIND-1 leaves remaining positional args",
+      "suite": "v1-features",
+      "category": "getopts",
+      "exit_code": 0,
+      "stdout": "k:val1\nf:flag\nk:val2\nn=2 1=[pos1] 2=[pos 2]\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 +%Y-%m-%d and %FT%TZ",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "2023-11-14\n2023-11-14T22:13:20Z\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 +%s epoch round-trip",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "1700000000\n1700000000\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d @1700000000 -Iseconds and -Idate",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "2023-11-14T22:13:20+00:00\n2023-11-14\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d leap year 2024-02-29 12:30:00",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "2024-02-29 12:30:00 4 060\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d ISO-8601 weekday names and day-of-year",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "Tue Tuesday Nov November 2 2 318 UTC +0000\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d @0 Unix epoch start",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "1970-01-01T00:00:00Z 0 Thu 4\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u -d relative offsets +1 day and -2 hours",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "2023-11-15T22:13:20Z\n2023-11-14T20:13:20Z\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-date: date -u --rfc-3339=seconds and format escapes %% %n %t",
+      "suite": "v1-features",
+      "category": "date",
+      "exit_code": 0,
+      "stdout": "2023-11-14 22:13:20+00:00\n2023%\t11\n14\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-hash: sha256sum on regular file and empty file",
+      "suite": "v1-features",
+      "category": "sha256sum",
+      "exit_code": 0,
+      "stdout": "927c9bb49935d22cfef1df0fd954eb8011420a9b1ec2350d65647accf201bbe9  target.txt\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-hash: sha256sum on stdin with dash",
+      "suite": "v1-features",
+      "category": "sha256sum",
+      "exit_code": 0,
+      "stdout": "9941c91b616a1b03080898d7d75fc0aa6443a404e7920677084239d9f242faed  -\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  -\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-hash: sha256sum -c check mode valid and mismatch",
+      "suite": "v1-features",
+      "category": "sha256sum",
+      "exit_code": 0,
+      "stdout": "target.txt: OK\nother.txt: OK\nok_rc=0\ntarget.txt: OK\nother.txt: FAILED\nbad_rc=1\n",
+      "stderr": "",
+      "changes": [
+        {
+          "path": "other.txt",
+          "deleted": false,
+          "content": "one\ntwo\nthree\ntampered\n"
+        }
+      ]
+    },
+    {
+      "name": "v1-hash: sha256sum on CRLF and UTF-8 files",
+      "suite": "v1-features",
+      "category": "sha256sum",
+      "exit_code": 0,
+      "stdout": "8f9e99332aa14be2fd8e6e7052c0a42ecedf771020a3293170dfefa344da59ac  crlf.txt\n622de813102d54ab78d8ca0c7e2c20d4ecac1a34fa788f9626add376f3a97d16  utf8.txt\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-mktemp: mktemp creates unique file writable and removable",
+      "suite": "v1-features",
+      "category": "mktemp",
+      "exit_code": 0,
+      "stdout": "unique_ok\npayload\ncleaned\n",
+      "stderr": "",
+      "changes": []
+    },
+    {
+      "name": "v1-mktemp: mktemp -d creates directory and respects template prefix",
+      "suite": "v1-features",
+      "category": "mktemp",
+      "exit_code": 0,
+      "stdout": "dir_ok\nprefix_ok\nhi\nremoved\n",
       "stderr": "",
       "changes": []
     },
