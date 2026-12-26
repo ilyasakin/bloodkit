@@ -10,8 +10,11 @@ pub struct CmdResult {
 struct SavedVar {
     scalar: Option<str>
     array: Option<Map<u64, str>>
+    assoc_array: Option<std.SecureMap<str, str>>
     was_exported: bool
     was_int: bool
+    getopts_char_idx: u64 = 0
+    getopts_last_optind: u64 = 1
 }
 
 struct StdinBuf {
@@ -71,12 +74,12 @@ pub struct ShellState {
     last_status: i32
     steps: u64
     max_steps: u64
-    arrays: Map<str, Map<u64, str>>
+    arrays: std.SecureMap<str, Map<u64, str>>
     int_vars: Set<str>
-    functions: Map<str, Command>
+    functions: std.SecureMap<str, Command>
     pos_params: Vec<str>
     script_name: str
-    local_frames: Vec<Map<str, SavedVar>>
+    local_frames: Vec<std.SecureMap<str, SavedVar>>
     call_depth: u64
     loop_depth: u64
     opt_errexit: bool
@@ -87,22 +90,51 @@ pub struct ShellState {
     shopt_dotglob: bool
     shopt_nocasematch: bool
     bash_rematch: Vec<str>
+    sip_key: std.crypto.SipKey
+    secure_vars: std.SecureMap<str, str>
+    assoc_arrays: std.SecureMap<str, std.SecureMap<str, str>>
+    limits: SandboxLimits = SandboxLimits {}
+    policy: GuardPolicy = GuardPolicy {}
+    virtual_epoch: i64 = 1700000000
+    loop_iters: u64 = 0
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+    getopts_char_idx: u64 = 0
+    getopts_last_optind: u64 = 1
 }
 
 pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> ShellState {
+    ShellState.new_with_config(cwd, files, env, SandboxLimits {}, GuardPolicy {}, 1700000000)
+}
+
+pub fn ShellState.new_with_config(
+    cwd: str,
+    files: Vec<FileEntry>,
+    env: Vec<EnvEntry>,
+    limits: SandboxLimits,
+    policy: GuardPolicy,
+    virtual_epoch: i64
+) -> ShellState {
     let norm_cwd = normalize_path("/", cwd)
     let vfs = Vfs.new(norm_cwd)
     for f in files {
         vfs.seed_file(f.path, f.content)
     }
+    let sip_key = derive_sip_key(norm_cwd, virtual_epoch)
     let vars = Map.new<str, str>()
+    let secure_vars = std.SecureMap.with_key<str, str>(sip_key)
     let exported = Set.new<str>()
     vars.insert("PWD", norm_cwd.clone())
+    secure_vars.insert("PWD", norm_cwd.clone())
+    secure_vars.insert("OPTIND", "1")
+    secure_vars.insert("OPTERR", "1")
     exported.insert("PWD")
     for e in env {
         vars.insert(e.key.clone(), e.value.clone())
+        secure_vars.insert(e.key.clone(), e.value.clone())
         exported.insert(e.key.clone())
     }
+    let eff_steps = limits.effective_max_steps()
     ShellState {
         vfs
         cwd: norm_cwd
@@ -110,10 +142,10 @@ pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> Sh
         exported
         last_status: 0
         steps: 0
-        max_steps: 100000
-        arrays: Map.new<str, Map<u64, str>>()
+        max_steps: eff_steps
+        arrays: std.SecureMap.with_key<str, Map<u64, str>>(sip_key)
         int_vars: Set.new<str>()
-        functions: Map.new<str, Command>()
+        functions: std.SecureMap.with_key<str, Command>(sip_key)
         pos_params: []
         script_name: "bash"
         local_frames: []
@@ -127,7 +159,30 @@ pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> Sh
         shopt_dotglob: false
         shopt_nocasematch: false
         bash_rematch: []
+        sip_key
+        secure_vars
+        assoc_arrays: std.SecureMap.with_key<str, std.SecureMap<str, str>>(sip_key)
+        limits
+        policy: policy.clone()
+        virtual_epoch
+        loop_iters: 0
+        stdout_truncated: false
+        stderr_truncated: false
+        getopts_char_idx: 0
+        getopts_last_optind: 1
     }
+}
+
+pub fn ShellState.configure(
+    mut st: ShellState,
+    limits: SandboxLimits,
+    policy: GuardPolicy,
+    virtual_epoch: i64
+) -> () {
+    st.limits = limits
+    st.max_steps = limits.effective_max_steps()
+    st.policy = policy.clone()
+    st.virtual_epoch = virtual_epoch
 }
 
 priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
@@ -157,22 +212,39 @@ priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
         shopt_dotglob: st.shopt_dotglob
         shopt_nocasematch: st.shopt_nocasematch
         bash_rematch: st.bash_rematch.clone()
+        sip_key: st.sip_key
+        secure_vars: st.secure_vars.clone()
+        assoc_arrays: st.assoc_arrays.clone()
+        limits: st.limits
+        policy: st.policy.clone()
+        virtual_epoch: st.virtual_epoch
+        loop_iters: st.loop_iters
+        stdout_truncated: false
+        stderr_truncated: false
+        getopts_char_idx: st.getopts_char_idx
+        getopts_last_optind: st.getopts_last_optind
     }
 }
 
 priv fn ShellState.restore_vfs_from_subshell(mut st: ShellState, mut sub: ShellState) -> () {
     st.vfs = std.mem.replace(mut sub.vfs, Vfs.new("/"))
     st.steps = sub.steps
+    st.loop_iters = sub.loop_iters
 }
 
 pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) -> CmdResult {
+    st.stdout_truncated = false
+    st.stderr_truncated = false
     let sb = StdinBuf { data: stdin.clone(), pos: 0 }
     let res = st.eval_list(prog, mut sb, false)
+    let max_out = st.limits.effective_max_output_bytes()
+    let final_out = truncate_str_bounded(res.stdout, max_out, mut st.stdout_truncated)
+    let final_err = truncate_str_bounded(res.stderr, max_out, mut st.stderr_truncated)
     let should_exit = res.flow is FlowKind.Exit { .. }
     CmdResult {
         exit_code: res.exit_code
-        stdout: res.stdout
-        stderr: res.stderr
+        stdout: final_out
+        stderr: final_err
         should_exit
     }
 }
@@ -180,6 +252,7 @@ pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) ->
 priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
     let total_out = ""
     let total_err = ""
+    let max_out = st.limits.effective_max_output_bytes()
     let status: i32 = 0
     let count = prog.items.len()
     for idx in 0..count {
@@ -203,8 +276,8 @@ priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf
         let pl = prog.items[idx].pipeline.clone()
         let pl_negated = pl.negated
         let res = st.eval_pipeline(pl, mut sb, in_cond || next_is_bool)
-        total_out.push(res.stdout)
-        total_err.push(res.stderr)
+        push_bounded_str(mut total_out, res.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, res.stderr, max_out, mut st.stderr_truncated)
         status = res.exit_code
         st.last_status = status
         match res.flow {
@@ -283,7 +356,8 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
             merged.push(res.stderr)
             cur_in = merged
         } else {
-            combined_err.push(res.stderr)
+            let max_out = st.limits.effective_max_output_bytes()
+            push_bounded_str(mut combined_err, res.stderr, max_out, mut st.stderr_truncated)
             cur_in = res.stdout.clone()
         }
         last_out = res.stdout
@@ -389,10 +463,11 @@ priv fn ShellState.eval_if(
 ) -> EvalResult {
     let total_out = ""
     let total_err = ""
+    let max_out = st.limits.effective_max_output_bytes()
     for br in branches {
         let cres = st.eval_list(br.cond, mut sb, true)
-        total_out.push(cres.stdout)
-        total_err.push(cres.stderr)
+        push_bounded_str(mut total_out, cres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, cres.stderr, max_out, mut st.stderr_truncated)
         st.last_status = cres.exit_code
         if !(cres.flow is FlowKind.None) {
             return EvalResult {
@@ -404,8 +479,8 @@ priv fn ShellState.eval_if(
         }
         if cres.exit_code == 0 {
             let bres = st.eval_list(br.body, mut sb, in_cond)
-            total_out.push(bres.stdout)
-            total_err.push(bres.stderr)
+            push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+            push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
             return EvalResult {
                 exit_code: bres.exit_code
                 stdout: total_out
@@ -416,8 +491,8 @@ priv fn ShellState.eval_if(
     }
     if else_body is .Some(eb) {
         let eres = st.eval_list(eb, mut sb, in_cond)
-        total_out.push(eres.stdout)
-        total_err.push(eres.stderr)
+        push_bounded_str(mut total_out, eres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, eres.stderr, max_out, mut st.stderr_truncated)
         return EvalResult {
             exit_code: eres.exit_code
             stdout: total_out
@@ -465,19 +540,27 @@ priv fn ShellState.eval_for_in(
 
     let total_out = ""
     let total_err = exp_err
+    let max_out = st.limits.effective_max_output_bytes()
+    let max_iters = st.limits.effective_max_loop_iters()
     let last_code: i32 = 0
     st.loop_depth += 1
     for item in items {
         st.steps += 1
         if st.steps > st.max_steps {
             st.loop_depth -= 1
-            total_err.push("bloodkit: execution step limit exceeded\n")
+            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        st.loop_iters += 1
+        if st.loop_iters > max_iters {
+            st.loop_depth -= 1
+            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         st.set_scalar(var_name, item)
         let bres = st.eval_list(body, mut sb, in_cond)
-        total_out.push(bres.stdout)
-        total_err.push(bres.stderr)
+        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -538,6 +621,8 @@ priv fn ShellState.eval_for_arith(
 ) -> EvalResult {
     let total_out = ""
     let total_err = ""
+    let max_out = st.limits.effective_max_output_bytes()
+    let max_iters = st.limits.effective_max_loop_iters()
     let init_trim = init.trim()
     if !init_trim.is_empty() {
         match st.eval_arith_str(init_trim, mut total_err) {
@@ -557,7 +642,13 @@ priv fn ShellState.eval_for_arith(
         st.steps += 1
         if st.steps > st.max_steps {
             st.loop_depth -= 1
-            total_err.push("bloodkit: execution step limit exceeded\n")
+            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        st.loop_iters += 1
+        if st.loop_iters > max_iters {
+            st.loop_depth -= 1
+            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         if !cond_trim.is_empty() {
@@ -575,8 +666,8 @@ priv fn ShellState.eval_for_arith(
             }
         }
         let bres = st.eval_list(body, mut sb, in_cond)
-        total_out.push(bres.stdout)
-        total_err.push(bres.stderr)
+        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -645,18 +736,26 @@ priv fn ShellState.eval_while(
 ) -> EvalResult {
     let total_out = ""
     let total_err = ""
+    let max_out = st.limits.effective_max_output_bytes()
+    let max_iters = st.limits.effective_max_loop_iters()
     let last_code: i32 = 0
     st.loop_depth += 1
     while true {
         st.steps += 1
         if st.steps > st.max_steps {
             st.loop_depth -= 1
-            total_err.push("bloodkit: execution step limit exceeded\n")
+            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+        }
+        st.loop_iters += 1
+        if st.loop_iters > max_iters {
+            st.loop_depth -= 1
+            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         let cres = st.eval_list(cond, mut sb, true)
-        total_out.push(cres.stdout)
-        total_err.push(cres.stderr)
+        push_bounded_str(mut total_out, cres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, cres.stderr, max_out, mut st.stderr_truncated)
         st.last_status = cres.exit_code
         if !(cres.flow is FlowKind.None) {
             st.loop_depth -= 1
@@ -672,8 +771,8 @@ priv fn ShellState.eval_while(
             break
         }
         let bres = st.eval_list(body, mut sb, in_cond)
-        total_out.push(bres.stdout)
-        total_err.push(bres.stderr)
+        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -738,6 +837,7 @@ priv fn ShellState.eval_case(
     }
     let total_out = ""
     let total_err = exp_err
+    let max_out = st.limits.effective_max_output_bytes()
     let last_code: i32 = 0
     let fallthrough = false
     for item in items {
@@ -758,8 +858,8 @@ priv fn ShellState.eval_case(
         }
         if matched {
             let bres = st.eval_list(item.body, mut sb, in_cond)
-            total_out.push(bres.stdout)
-            total_err.push(bres.stderr)
+            push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+            push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
             last_code = bres.exit_code
             st.last_status = last_code
             if !(bres.flow is FlowKind.None) {
@@ -893,7 +993,41 @@ priv fn ShellState.eval_unary_test(st: ShellState, op: str, val: str) -> bool {
     if op == "-z" { return val.is_empty() }
     if op == "-n" { return !val.is_empty() }
     if op == "-v" {
-        return st.vars.contains(val) || st.arrays.contains(val)
+        if val.ends_with("]") {
+            let lb_opt: Option<u64> = try { .Some(val.find("[")?) } catch { NotFound {} => .None }
+            if lb_opt is .Some(lb) {
+                let aname = slice_str(val, 0, lb)
+                let sub = slice_str(val, lb + 1, val.len() - 1)
+                if st.assoc_arrays.get_view(aname) is .Some(assoc) {
+                    if sub == "@" || sub == "*" {
+                        return !assoc.is_empty()
+                    }
+                    return assoc.contains(sub)
+                }
+                if st.arrays.get_view(aname) is .Some(arr) {
+                    if sub == "@" || sub == "*" {
+                        return !arr.is_empty()
+                    }
+                    if parse_i64_opt(sub.trim()) is .Some(idx) {
+                        if resolve_array_index(arr, idx) is .Some(k) {
+                            return arr.contains(k)
+                        }
+                    }
+                    return false
+                }
+                return false
+            }
+        }
+        if st.secure_vars.contains(val) {
+            return true
+        }
+        if st.arrays.get_view(val) is .Some(arr) {
+            return arr.contains(0)
+        }
+        if st.assoc_arrays.get_view(val) is .Some(assoc) {
+            return assoc.contains("0")
+        }
+        return false
     }
     let abs = st.vfs.resolve(st.cwd, val)
     if op == "-e" || op == "-a" { return st.vfs.exists(abs) }
@@ -916,7 +1050,7 @@ priv fn ShellState.eval_unary_test(st: ShellState, op: str, val: str) -> bool {
 
 enum LeadingAssign {
     Scalar { name: str, append: bool, word: Word }
-    ArrayElem { name: str, index_raw: str, append: bool, word: Word }
+    ArrayElem { name: str, key_word: Word, append: bool, word: Word }
     ArrayLit { name: str, append: bool, elements: Vec<Word> }
 }
 
@@ -1047,7 +1181,7 @@ priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, m
             st.restore_saved_vars(saved_vars)
             return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
         }
-        let _ = st.exported.insert(var_name)
+        st.mark_exported(var_name)
     }
 
     let cmd_name = argv[0].clone()
@@ -1085,9 +1219,14 @@ priv fn ShellState.dispatch_command(
     mut sb: StdinBuf,
     bypass_funcs: bool
 ) -> EvalResult {
+    // 0. GuardPolicy command allowlist / denylist check
+    if check_command_allowed(st.policy, cmd_name) is .Err(msg) {
+        return EvalResult.err(126, msg)
+    }
+
     // 1. User-defined shell functions
     if !bypass_funcs {
-        if st.functions.lookup(cmd_name) is .Some(func_body) {
+        if st.functions.get_cloned(cmd_name) is .Some(func_body) {
             return st.eval_function_call(func_body, args, mut sb)
         }
     }
@@ -1113,17 +1252,50 @@ priv fn ShellState.dispatch_command(
         "declare" | "typeset" => return st.builtin_declare_str(args)
         "type" => return st.builtin_type(args)
         "command" => return st.builtin_command(args, mut sb)
+        "getopts" => return st.builtin_getopts(args)
         "test" => return st.builtin_test_eval(args, false)
         "[" => return st.builtin_test_eval(args, true)
         _ => {}
     }
 
-    // 3. Fall through to dispatch_builtin
+    // 3. GuardPolicy + VFS limits check for mutating builtins
     let stdin_str = sb.remaining()
+    if check_mutating_builtin_guard(st.vfs, st.cwd, st.policy, st.limits, cmd_name, args, stdin_str.len()) is .Err(msg) {
+        return EvalResult.err(1, msg)
+    }
+
+    // 4. Fall through to dispatch_builtin
     if consumes_all_stdin(cmd_name, args) {
         sb.pos = sb.data.len()
     }
     let res = dispatch_builtin(mut st, cmd_name, args, stdin_str)
+
+    // Sync any state updated directly in st.vars by legacy builtins (`cd`, `printf -v`)
+    if cmd_name == "cd" {
+        if st.vars.lookup("PWD") is .Some(p) {
+            st.secure_vars.insert("PWD", p)
+        }
+        if st.vars.lookup("OLDPWD") is .Some(op) {
+            st.secure_vars.insert("OLDPWD", op)
+        }
+    } else if cmd_name == "printf" {
+        let pi: u64 = 0
+        while pi + 1 < args.len() {
+            if args[pi] == "-v" {
+                let vname = args[pi + 1]
+                if st.vars.lookup(vname) is .Some(val) {
+                    st.set_scalar(vname, val)
+                    if !st.exported.contains(vname) && !is_compat_var(vname) {
+                        let _ = st.vars.remove(vname)
+                    }
+                }
+                break
+            }
+            if args[pi] == "--" { break }
+            pi += 1
+        }
+    }
+
     EvalResult.from_cmd(res)
 }
 
@@ -1149,13 +1321,18 @@ priv fn ShellState.eval_function_call(
     args: Vec<str>,
     mut sb: StdinBuf
 ) -> EvalResult {
-    if st.call_depth >= 64 {
-        return EvalResult.err(1, "bloodkit: maximum function recursion depth exceeded\n")
+    if st.call_depth >= st.limits.effective_max_call_depth() {
+        return EvalResult {
+            exit_code: 1
+            stdout: ""
+            stderr: "bloodkit: maximum function recursion depth exceeded\n"
+            flow: FlowKind.Exit { code: 1 }
+        }
     }
     let saved_params = std.mem.replace(mut st.pos_params, move args.clone())
     let saved_loop_depth = st.loop_depth
     st.loop_depth = 0
-    st.local_frames.push(Map.new<str, SavedVar>())
+    st.local_frames.push(std.SecureMap.with_key<str, SavedVar>(st.sip_key))
     st.call_depth += 1
 
     let res = st.eval_command(func_body, mut sb, false)
@@ -1184,7 +1361,7 @@ priv fn ShellState.pop_local_frame(mut st: ShellState) -> () {
     let frame = st.local_frames[last_idx].clone()
     st.local_frames.truncate(last_idx)
     for k in frame.keys_view() {
-        if frame.lookup(k) is .Some(sv) {
+        if frame.get_view(k) is .Some(sv) {
             st.restore_var(k, sv)
         }
     }
@@ -1286,6 +1463,12 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd1 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, res.stdout.len()) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.truncate_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1301,6 +1484,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd1 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    let proj = (st.vfs.file_size(abs) ?? 0) + res.stdout.len()
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, proj) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.touch_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1316,6 +1506,12 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd2 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, res.stderr.len()) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.truncate_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1331,6 +1527,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd2 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    let proj = (st.vfs.file_size(abs) ?? 0) + res.stderr.len()
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, proj) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.touch_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1347,6 +1550,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd2 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    let proj = res.stdout.len() + res.stderr.len()
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, proj) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.truncate_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1364,6 +1574,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                     fd2 = FdTarget.Null
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
+                    if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
+                    let proj = (st.vfs.file_size(abs) ?? 0) + res.stdout.len() + res.stderr.len()
+                    if check_vfs_write_limits(st.vfs, st.limits, abs, proj) is .Err(msg) {
+                        return EvalResult.err(1, msg)
+                    }
                     if !st.touch_vfs_file(abs) {
                         return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
                     }
@@ -1383,6 +1600,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
 
     let term_out = ""
     let term_err = exp_err
+    let final_code = res.exit_code
 
     // Deliver stdout to fd1
     match fd1 {
@@ -1391,7 +1609,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
         FdTarget.Null => {}
         FdTarget.FileWrite { path } | FdTarget.FileAppend { path } => {
             if !res.stdout.is_empty() {
-                let _ = st.append_vfs_file(path, res.stdout)
+                let proj = (st.vfs.file_size(path) ?? 0) + res.stdout.len()
+                if check_vfs_write_limits(st.vfs, st.limits, path, proj) is .Err(msg) {
+                    term_err.push(msg)
+                    final_code = 1
+                } else {
+                    let _ = st.append_vfs_file(path, res.stdout)
+                }
             }
         }
     }
@@ -1403,13 +1627,19 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
         FdTarget.Null => {}
         FdTarget.FileWrite { path } | FdTarget.FileAppend { path } => {
             if !res.stderr.is_empty() {
-                let _ = st.append_vfs_file(path, res.stderr)
+                let proj = (st.vfs.file_size(path) ?? 0) + res.stderr.len()
+                if check_vfs_write_limits(st.vfs, st.limits, path, proj) is .Err(msg) {
+                    term_err.push(msg)
+                    final_code = 1
+                } else {
+                    let _ = st.append_vfs_file(path, res.stderr)
+                }
             }
         }
     }
 
     EvalResult {
-        exit_code: res.exit_code
+        exit_code: final_code
         stdout: term_out
         stderr: term_err
         flow: res.flow
@@ -1450,23 +1680,61 @@ priv fn ShellState.append_vfs_file(mut st: ShellState, abs: str, chunk: str) -> 
 // Variable & Array Helpers
 // =========================================================================
 
+priv fn is_compat_var(name: str) -> bool {
+    name == "PWD" || name == "OLDPWD" || name == "HOME" || name == "TMPDIR"
+}
+
+priv fn ShellState.sync_compat_var(mut st: ShellState, name: str) -> () {
+    if st.exported.contains(name) || is_compat_var(name) {
+        if st.secure_vars.get_cloned(name) is .Some(v) {
+            st.vars.insert(name.clone(), v)
+        } else {
+            let _ = st.vars.remove(name)
+        }
+    } else {
+        let _ = st.vars.remove(name)
+    }
+}
+
+priv fn ShellState.mark_exported(mut st: ShellState, name: str) -> () {
+    let _ = st.exported.insert(name.clone())
+    st.sync_compat_var(name)
+}
+
+priv fn ShellState.unmark_exported(mut st: ShellState, name: str) -> () {
+    let _ = st.exported.remove(name)
+    st.sync_compat_var(name)
+}
+
+priv fn ShellState.unset_scalar_only(mut st: ShellState, name: str) -> () {
+    let _ = st.secure_vars.remove(name)
+    let _ = st.vars.remove(name)
+}
+
 priv fn ShellState.snapshot_var(st: ShellState, name: str) -> SavedVar {
     SavedVar {
-        scalar: st.vars.lookup(name)
-        array: st.arrays.lookup(name)
+        scalar: st.secure_vars.get_cloned(name)
+        array: st.arrays.get_cloned(name)
+        assoc_array: st.assoc_arrays.get_cloned(name)
         was_exported: st.exported.contains(name)
         was_int: st.int_vars.contains(name)
+        getopts_char_idx: st.getopts_char_idx
+        getopts_last_optind: st.getopts_last_optind
     }
 }
 
 priv fn ShellState.restore_var(mut st: ShellState, name: str, sv: SavedVar) -> () {
     match sv.scalar {
-        .Some(v) => st.vars.insert(name.clone(), v.clone())
-        .None => { let _ = st.vars.remove(name) }
+        .Some(v) => st.secure_vars.insert(name.clone(), v.clone())
+        .None => { let _ = st.secure_vars.remove(name) }
     }
     match sv.array {
         .Some(a) => st.arrays.insert(name.clone(), a.clone())
         .None => { let _ = st.arrays.remove(name) }
+    }
+    match sv.assoc_array {
+        .Some(m) => st.assoc_arrays.insert(name.clone(), m.clone())
+        .None => { let _ = st.assoc_arrays.remove(name) }
     }
     if sv.was_exported {
         let _ = st.exported.insert(name.clone())
@@ -1478,6 +1746,11 @@ priv fn ShellState.restore_var(mut st: ShellState, name: str, sv: SavedVar) -> (
     } else {
         let _ = st.int_vars.remove(name)
     }
+    if name == "OPTIND" {
+        st.getopts_char_idx = sv.getopts_char_idx
+        st.getopts_last_optind = sv.getopts_last_optind
+    }
+    st.sync_compat_var(name)
 }
 
 priv fn ShellState.restore_saved_vars(mut st: ShellState, saved: Vec<(str, SavedVar)>) -> () {
@@ -1501,11 +1774,14 @@ priv fn ShellState.save_local_if_needed(mut st: ShellState, name: str) -> () {
 }
 
 priv fn ShellState.get_scalar(st: ShellState, name: str) -> Option<str> {
-    if st.vars.lookup(name) is .Some(v) {
+    if st.secure_vars.get_cloned(name) is .Some(v) {
         return .Some(v)
     }
-    if st.arrays.lookup(name) is .Some(arr) {
+    if st.arrays.get_cloned(name) is .Some(arr) {
         return arr.lookup(0)
+    }
+    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+        return assoc.get_cloned("0")
     }
     .None
 }
@@ -1520,12 +1796,23 @@ priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> ()
     } else {
         raw_val.clone()
     }
-    if st.arrays.lookup(name) is .Some(arr) {
+    if name == "OPTIND" {
+        st.getopts_char_idx = 0
+        let parsed = parse_u64_safe(val.trim())
+        st.getopts_last_optind = if parsed == 0 { 1 } else { parsed }
+    }
+    if st.arrays.get_cloned(name) is .Some(arr) {
         arr.insert(0, val)
         st.arrays.insert(name.clone(), arr)
         return
     }
-    st.vars.insert(name.clone(), val)
+    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+        assoc.insert("0", val)
+        st.assoc_arrays.insert(name.clone(), assoc)
+        return
+    }
+    st.secure_vars.insert(name.clone(), val)
+    st.sync_compat_var(name)
 }
 
 priv fn ShellState.append_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
@@ -1542,6 +1829,51 @@ priv fn ShellState.append_scalar(mut st: ShellState, name: str, raw_val: str) ->
     st.set_scalar(name, cur)
 }
 
+priv fn ShellState.ensure_assoc_array(mut st: ShellState, name: str) -> () {
+    if st.assoc_arrays.contains(name) {
+        return
+    }
+    st.unset_scalar_only(name)
+    let _ = st.arrays.remove(name)
+    st.assoc_arrays.insert(name.clone(), std.SecureMap.with_key<str, str>(st.sip_key))
+}
+
+priv fn ShellState.get_assoc_elem(st: ShellState, name: str, key: str) -> Option<str> {
+    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+        return assoc.get_cloned(key)
+    }
+    .None
+}
+
+priv fn ShellState.set_assoc_elem(mut st: ShellState, name: str, key: str, val: str, append: bool) -> () {
+    let assoc = match st.assoc_arrays.get_cloned(name) {
+        .Some(m) => m
+        .None => std.SecureMap.with_key<str, str>(st.sip_key)
+    }
+    let final_val = if append {
+        let prev = assoc.get_cloned(key) ?? ""
+        if st.int_vars.contains(name) {
+            let err = ""
+            let a = match st.eval_arith_str(prev, mut err) { .Ok(n) => n, .Err(_) => 0 }
+            let b = match st.eval_arith_str(val, mut err) { .Ok(n) => n, .Err(_) => 0 }
+            i64_to_str(wrap_add(a, b))
+        } else {
+            prev.push(val)
+            prev
+        }
+    } else if st.int_vars.contains(name) {
+        let err = ""
+        match st.eval_arith_str(val, mut err) {
+            .Ok(n) => i64_to_str(n)
+            .Err(_) => "0"
+        }
+    } else {
+        val.clone()
+    }
+    assoc.insert(key.clone(), final_val)
+    st.assoc_arrays.insert(name.clone(), assoc)
+}
+
 priv fn ShellState.get_array_elem(st: ShellState, name: str, idx: i64) -> Option<str> {
     if name == "BASH_REMATCH" {
         let resolved = if idx < 0 {
@@ -1555,13 +1887,13 @@ priv fn ShellState.get_array_elem(st: ShellState, name: str, idx: i64) -> Option
         }
         return .Some(st.bash_rematch[resolved.to_u64()].clone())
     }
-    if st.arrays.lookup(name) is .Some(arr) {
+    if st.arrays.get_cloned(name) is .Some(arr) {
         let key = resolve_array_index(arr, idx)
         let .Some(k) = key else { return .None }
         return arr.lookup(k)
     }
     if idx == 0 || idx == -1 {
-        return st.vars.lookup(name)
+        return st.secure_vars.get_cloned(name)
     }
     .None
 }
@@ -1587,13 +1919,13 @@ priv fn resolve_array_index(arr: Map<u64, str>, idx: i64) -> Option<u64> {
 }
 
 priv fn ShellState.set_array_elem(mut st: ShellState, name: str, idx: i64, val: str, append: bool) -> () {
-    let arr = match st.arrays.lookup(name) {
+    let arr = match st.arrays.get_cloned(name) {
         .Some(a) => a
         .None => {
             let fresh = Map.new<u64, str>()
-            if st.vars.lookup(name) is .Some(old) {
+            if st.secure_vars.get_cloned(name) is .Some(old) {
                 fresh.insert(0, old)
-                let _ = st.vars.remove(name)
+                st.unset_scalar_only(name)
             }
             fresh
         }
@@ -1630,7 +1962,17 @@ priv fn ShellState.get_array_all(st: ShellState, name: str) -> Vec<str> {
     if name == "BASH_REMATCH" {
         return st.bash_rematch.clone()
     }
-    if st.arrays.lookup(name) is .Some(arr) {
+    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+        let keys = sorted_str_keys(assoc)
+        let out: Vec<str> = []
+        for k in keys {
+            if assoc.get_cloned(k) is .Some(v) {
+                out.push(v)
+            }
+        }
+        return out
+    }
+    if st.arrays.get_cloned(name) is .Some(arr) {
         let keys = sorted_u64_keys(arr)
         let out: Vec<str> = []
         for k in keys {
@@ -1640,7 +1982,7 @@ priv fn ShellState.get_array_all(st: ShellState, name: str) -> Vec<str> {
         }
         return out
     }
-    if st.vars.lookup(name) is .Some(v) {
+    if st.secure_vars.get_cloned(name) is .Some(v) {
         return [v]
     }
     []
@@ -1654,7 +1996,10 @@ priv fn ShellState.get_array_keys(st: ShellState, name: str) -> Vec<str> {
         }
         return out
     }
-    if st.arrays.lookup(name) is .Some(arr) {
+    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+        return sorted_str_keys(assoc)
+    }
+    if st.arrays.get_cloned(name) is .Some(arr) {
         let keys = sorted_u64_keys(arr)
         let out: Vec<str> = []
         for k in keys {
@@ -1662,7 +2007,7 @@ priv fn ShellState.get_array_keys(st: ShellState, name: str) -> Vec<str> {
         }
         return out
     }
-    if st.vars.contains(name) {
+    if st.secure_vars.contains(name) {
         return ["0"]
     }
     []
@@ -1677,33 +2022,17 @@ priv fn sorted_u64_keys(m: Map<u64, str>) -> Vec<u64> {
     keys
 }
 
-priv fn try_split_word_assignment(w: Word) -> Option<LeadingAssign> {
-    if w.parts.is_empty() {
-        return .None
+priv fn sorted_str_keys(m: std.SecureMap<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
     }
-    // Assignment name + '=' must be in the first unquoted literal part
-    let first_text = match w.parts[0] {
-        WordPart.Literal { text, quoted } => {
-            if quoted { return .None }
-            text.clone()
-        }
-        _ => return .None
-    }
-    let eq_idx = try {
-        first_text.find("=")?
-    } catch {
-        NotFound {} => return .None
-    }
-    if eq_idx == 0 {
-        return .None
-    }
-    let append = eq_idx >= 2 && first_text.byte(eq_idx - 1) == '+'
-    let lhs_end = if append { eq_idx - 1 } else { eq_idx }
-    let lhs = slice_str(first_text, 0, lhs_end)
+    keys.sort()
+    keys
+}
 
-    // Build RHS word from remainder of part 0 + remaining parts
+priv fn build_rhs_word_from_part(rem: str, parts: Vec<WordPart>, rest_start: u64) -> Word {
     let rhs_parts: Vec<WordPart> = []
-    let rem = slice_str(first_text, eq_idx + 1, first_text.len())
     if !rem.is_empty() {
         if rem == "~" || rem.starts_with("~/") {
             rhs_parts.push(WordPart.Tilde { user: "" })
@@ -1711,33 +2040,131 @@ priv fn try_split_word_assignment(w: Word) -> Option<LeadingAssign> {
                 rhs_parts.push(WordPart.Literal { text: slice_str(rem, 1, rem.len()), quoted: false })
             }
         } else {
-            rhs_parts.push(WordPart.Literal { text: rem, quoted: false })
+            rhs_parts.push(WordPart.Literal { text: rem.clone(), quoted: false })
         }
     }
-    for i in 1..w.parts.len() {
-        rhs_parts.push(w.parts[i].clone())
+    for i in rest_start..parts.len() {
+        rhs_parts.push(parts[i].clone())
     }
-    let rhs_word = Word { parts: rhs_parts }
+    Word { parts: rhs_parts }
+}
 
-    // Check `name[idx]=val`
-    if lhs.ends_with("]") {
-        let lb = try {
-            lhs.find("[")?
-        } catch {
-            NotFound {} => return .None
+priv fn scan_bracket_key_and_rhs(
+    parts: Vec<WordPart>,
+    start_part: u64,
+    start_offset: u64
+) -> Option<(Word, bool, Word)> {
+    // start_part/start_offset points right after the opening '[' in an unquoted Literal part
+    let key_parts: Vec<WordPart> = []
+    let depth: u64 = 1
+    let pi = start_part
+    while pi < parts.len() {
+        match parts[pi] {
+            WordPart.Literal { text, quoted } => {
+                if quoted {
+                    key_parts.push(WordPart.Literal { text: text.clone(), quoted: true })
+                    pi += 1
+                    continue
+                }
+                let off = if pi == start_part { start_offset } else { 0 }
+                let j = off
+                let n = text.len()
+                while j < n {
+                    let c = text.byte(j)
+                    if c == '[' {
+                        depth += 1
+                    } else if c == ']' {
+                        depth -= 1
+                        if depth == 0 {
+                            if j > off {
+                                key_parts.push(WordPart.Literal { text: slice_str(text, off, j), quoted: false })
+                            }
+                            // Expect '=' or '+=' right after ']'
+                            let after = j + 1
+                            if after < n && text.byte(after) == '=' {
+                                let rem = slice_str(text, after + 1, n)
+                                let rhs = build_rhs_word_from_part(rem, parts, pi + 1)
+                                return .Some((Word { parts: key_parts }, false, rhs))
+                            }
+                            if after + 1 < n && text.byte(after) == '+' && text.byte(after + 1) == '=' {
+                                let rem = slice_str(text, after + 2, n)
+                                let rhs = build_rhs_word_from_part(rem, parts, pi + 1)
+                                return .Some((Word { parts: key_parts }, true, rhs))
+                            }
+                            return .None
+                        }
+                    }
+                    j += 1
+                }
+                if n > off {
+                    key_parts.push(WordPart.Literal { text: slice_str(text, off, n), quoted: false })
+                }
+            }
+            other => {
+                key_parts.push(other.clone())
+            }
         }
-        let arr_name = slice_str(lhs, 0, lb)
-        let idx_raw = slice_str(lhs, lb + 1, lhs.len() - 1)
-        if !is_valid_var_name(arr_name) {
-            return .None
-        }
-        return .Some(LeadingAssign.ArrayElem { name: arr_name, index_raw: idx_raw, append, word: rhs_word })
+        pi += 1
     }
+    .None
+}
 
-    if !is_valid_var_name(lhs) {
+priv fn try_split_compound_elem(w: Word) -> Option<(Word, bool, Word)> {
+    if w.parts.is_empty() {
         return .None
     }
-    .Some(LeadingAssign.Scalar { name: lhs, append, word: rhs_word })
+    let first_text = match w.parts[0] {
+        WordPart.Literal { text, quoted } => {
+            if quoted || !text.starts_with("[") { return .None }
+            text.clone()
+        }
+        _ => return .None
+    }
+    let _ = first_text
+    scan_bracket_key_and_rhs(w.parts, 0, 1)
+}
+
+priv fn try_split_word_assignment(w: Word) -> Option<LeadingAssign> {
+    if w.parts.is_empty() {
+        return .None
+    }
+    // Assignment name + '=' or '[' must start in the first unquoted literal part
+    let first_text = match w.parts[0] {
+        WordPart.Literal { text, quoted } => {
+            if quoted { return .None }
+            text.clone()
+        }
+        _ => return .None
+    }
+    if first_text.is_empty() || !is_var_start(first_text.byte(0)) {
+        return .None
+    }
+    let i: u64 = 1
+    let n = first_text.len()
+    while i < n && is_var_char(first_text.byte(i)) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let name = slice_str(first_text, 0, i)
+    let ch = first_text.byte(i)
+    if ch == '=' {
+        let rem = slice_str(first_text, i + 1, n)
+        let rhs_word = build_rhs_word_from_part(rem, w.parts, 1)
+        return .Some(LeadingAssign.Scalar { name, append: false, word: rhs_word })
+    }
+    if ch == '+' && i + 1 < n && first_text.byte(i + 1) == '=' {
+        let rem = slice_str(first_text, i + 2, n)
+        let rhs_word = build_rhs_word_from_part(rem, w.parts, 1)
+        return .Some(LeadingAssign.Scalar { name, append: true, word: rhs_word })
+    }
+    if ch == '[' {
+        if scan_bracket_key_and_rhs(w.parts, 0, i + 1) is .Some((key_word, append, rhs_word)) {
+            return .Some(LeadingAssign.ArrayElem { name, key_word, append, word: rhs_word })
+        }
+    }
+    .None
 }
 
 priv fn ShellState.apply_assignment(
@@ -1758,7 +2185,17 @@ priv fn ShellState.apply_assignment(
             }
             true
         }
-        LeadingAssign.ArrayElem { name, index_raw, append, word } => {
+        LeadingAssign.ArrayElem { name, key_word, append, word } => {
+            if st.assoc_arrays.contains(name) {
+                let key = st.expand_word_single(key_word, mut exp_err, mut exp_abort)
+                if exp_abort { return false }
+                let val = st.expand_word_single_tracking(word, mut exp_err, mut exp_abort, mut cmd_sub_status)
+                if exp_abort { return false }
+                st.set_assoc_elem(name, key, val, append)
+                return true
+            }
+            let index_raw = st.expand_word_single(key_word, mut exp_err, mut exp_abort)
+            if exp_abort { return false }
             let idx = match st.eval_arith_str(index_raw, mut exp_err) {
                 .Ok(n) => n
                 .Err(msg) => {
@@ -1772,20 +2209,64 @@ priv fn ShellState.apply_assignment(
             true
         }
         LeadingAssign.ArrayLit { name, append, elements } => {
+            if st.assoc_arrays.contains(name) {
+                let assoc = if append {
+                    st.assoc_arrays.get_cloned(name) ?? std.SecureMap.with_key<str, str>(st.sip_key)
+                } else {
+                    std.SecureMap.with_key<str, str>(st.sip_key)
+                }
+                let pending_key: Option<str> = .None
+                for elem_w in elements {
+                    if try_split_compound_elem(elem_w) is .Some((key_w, elem_append, val_w)) {
+                        let key = st.expand_word_single(key_w, mut exp_err, mut exp_abort)
+                        if exp_abort { return false }
+                        let val = st.expand_word_single(val_w, mut exp_err, mut exp_abort)
+                        if exp_abort { return false }
+                        let final_val = if elem_append {
+                            let prev = assoc.get_cloned(key) ?? ""
+                            prev.push(val)
+                            prev
+                        } else {
+                            val
+                        }
+                        assoc.insert(key, final_val)
+                    } else {
+                        let expanded = st.expand_words(elem_w, mut exp_err, mut exp_abort)
+                        if exp_abort { return false }
+                        for item in expanded {
+                            match pending_key {
+                                .None => {
+                                    pending_key = .Some(item.clone())
+                                }
+                                .Some(k) => {
+                                    assoc.insert(k, item.clone())
+                                    pending_key = .None
+                                }
+                            }
+                        }
+                    }
+                }
+                if pending_key is .Some(k) {
+                    assoc.insert(k, "")
+                }
+                st.assoc_arrays.insert(name.clone(), assoc)
+                return true
+            }
+
             let arr = if append {
-                match st.arrays.lookup(name) {
+                match st.arrays.get_cloned(name) {
                     .Some(existing) => existing
                     .None => {
                         let fresh = Map.new<u64, str>()
-                        if st.vars.lookup(name) is .Some(old) {
+                        if st.secure_vars.get_cloned(name) is .Some(old) {
                             fresh.insert(0, old)
-                            let _ = st.vars.remove(name)
+                            st.unset_scalar_only(name)
                         }
                         fresh
                     }
                 }
             } else {
-                let _ = st.vars.remove(name)
+                st.unset_scalar_only(name)
                 Map.new<u64, str>()
             }
             let next_idx: u64 = 0
@@ -1797,11 +2278,32 @@ priv fn ShellState.apply_assignment(
                 next_idx = max_k + 1
             }
             for elem_w in elements {
-                let expanded = st.expand_words(elem_w, mut exp_err, mut exp_abort)
-                if exp_abort { return false }
-                for item in expanded {
-                    arr.insert(next_idx, item.clone())
-                    next_idx += 1
+                if try_split_compound_elem(elem_w) is .Some((key_w, elem_append, val_w)) {
+                    let key_s = st.expand_word_single(key_w, mut exp_err, mut exp_abort)
+                    if exp_abort { return false }
+                    let idx_i = match st.eval_arith_str(key_s, mut exp_err) {
+                        .Ok(n) => n
+                        .Err(_) => 0
+                    }
+                    let val = st.expand_word_single(val_w, mut exp_err, mut exp_abort)
+                    if exp_abort { return false }
+                    let k = resolve_array_index(arr, idx_i) ?? 0
+                    let final_v = if elem_append {
+                        let prev = arr.lookup(k) ?? ""
+                        prev.push(val)
+                        prev
+                    } else {
+                        val
+                    }
+                    arr.insert(k, final_v)
+                    next_idx = k + 1
+                } else {
+                    let expanded = st.expand_words(elem_w, mut exp_err, mut exp_abort)
+                    if exp_abort { return false }
+                    for item in expanded {
+                        arr.insert(next_idx, item.clone())
+                        next_idx += 1
+                    }
                 }
             }
             st.arrays.insert(name.clone(), arr)
@@ -1868,7 +2370,7 @@ priv fn ShellState.expand_one_word_multi(mut st: ShellState, w: Word, mut exp_er
                 segs.push(ExpSeg { text: text.clone(), quoted, from_exp: false, is_boundary: false })
             }
             WordPart.Tilde { .. } => {
-                let home = st.vars.lookup("HOME") ?? "~"
+                let home = st.secure_vars.get_cloned("HOME") ?? "~"
                 segs.push(ExpSeg { text: home, quoted: true, from_exp: false, is_boundary: false })
             }
             WordPart.CmdSub { script, quoted } => {
@@ -1916,7 +2418,7 @@ priv fn ShellState.expand_one_word_multi(mut st: ShellState, w: Word, mut exp_er
     }
 
     // Split segments into word-chunks (respecting array boundaries and IFS splitting)
-    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+    let ifs = st.secure_vars.get_cloned("IFS") ?? " \t\n"
     let chunked = split_segs_by_ifs(segs, ifs, had_quoted)
 
     // Stage 5: Pathname globbing on each chunk
@@ -1955,7 +2457,7 @@ priv fn ShellState.expand_word_single_tracking(
         match part {
             WordPart.Literal { text, .. } => out.push(text)
             WordPart.Tilde { .. } => {
-                let home = st.vars.lookup("HOME") ?? "~"
+                let home = st.secure_vars.get_cloned("HOME") ?? "~"
                 out.push(home)
             }
             WordPart.CmdSub { script, .. } => {
@@ -1994,7 +2496,7 @@ priv fn ShellState.expand_word_glob_pat(
         match part {
             WordPart.Literal { text, quoted } => chunks.push((text.clone(), quoted))
             WordPart.Tilde { .. } => {
-                let home = st.vars.lookup("HOME") ?? "~"
+                let home = st.secure_vars.get_cloned("HOME") ?? "~"
                 chunks.push((home, true))
             }
             WordPart.CmdSub { script, quoted } => {
@@ -2038,7 +2540,7 @@ priv fn ShellState.expand_word_regex(
                 }
             }
             WordPart.Tilde { .. } => {
-                let home = st.vars.lookup("HOME") ?? "~"
+                let home = st.secure_vars.get_cloned("HOME") ?? "~"
                 out.push(escape_ere_literal(home))
             }
             WordPart.CmdSub { script, quoted } => {
@@ -2083,7 +2585,7 @@ priv fn escape_ere_literal(s: str) -> str {
 }
 
 priv fn ShellState.eval_cmd_sub(mut st: ShellState, script: str, mut exp_err: str) -> (str, i32) {
-    if st.call_depth >= 64 {
+    if st.call_depth >= st.limits.effective_max_call_depth() {
         exp_err.push("bloodkit: maximum recursion depth exceeded in command substitution\n")
         return ("", 1)
     }
@@ -2127,7 +2629,7 @@ priv fn subscript_is_at(sub: Option<Word>) -> bool {
     let .Some(w) = sub else { return false }
     if w.parts.len() != 1 { return false }
     match w.parts[0] {
-        WordPart.Literal { text, .. } => text == "@"
+        WordPart.Literal { text, quoted } => !quoted && text == "@"
         _ => false
     }
 }
@@ -2136,13 +2638,13 @@ priv fn subscript_is_star(sub: Option<Word>) -> bool {
     let .Some(w) = sub else { return false }
     if w.parts.len() != 1 { return false }
     match w.parts[0] {
-        WordPart.Literal { text, .. } => text == "*"
+        WordPart.Literal { text, quoted } => !quoted && text == "*"
         _ => false
     }
 }
 
 priv fn ShellState.ifs_join_sep(st: ShellState) -> str {
-    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+    let ifs = st.secure_vars.get_cloned("IFS") ?? " \t\n"
     if ifs.is_empty() {
         return ""
     }
@@ -2168,6 +2670,9 @@ priv fn ShellState.read_param_raw(
         }
         let dummy_abort = false
         let sub_str = st.expand_word_single(sub_w, mut exp_err, mut dummy_abort)
+        if st.assoc_arrays.contains(name) {
+            return st.get_assoc_elem(name, sub_str)
+        }
         let idx = match st.eval_arith_str(sub_str, mut exp_err) {
             .Ok(n) => n
             .Err(_) => 0
@@ -2459,6 +2964,10 @@ priv fn ShellState.assign_param_target(mut st: ShellState, name: str, subscript:
     if subscript is .Some(sub_w) {
         let dummy = false
         let sub_s = st.expand_word_single(sub_w, mut exp_err, mut dummy)
+        if st.assoc_arrays.contains(name) {
+            st.set_assoc_elem(name, sub_s, val, false)
+            return
+        }
         let idx = match st.eval_arith_str(sub_s, mut exp_err) {
             .Ok(n) => n
             .Err(_) => 0
@@ -3533,6 +4042,7 @@ struct ArithParser {
 enum LValue {
     Scalar { name: str }
     ArrayElem { name: str, idx: i64 }
+    AssocElem { name: str, key: str }
 }
 
 priv fn ShellState.eval_arith_str(mut st: ShellState, raw_expr: str, mut exp_err: str) -> Result<i64, str> {
@@ -3677,6 +4187,24 @@ priv fn ArithParser.try_parse_lvalue(mut ap: ArithParser, mut st: ShellState, mu
     let name = slice_str(ap.src, start, ap.pos)
     if ap.pos < ap.src.len() && ap.src.byte(ap.pos) == '[' {
         ap.pos += 1
+        if st.assoc_arrays.contains(name) {
+            let k_start = ap.pos
+            let depth: u64 = 1
+            while ap.pos < ap.src.len() {
+                let c = ap.src.byte(ap.pos)
+                if c == '[' { depth += 1 }
+                else if c == ']' {
+                    depth -= 1
+                    if depth == 0 {
+                        let key = slice_str(ap.src, k_start, ap.pos)
+                        ap.pos += 1
+                        return .Some(LValue.AssocElem { name, key })
+                    }
+                }
+                ap.pos += 1
+            }
+            return .None
+        }
         let idx = match ap.parse_comma(mut st, mut exp_err) {
             .Ok(n) => n
             .Err(_) => return .None
@@ -3695,6 +4223,7 @@ priv fn read_lvalue(mut st: ShellState, lv: LValue, mut exp_err: str, depth: u64
     let raw_opt = match lv {
         LValue.Scalar { name } => st.get_scalar(name)
         LValue.ArrayElem { name, idx } => st.get_array_elem(name, idx)
+        LValue.AssocElem { name, key } => st.get_assoc_elem(name, key)
     }
     let .Some(s) = raw_opt else {
         return .Ok(0)
@@ -3714,6 +4243,7 @@ priv fn write_lvalue(mut st: ShellState, lv: LValue, val: i64) -> () {
     match lv {
         LValue.Scalar { name } => st.set_scalar(name, s)
         LValue.ArrayElem { name, idx } => st.set_array_elem(name, idx, s, false)
+        LValue.AssocElem { name, key } => st.set_assoc_elem(name, key, s, false)
     }
 }
 
@@ -4267,8 +4797,13 @@ priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str)
         }
     }
     let num_groups = rp.group_count + 1
+    let max_re_steps = st.limits.effective_max_regex_steps()
+    let total_steps: u64 = 0
     let n = text.len()
     for start in 0..(n + 1) {
+        if total_steps >= max_re_steps {
+            break
+        }
         let starts: Vec<Option<u64>> = []
         let ends: Vec<Option<u64>> = []
         for _ in 0..num_groups {
@@ -4278,8 +4813,8 @@ priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str)
         let ctx = ReCtx {
             text: text.clone()
             nocase: st.shopt_nocasematch
-            steps: 0
-            max_steps: 50000
+            steps: total_steps
+            max_steps: max_re_steps
             cap_starts: starts
             cap_ends: ends
         }
@@ -4295,6 +4830,7 @@ priv fn ShellState.eval_regex_match(mut st: ShellState, pattern: str, text: str)
             st.bash_rematch = matches
             return true
         }
+        total_steps = ctx.steps
     }
     st.bash_rematch = []
     false
@@ -4733,11 +5269,11 @@ priv fn ShellState.builtin_shift(mut st: ShellState, args: Vec<str>) -> EvalResu
 priv fn ShellState.builtin_set(mut st: ShellState, args: Vec<str>) -> EvalResult {
     if args.is_empty() {
         let keys: Vec<str> = []
-        for k in st.vars.keys_view() { keys.push(k.clone()) }
+        for k in st.secure_vars.keys_view() { keys.push(k.clone()) }
         keys.sort()
         let out = ""
         for k in keys {
-            if st.vars.lookup(k) is .Some(v) {
+            if st.secure_vars.get_view(k) is .Some(v) {
                 out.push("$k=$v\n")
             }
         }
@@ -4933,7 +5469,8 @@ priv fn ShellState.builtin_read(mut st: ShellState, args: Vec<str>, mut sb: Stdi
     if sb.pos >= sb.data.len() {
         // EOF before reading anything
         if array_name is .Some(an) {
-            let _ = st.vars.remove(an)
+            st.unset_scalar_only(an)
+            let _ = st.assoc_arrays.remove(an)
             st.arrays.insert(an, Map.new<u64, str>())
         } else if var_names.is_empty() {
             st.set_scalar("REPLY", "")
@@ -4977,11 +5514,12 @@ priv fn ShellState.builtin_read(mut st: ShellState, args: Vec<str>, mut sb: Stdi
     }
     let line = line_b.to_str() ?? ""
     let exit_code: i32 = if hit_delim || delim.is_none() { 0 } else { 1 }
-    let ifs = st.vars.lookup("IFS") ?? " \t\n"
+    let ifs = st.secure_vars.get_cloned("IFS") ?? " \t\n"
 
     if array_name is .Some(an) {
         let fields = read_split_all(line, ifs)
-        let _ = st.vars.remove(an)
+        st.unset_scalar_only(an)
+        let _ = st.assoc_arrays.remove(an)
         let arr = Map.new<u64, str>()
         for idx in 0..fields.len() {
             arr.insert(idx, fields[idx].clone())
@@ -5071,6 +5609,14 @@ priv fn read_split_for_vars(line: str, ifs: str, num_vars: u64) -> Vec<str> {
 }
 
 priv fn ShellState.builtin_eval(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    if st.call_depth >= st.limits.effective_max_call_depth() {
+        return EvalResult {
+            exit_code: 1
+            stdout: ""
+            stderr: "bloodkit: eval: maximum recursion depth exceeded\n"
+            flow: FlowKind.Exit { code: 1 }
+        }
+    }
     let joined = std.text.join(args, " ")
     if joined.trim().is_empty() {
         return EvalResult.code(0)
@@ -5089,15 +5635,23 @@ priv fn ShellState.builtin_eval(mut st: ShellState, args: Vec<str>, mut sb: Stdi
             return EvalResult.err(2, "bloodkit: eval: $message\n")
         }
     }
-    st.eval_list(prog, mut sb, false)
+    st.call_depth += 1
+    let res = st.eval_list(prog, mut sb, false)
+    st.call_depth -= 1
+    res
 }
 
 priv fn ShellState.builtin_source(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
     if args.is_empty() {
         return EvalResult.err(2, "bloodkit: source: filename argument required\n")
     }
-    if st.call_depth >= 64 {
-        return EvalResult.err(1, "bloodkit: source: maximum nesting depth exceeded\n")
+    if st.call_depth >= st.limits.effective_max_call_depth() {
+        return EvalResult {
+            exit_code: 1
+            stdout: ""
+            stderr: "bloodkit: source: maximum nesting depth exceeded\n"
+            flow: FlowKind.Exit { code: 1 }
+        }
     }
     let file = args[0]
     let abs = st.vfs.resolve(st.cwd, file)
@@ -5170,12 +5724,16 @@ priv fn ShellState.builtin_let(mut st: ShellState, args: Vec<str>) -> EvalResult
 }
 
 priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Vec<CmdArg>) -> EvalResult {
+    if check_command_allowed(st.policy, name) is .Err(msg) {
+        return EvalResult.err(126, msg)
+    }
     let is_local = name == "local"
     let is_export = name == "export"
     if is_local && st.local_frames.is_empty() {
         return EvalResult.err(1, "bloodkit: local: can only be used in a function\n")
     }
     let flag_array = false
+    let flag_assoc = false
     let flag_int = false
     let flag_export = is_export
     let flag_global = is_export
@@ -5196,6 +5754,7 @@ priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Ve
                     for j in 1..s.len() {
                         let c = s.byte(j)
                         if c == 'a' { flag_array = true }
+                        else if c == 'A' { flag_assoc = true }
                         else if c == 'i' { flag_int = true }
                         else if c == 'x' { flag_export = true }
                         else if c == 'g' { flag_global = true }
@@ -5221,8 +5780,11 @@ priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Ve
         match raw_args[i] {
             CmdArg.ArrayAssignArg { name: vname, append, elements } => {
                 if make_local { st.save_local_if_needed(vname) }
+                if flag_assoc {
+                    st.ensure_assoc_array(vname)
+                }
                 if flag_int { let _ = st.int_vars.insert(vname.clone()) }
-                if flag_export { let _ = st.exported.insert(vname.clone()) }
+                if flag_export { st.mark_exported(vname) }
                 let a = LeadingAssign.ArrayLit { name: vname.clone(), append, elements: elements.clone() }
                 let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut dummy_status)
                 if exp_abort || !ok {
@@ -5237,12 +5799,14 @@ priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Ve
                         LeadingAssign.ArrayLit { name: n, .. } => n.clone()
                     }
                     if make_local { st.save_local_if_needed(vname) }
+                    if flag_assoc { st.ensure_assoc_array(vname) }
                     if flag_int { let _ = st.int_vars.insert(vname.clone()) }
                     if flag_export { let _ = st.exported.insert(vname.clone()) }
                     let ok = st.apply_assignment(a, mut exp_err, mut exp_abort, mut dummy_status)
                     if exp_abort || !ok {
                         return EvalResult { exit_code: 1, stdout: "", stderr: exp_err, flow: FlowKind.Exit { code: 1 } }
                     }
+                    if flag_export { st.sync_compat_var(vname) }
                 } else {
                     let expanded_list = st.expand_words(word, mut exp_err, mut exp_abort)
                     if exp_abort {
@@ -5251,25 +5815,30 @@ priv fn ShellState.eval_decl_builtin(mut st: ShellState, name: str, raw_args: Ve
                     for item in expanded_list {
                         if parse_assignment(item) is .Some((k, v)) {
                             if make_local { st.save_local_if_needed(k) }
+                            if flag_assoc { st.ensure_assoc_array(k) }
                             if flag_int { let _ = st.int_vars.insert(k.clone()) }
                             if flag_export { let _ = st.exported.insert(k.clone()) }
                             st.set_scalar(k, v)
                         } else if is_valid_var_name(item) {
                             if flag_unexport {
-                                let _ = st.exported.remove(item)
+                                st.unmark_exported(item)
                                 continue
                             }
                             if make_local {
                                 st.save_local_if_needed(item)
                                 // Local declaration without value starts unset locally
-                                let _ = st.vars.remove(item)
+                                st.unset_scalar_only(item)
                                 let _ = st.arrays.remove(item)
+                                let _ = st.assoc_arrays.remove(item)
                             }
-                            if flag_array && !st.arrays.contains(item) {
+                            if flag_assoc {
+                                st.ensure_assoc_array(item)
+                            } else if flag_array && !st.arrays.contains(item) {
+                                let _ = st.assoc_arrays.remove(item)
                                 st.arrays.insert(item.clone(), Map.new<u64, str>())
                             }
                             if flag_int { let _ = st.int_vars.insert(item.clone()) }
-                            if flag_export { let _ = st.exported.insert(item.clone()) }
+                            if flag_export { st.mark_exported(item) }
                         } else {
                             return EvalResult.err(1, "bloodkit: $name: `$item': not a valid identifier\n")
                         }
@@ -5286,15 +5855,15 @@ priv fn ShellState.print_declared_vars(st: ShellState, exported_only: bool) -> E
     let keys: Vec<str> = []
     if exported_only {
         for k in st.exported.items_view() {
-            if st.vars.contains(k) { keys.push(k.clone()) }
+            if st.secure_vars.contains(k) { keys.push(k.clone()) }
         }
     } else {
-        for k in st.vars.keys_view() { keys.push(k.clone()) }
+        for k in st.secure_vars.keys_view() { keys.push(k.clone()) }
     }
     keys.sort()
     let out = ""
     for k in keys {
-        if st.vars.lookup(k) is .Some(v) {
+        if st.secure_vars.get_view(k) is .Some(v) {
             let flag = if st.exported.contains(k) { "-x" } else { "--" }
             out.push("declare $flag $k=\"$v\"\n")
         }
@@ -5315,12 +5884,12 @@ priv fn ShellState.builtin_export_str(mut st: ShellState, args: Vec<str>) -> Eva
     }
     for a in items {
         if unexport {
-            let _ = st.exported.remove(a)
+            st.unmark_exported(a)
         } else if parse_assignment(a) is .Some((k, v)) {
+            let _ = st.exported.insert(k.clone())
             st.set_scalar(k, v)
-            let _ = st.exported.insert(k)
         } else if is_valid_var_name(a) {
-            let _ = st.exported.insert(a.clone())
+            st.mark_exported(a)
         } else {
             return EvalResult.err(1, "bloodkit: export: `$a': not a valid identifier\n")
         }
@@ -5361,26 +5930,40 @@ priv fn ShellState.builtin_unset_eval(mut st: ShellState, args: Vec<str>) -> Eva
             let _ = st.functions.remove(name)
             continue
         }
-        // Check array element `arr[idx]`
+        // Check array element `arr[idx]` or assoc array element `map[key]`
         if name.ends_with("]") {
             let lb_opt: Option<u64> = try { .Some(name.find("[")?) } catch { NotFound {} => .None }
             if lb_opt is .Some(lb) {
                 let aname = slice_str(name, 0, lb)
                 let idx_s = slice_str(name, lb + 1, name.len() - 1)
-                if st.arrays.lookup(aname) is .Some(arr) {
-                    let err = ""
-                    let idx = match st.eval_arith_str(idx_s, mut err) { .Ok(n) => n, .Err(_) => 0 }
-                    if resolve_array_index(arr, idx) is .Some(k) {
-                        let _ = arr.remove(k)
-                        st.arrays.insert(aname, arr)
+                if st.assoc_arrays.get_cloned(aname) is .Some(assoc) {
+                    if idx_s == "@" || idx_s == "*" {
+                        st.assoc_arrays.insert(aname, std.SecureMap.with_key<str, str>(st.sip_key))
+                    } else {
+                        let _ = assoc.remove(idx_s)
+                        st.assoc_arrays.insert(aname, assoc)
+                    }
+                    continue
+                }
+                if st.arrays.get_cloned(aname) is .Some(arr) {
+                    if idx_s == "@" || idx_s == "*" {
+                        st.arrays.insert(aname, Map.new<u64, str>())
+                    } else {
+                        let err = ""
+                        let idx = match st.eval_arith_str(idx_s, mut err) { .Ok(n) => n, .Err(_) => 0 }
+                        if resolve_array_index(arr, idx) is .Some(k) {
+                            let _ = arr.remove(k)
+                            st.arrays.insert(aname, arr)
+                        }
                     }
                 }
                 continue
             }
         }
-        let existed = st.vars.contains(name) || st.arrays.contains(name)
-        let _ = st.vars.remove(name)
+        let existed = st.secure_vars.contains(name) || st.arrays.contains(name) || st.assoc_arrays.contains(name)
+        st.unset_scalar_only(name)
         let _ = st.arrays.remove(name)
+        let _ = st.assoc_arrays.remove(name)
         let _ = st.exported.remove(name)
         let _ = st.int_vars.remove(name)
         if !existed && !mode_var {
@@ -5388,6 +5971,170 @@ priv fn ShellState.builtin_unset_eval(mut st: ShellState, args: Vec<str>) -> Eva
         }
     }
     EvalResult.code(0)
+}
+
+priv fn ShellState.builtin_getopts(mut st: ShellState, args: Vec<str>) -> EvalResult {
+    if args.len() < 2 {
+        return EvalResult.err(2, "bloodkit: getopts: usage: getopts optstring name [arg ...]\n")
+    }
+    let optstring = args[0]
+    let var_name = args[1]
+    if !is_valid_var_name(var_name) {
+        return EvalResult.err(2, "bloodkit: getopts: `$var_name': not a valid identifier\n")
+    }
+    let argv: Vec<str> = if args.len() > 2 {
+        let custom: Vec<str> = []
+        for i in 2..args.len() {
+            custom.push(args[i].clone())
+        }
+        custom
+    } else {
+        st.pos_params.clone()
+    }
+
+    let silent = optstring.starts_with(":")
+    let eff_opts = if silent { slice_str(optstring, 1, optstring.len()) } else { optstring.clone() }
+    let opterr_enabled = !silent && (st.get_scalar("OPTERR") ?? "1") != "0"
+
+    let raw_ind = st.get_scalar("OPTIND") ?? "1"
+    let optind = match parse_i64_opt(raw_ind.trim()) {
+        .Some(n) if n >= 1 => n.to_u64()
+        _ => {
+            st.getopts_char_idx = 0
+            st.getopts_last_optind = 1
+            1
+        }
+    }
+    if optind != st.getopts_last_optind {
+        st.getopts_char_idx = 0
+        st.getopts_last_optind = optind
+    }
+
+    let idx = optind - 1
+    if idx >= argv.len() {
+        st.set_scalar(var_name, "?")
+        st.unset_scalar_only("OPTARG")
+        st.getopts_char_idx = 0
+        st.getopts_last_optind = optind
+        return EvalResult.code(1)
+    }
+
+    let cur = argv[idx]
+    if st.getopts_char_idx == 0 {
+        if !cur.starts_with("-") || cur == "-" {
+            st.set_scalar(var_name, "?")
+            st.unset_scalar_only("OPTARG")
+            return EvalResult.code(1)
+        }
+        if cur == "--" {
+            let next_ind = optind + 1
+            st.set_scalar("OPTIND", std.text.show(next_ind))
+            st.getopts_char_idx = 0
+            st.getopts_last_optind = next_ind
+            st.set_scalar(var_name, "?")
+            st.unset_scalar_only("OPTARG")
+            return EvalResult.code(1)
+        }
+        st.getopts_char_idx = 1
+    }
+
+    let c_pos = st.getopts_char_idx
+    if c_pos >= cur.len() {
+        st.set_scalar(var_name, "?")
+        st.unset_scalar_only("OPTARG")
+        st.getopts_char_idx = 0
+        return EvalResult.code(1)
+    }
+
+    let opt_ch = cur.byte(c_pos)
+    let opt_str = byte_str(opt_ch)
+
+    let found = false
+    let takes_arg = false
+    if opt_ch != ':' {
+        for k in 0..eff_opts.len() {
+            if eff_opts.byte(k) == opt_ch {
+                found = true
+                takes_arg = k + 1 < eff_opts.len() && eff_opts.byte(k + 1) == ':'
+                break
+            }
+        }
+    }
+
+    if !found {
+        if c_pos + 1 < cur.len() {
+            st.set_scalar("OPTIND", std.text.show(optind))
+            st.getopts_char_idx = c_pos + 1
+            st.getopts_last_optind = optind
+        } else {
+            let next_ind = optind + 1
+            st.set_scalar("OPTIND", std.text.show(next_ind))
+            st.getopts_char_idx = 0
+            st.getopts_last_optind = next_ind
+        }
+        st.set_scalar(var_name, "?")
+        if silent {
+            st.set_scalar("OPTARG", opt_str)
+            return EvalResult.code(0)
+        }
+        st.unset_scalar_only("OPTARG")
+        let err = if opterr_enabled { "${st.script_name}: illegal option -- $opt_str\n" } else { "" }
+        return EvalResult { exit_code: 0, stdout: "", stderr: err, flow: FlowKind.None }
+    }
+
+    if !takes_arg {
+        if c_pos + 1 < cur.len() {
+            st.set_scalar("OPTIND", std.text.show(optind))
+            st.getopts_char_idx = c_pos + 1
+            st.getopts_last_optind = optind
+        } else {
+            let next_ind = optind + 1
+            st.set_scalar("OPTIND", std.text.show(next_ind))
+            st.getopts_char_idx = 0
+            st.getopts_last_optind = next_ind
+        }
+        st.set_scalar(var_name, opt_str)
+        st.unset_scalar_only("OPTARG")
+        return EvalResult.code(0)
+    }
+
+    // Option requires an argument
+    if c_pos + 1 < cur.len() {
+        let arg_val = slice_str(cur, c_pos + 1, cur.len())
+        let next_ind = optind + 1
+        st.set_scalar("OPTIND", std.text.show(next_ind))
+        st.getopts_char_idx = 0
+        st.getopts_last_optind = next_ind
+        st.set_scalar(var_name, opt_str)
+        st.set_scalar("OPTARG", arg_val)
+        return EvalResult.code(0)
+    }
+
+    if idx + 1 < argv.len() {
+        let arg_val = argv[idx + 1].clone()
+        let next_ind = optind + 2
+        st.set_scalar("OPTIND", std.text.show(next_ind))
+        st.getopts_char_idx = 0
+        st.getopts_last_optind = next_ind
+        st.set_scalar(var_name, opt_str)
+        st.set_scalar("OPTARG", arg_val)
+        return EvalResult.code(0)
+    }
+
+    // Missing required argument
+    let next_ind = optind + 1
+    st.set_scalar("OPTIND", std.text.show(next_ind))
+    st.getopts_char_idx = 0
+    st.getopts_last_optind = next_ind
+    if silent {
+        st.set_scalar(var_name, ":")
+        st.set_scalar("OPTARG", opt_str)
+        return EvalResult.code(0)
+    }
+    st.set_scalar(var_name, "?")
+    st.unset_scalar_only("OPTARG")
+    let err = if opterr_enabled { "${st.script_name}: option requires an argument -- $opt_str\n" } else { "" }
+    EvalResult { exit_code: 0, stdout: "", stderr: err, flow: FlowKind.None }
 }
 
 priv fn ShellState.builtin_type(st: ShellState, args: Vec<str>) -> EvalResult {
@@ -5457,7 +6204,8 @@ priv fn is_known_builtin(s: str) -> bool {
         s == "test" || s == "[" || s == "exit" || s == "read" || s == "shift" ||
         s == "set" || s == "eval" || s == "source" || s == "." || s == "local" ||
         s == "declare" || s == "typeset" || s == "return" || s == "break" ||
-        s == "continue" || s == "let" || s == "type" || s == "command" || s == "shopt"
+        s == "continue" || s == "let" || s == "type" || s == "command" || s == "shopt" ||
+        s == "getopts"
 }
 
 // =========================================================================
