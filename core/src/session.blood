@@ -5,6 +5,9 @@ pub struct SessionConfig {
     cwd: str = "/work"
     files: Vec<FileEntry> = []
     env: Vec<EnvEntry> = []
+    limits: SandboxLimits = SandboxLimits {}
+    policy: GuardPolicy = GuardPolicy {}
+    virtual_epoch: i64 = 1700000000
 }
 
 @derive(std.Json)
@@ -29,6 +32,8 @@ pub struct SessionExecResponse {
     stderr: str = ""
     changes: Vec<ChangeEntry> = []
     cwd: str = "/work"
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
 }
 
 @derive(std.Json)
@@ -64,6 +69,9 @@ pub struct SessionRpcRequest {
     cwd: str = "/work"
     files: Vec<FileEntry> = []
     env: Vec<EnvEntry> = []
+    limits: SandboxLimits = SandboxLimits {}
+    policy: GuardPolicy = GuardPolicy {}
+    virtual_epoch: i64 = 1700000000
     script: str = ""
     stdin: str = ""
 }
@@ -85,8 +93,18 @@ pub fn Session.new(cfg: SessionConfig) -> Session {
         cwd: norm_cwd.clone()
         files: cfg.files.clone()
         env: cfg.env.clone()
+        limits: cfg.limits
+        policy: cfg.policy.clone()
+        virtual_epoch: cfg.virtual_epoch
     }
-    let st = ShellState.new(norm_cwd, saved_cfg.files, saved_cfg.env)
+    let st = ShellState.new_with_config(
+        norm_cwd,
+        saved_cfg.files,
+        saved_cfg.env,
+        saved_cfg.limits,
+        saved_cfg.policy,
+        saved_cfg.virtual_epoch
+    )
     Session {
         config: saved_cfg
         state: st
@@ -109,6 +127,9 @@ pub fn Session.cwd(s: Session) -> str {
 
 pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
     s.state.steps = 0
+    s.state.loop_iters = 0
+    s.state.stdout_truncated = false
+    s.state.stderr_truncated = false
     s.state.local_frames.clear()
     s.state.call_depth = 0
     s.state.loop_depth = 0
@@ -146,11 +167,20 @@ pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
         stdout: res.stdout
         stderr: res.stderr
         changes
+        stdout_truncated: s.state.stdout_truncated
+        stderr_truncated: s.state.stderr_truncated
     }
 }
 
 pub fn Session.reset(mut s: Session) -> () {
-    s.state = ShellState.new(s.config.cwd, s.config.files, s.config.env)
+    s.state = ShellState.new_with_config(
+        s.config.cwd,
+        s.config.files,
+        s.config.env,
+        s.config.limits,
+        s.config.policy,
+        s.config.virtual_epoch
+    )
     s.pending_output = ""
 }
 
@@ -182,6 +212,8 @@ pub fn Session.exec_json(mut s: Session, raw: str) -> str {
         stderr: resp.stderr
         changes: resp.changes
         cwd: s.state.cwd.clone()
+        stdout_truncated: resp.stdout_truncated
+        stderr_truncated: resp.stderr_truncated
     })
 }
 
@@ -225,6 +257,9 @@ pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
             cwd: req.cwd
             files: req.files
             env: req.env
+            limits: req.limits
+            policy: req.policy
+            virtual_epoch: req.virtual_epoch
         })
         return SessionRpcReply {
             json: std.json.encode(SessionOkResponse { ok: true, cwd: sess.cwd() })
@@ -244,6 +279,8 @@ pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
                 stderr: resp.stderr
                 changes: resp.changes
                 cwd: sess.cwd()
+                stdout_truncated: resp.stdout_truncated
+                stderr_truncated: resp.stderr_truncated
             })
             should_close: false
         }
