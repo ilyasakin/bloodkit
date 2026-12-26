@@ -1,0 +1,1079 @@
+namespace bloodkit
+
+// ============================================================================
+// GNU-parity `sed` Builtin
+// Flags: -n, -e SCRIPT, -E/-r, -i[SUFFIX], --
+// Addresses: N, $, /regex/, \cREGc, a1,a2, a1,+N, !
+// Commands: s///[g][i][p][N], d, D, p, P, q, Q, a\, i\, c\, y///, =,
+//           n, N, h, H, g, G, x, :label, b, t, T, { ... }
+// ============================================================================
+
+priv enum SedAddr {
+    Line { num: u64 }
+    LastLine
+    Regex { pattern: str, ignore_case: bool }
+    RelOffset { delta: u64 }
+}
+
+priv enum SedKind {
+    Subst {
+        pattern: str
+        replacement: str
+        global: bool
+        ignore_case: bool
+        print_flag: bool
+        nth: u64
+    }
+    Delete
+    DeleteFirst
+    Print
+    PrintFirst
+    Quit { code: i32, print_first: bool }
+    Append { text: str }
+    Insert { text: str }
+    Change { text: str }
+    Translit { src: Vec<u8>, dst: Vec<u8> }
+    LineNum
+    Next { append: bool }
+    Hold { append: bool }
+    Get { append: bool }
+    Exchange
+    Label { name: str }
+    Branch { target: str, kind: u8 } // 0=b, 1=t, 2=T
+    Group { cmds: Vec<SedCmd> }
+}
+
+priv struct SedCmd {
+    id: u64
+    addr1: Option<SedAddr>
+    addr2: Option<SedAddr>
+    negated: bool
+    kind: SedKind
+}
+
+priv struct SedParser {
+    src: str
+    pos: u64
+    extended: bool
+    next_id: u64
+}
+
+priv fn SedParser.at_end(p: SedParser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn SedParser.peek(p: SedParser) -> u8 {
+    p.src.byte(p.pos)
+}
+
+priv fn SedParser.skip_blanks(mut p: SedParser) -> () {
+    while !p.at_end() && (p.peek() == ' ' || p.peek() == '\t') {
+        p.pos += 1
+    }
+}
+
+priv fn SedParser.skip_sep(mut p: SedParser) -> () {
+    while !p.at_end() {
+        let ch = p.peek()
+        if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';' {
+            p.pos += 1
+        } else if ch == '#' {
+            while !p.at_end() && p.peek() != '\n' {
+                p.pos += 1
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn SedParser.read_delimited(mut p: SedParser, delim: u8, keep_backslash_for_other: bool) -> Result<str, str> {
+    let b = std.bytes.Bytes.new()
+    while !p.at_end() {
+        let ch = p.peek()
+        if ch == delim {
+            p.pos += 1
+            return .Ok(b.to_str() ?? "")
+        }
+        if ch == '\\' && p.pos + 1 < p.src.len() {
+            let nxt = p.src.byte(p.pos + 1)
+            if nxt == delim {
+                b.push_byte(delim)
+                p.pos += 2
+                continue
+            }
+            if nxt == '\n' {
+                b.push_byte('\n')
+                p.pos += 2
+                continue
+            }
+            if keep_backslash_for_other {
+                b.push_byte('\\')
+                b.push_byte(nxt)
+                p.pos += 2
+                continue
+            }
+            b.push_byte(nxt)
+            p.pos += 2
+            continue
+        }
+        b.push_byte(ch)
+        p.pos += 1
+    }
+    .Err("sed: unterminated delimiter")
+}
+
+priv fn SedParser.parse_addr(mut p: SedParser, allow_rel: bool) -> Result<Option<SedAddr>, str> {
+    p.skip_blanks()
+    if p.at_end() {
+        return .Ok(.None)
+    }
+    let ch = p.peek()
+    if allow_rel && ch == '+' {
+        p.pos += 1
+        let start = p.pos
+        while !p.at_end() && is_digit_byte(p.peek()) {
+            p.pos += 1
+        }
+        let .Some(delta) = parse_u64_strict(slice_str(p.src, start, p.pos)) else {
+            return .Err("sed: invalid relative address")
+        }
+        return .Ok(.Some(SedAddr.RelOffset { delta }))
+    }
+    if ch == '$' {
+        p.pos += 1
+        return .Ok(.Some(SedAddr.LastLine))
+    }
+    if is_digit_byte(ch) {
+        let start = p.pos
+        while !p.at_end() && is_digit_byte(p.peek()) {
+            p.pos += 1
+        }
+        let .Some(num) = parse_u64_strict(slice_str(p.src, start, p.pos)) else {
+            return .Err("sed: invalid line address")
+        }
+        return .Ok(.Some(SedAddr.Line { num }))
+    }
+    if ch == '/' || ch == '\\' {
+        let delim: u8 = '/'
+        if ch == '\\' {
+            p.pos += 1
+            if p.at_end() {
+                return .Err("sed: unexpected end after '\\'")
+            }
+            delim = p.peek()
+            p.pos += 1
+        } else {
+            p.pos += 1
+        }
+        let pat = match p.read_delimited(delim, true) {
+            .Ok(s) => s
+            .Err(m) => return .Err(m)
+        }
+        let ci = false
+        if !p.at_end() && (p.peek() == 'I' || p.peek() == 'i') {
+            ci = true
+            p.pos += 1
+        }
+        return .Ok(.Some(SedAddr.Regex { pattern: pat, ignore_case: ci }))
+    }
+    .Ok(.None)
+}
+
+priv fn SedParser.read_text_arg(mut p: SedParser) -> str {
+    // Supports `a\newline text`, `a\text`, or GNU `a text`
+    if !p.at_end() && p.peek() == '\\' {
+        p.pos += 1
+        if !p.at_end() && p.peek() == '\n' {
+            p.pos += 1
+        }
+    } else {
+        p.skip_blanks()
+    }
+    let b = std.bytes.Bytes.new()
+    while !p.at_end() {
+        let ch = p.peek()
+        if ch == '\n' {
+            p.pos += 1
+            break
+        }
+        if ch == '\\' && p.pos + 1 < p.src.len() {
+            let nxt = p.src.byte(p.pos + 1)
+            if nxt == '\n' {
+                b.push_byte('\n')
+                p.pos += 2
+                continue
+            }
+            if nxt == 'n' { b.push_byte('\n'); p.pos += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); p.pos += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); p.pos += 2; continue }
+        }
+        b.push_byte(ch)
+        p.pos += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn SedParser.read_word_arg(mut p: SedParser) -> str {
+    p.skip_blanks()
+    let start = p.pos
+    while !p.at_end() {
+        let c = p.peek()
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '}' {
+            break
+        }
+        p.pos += 1
+    }
+    slice_str(p.src, start, p.pos)
+}
+
+priv fn SedParser.parse_cmd_list(mut p: SedParser, stop_brace: bool) -> Result<Vec<SedCmd>, str> {
+    let cmds: Vec<SedCmd> = []
+    while true {
+        p.skip_sep()
+        if p.at_end() {
+            if stop_brace {
+                return .Err("sed: unmatched '{'")
+            }
+            break
+        }
+        if stop_brace && p.peek() == '}' {
+            p.pos += 1
+            break
+        }
+        let addr1 = match p.parse_addr(false) {
+            .Ok(a) => a
+            .Err(m) => return .Err(m)
+        }
+        let addr2: Option<SedAddr> = .None
+        if addr1.is_some() {
+            p.skip_blanks()
+            if !p.at_end() && p.peek() == ',' {
+                p.pos += 1
+                addr2 = match p.parse_addr(true) {
+                    .Ok(a) => a
+                    .Err(m) => return .Err(m)
+                }
+                if addr2.is_none() {
+                    return .Err("sed: expected second address after ','")
+                }
+            }
+        }
+        p.skip_blanks()
+        let negated = false
+        while !p.at_end() && p.peek() == '!' {
+            negated = !negated
+            p.pos += 1
+            p.skip_blanks()
+        }
+        if p.at_end() {
+            return .Err("sed: missing command")
+        }
+        let ch = p.peek()
+        p.pos += 1
+        let id = p.next_id
+        p.next_id += 1
+
+        let kind = if ch == '{' {
+            let sub = match p.parse_cmd_list(true) {
+                .Ok(v) => v
+                .Err(m) => return .Err(m)
+            }
+            SedKind.Group { cmds: sub }
+        } else if ch == 's' {
+            if p.at_end() {
+                return .Err("sed: unterminated 's' command")
+            }
+            let delim = p.peek()
+            p.pos += 1
+            let pat = match p.read_delimited(delim, true) {
+                .Ok(s) => s
+                .Err(_) => return .Err("sed: unterminated 's' command")
+            }
+            let rep = match p.read_delimited(delim, true) {
+                .Ok(s) => s
+                .Err(_) => return .Err("sed: unterminated 's' command")
+            }
+            let global = false
+            let ci = false
+            let print_flag = false
+            let nth: u64 = 0
+            while !p.at_end() {
+                let fc = p.peek()
+                if fc == 'g' { global = true; p.pos += 1 }
+                else if fc == 'i' || fc == 'I' { ci = true; p.pos += 1 }
+                else if fc == 'p' { print_flag = true; p.pos += 1 }
+                else if is_digit_byte(fc) {
+                    let ns = p.pos
+                    while !p.at_end() && is_digit_byte(p.peek()) { p.pos += 1 }
+                    nth = parse_u64_strict(slice_str(p.src, ns, p.pos)) ?? 0
+                } else {
+                    break
+                }
+            }
+            SedKind.Subst { pattern: pat, replacement: rep, global, ignore_case: ci, print_flag, nth }
+        } else if ch == 'y' {
+            if p.at_end() {
+                return .Err("sed: unterminated 'y' command")
+            }
+            let delim = p.peek()
+            p.pos += 1
+            let s1 = match p.read_delimited(delim, false) {
+                .Ok(s) => s
+                .Err(_) => return .Err("sed: unterminated 'y' command")
+            }
+            let s2 = match p.read_delimited(delim, false) {
+                .Ok(s) => s
+                .Err(_) => return .Err("sed: unterminated 'y' command")
+            }
+            let b1 = sed_decode_y_str(s1)
+            let b2 = sed_decode_y_str(s2)
+            if b1.len() != b2.len() {
+                return .Err("sed: transform strings are not the same length")
+            }
+            SedKind.Translit { src: b1, dst: b2 }
+        } else if ch == 'd' {
+            SedKind.Delete
+        } else if ch == 'D' {
+            SedKind.DeleteFirst
+        } else if ch == 'p' {
+            SedKind.Print
+        } else if ch == 'P' {
+            SedKind.PrintFirst
+        } else if ch == 'q' || ch == 'Q' {
+            let arg = p.read_word_arg()
+            let code = if arg.is_empty() { 0 } else { (parse_i64_strict(arg) ?? 0).to_i32() }
+            SedKind.Quit { code, print_first: ch == 'q' }
+        } else if ch == 'a' {
+            SedKind.Append { text: p.read_text_arg() }
+        } else if ch == 'i' {
+            SedKind.Insert { text: p.read_text_arg() }
+        } else if ch == 'c' {
+            SedKind.Change { text: p.read_text_arg() }
+        } else if ch == '=' {
+            SedKind.LineNum
+        } else if ch == 'n' {
+            SedKind.Next { append: false }
+        } else if ch == 'N' {
+            SedKind.Next { append: true }
+        } else if ch == 'h' {
+            SedKind.Hold { append: false }
+        } else if ch == 'H' {
+            SedKind.Hold { append: true }
+        } else if ch == 'g' {
+            SedKind.Get { append: false }
+        } else if ch == 'G' {
+            SedKind.Get { append: true }
+        } else if ch == 'x' {
+            SedKind.Exchange
+        } else if ch == ':' {
+            SedKind.Label { name: p.read_word_arg() }
+        } else if ch == 'b' {
+            SedKind.Branch { target: p.read_word_arg(), kind: 0 }
+        } else if ch == 't' {
+            SedKind.Branch { target: p.read_word_arg(), kind: 1 }
+        } else if ch == 'T' {
+            SedKind.Branch { target: p.read_word_arg(), kind: 2 }
+        } else {
+            return .Err("sed: unknown command: '${slice_str(p.src, p.pos - 1, p.pos)}'")
+        }
+        cmds.push(SedCmd { id, addr1, addr2, negated, kind })
+    }
+    .Ok(cmds)
+}
+
+priv fn sed_decode_y_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() {
+            let nxt = s.byte(i + 1)
+            if nxt == 'n' { out.push('\n'); i += 2; continue }
+            if nxt == 't' { out.push('\t'); i += 2; continue }
+            if nxt == 'r' { out.push('\r'); i += 2; continue }
+            out.push(nxt)
+            i += 2
+            continue
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn sed_expand_replacement(rep: str, line: str, m: RegexMatch) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = rep.len()
+    while i < n {
+        let ch = rep.byte(i)
+        if ch == '&' {
+            b.push_str(slice_str(line, m.start, m.end))
+            i += 1
+            continue
+        }
+        if ch == '\\' && i + 1 < n {
+            let nxt = rep.byte(i + 1)
+            if nxt == '&' { b.push_byte('&'); i += 2; continue }
+            if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
+            if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
+            if nxt == 't' { b.push_byte('\t'); i += 2; continue }
+            if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
+            if nxt == '0' {
+                b.push_str(slice_str(line, m.start, m.end))
+                i += 2
+                continue
+            }
+            if nxt >= '1' && nxt <= '9' {
+                let gidx = (nxt - '1').to_u64()
+                if gidx < m.groups.len() {
+                    if m.groups[gidx] is .Some((gs, ge)) {
+                        b.push_str(slice_str(line, gs, ge))
+                    }
+                }
+                i += 2
+                continue
+            }
+            b.push_byte(nxt)
+            i += 2
+            continue
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn sed_apply_subst(
+    line: str,
+    re: CompiledRegex,
+    replacement: str,
+    global: bool,
+    nth: u64,
+) -> (str, bool) {
+    let out = ""
+    let n = line.len()
+    let pos: u64 = 0
+    let last_copy: u64 = 0
+    let match_num: u64 = 0
+    let replaced = false
+    let target_n = if nth > 0 { nth } else { 1 }
+    let prev_nonempty_end: i64 = -1
+
+    while pos <= n {
+        let .Some(m) = regex_find_from(re, line, pos) else {
+            break
+        }
+        // Prevent empty match right at the end of a previous non-empty match
+        if m.start == m.end && m.start.to_i64() == prev_nonempty_end {
+            if pos < n {
+                pos += 1
+                continue
+            } else {
+                break
+            }
+        }
+        match_num += 1
+        let do_replace = if global {
+            match_num >= target_n
+        } else {
+            match_num == target_n
+        }
+        if do_replace {
+            out.push(slice_str(line, last_copy, m.start))
+            out.push(sed_expand_replacement(replacement, line, m))
+            last_copy = m.end
+            replaced = true
+            if !global {
+                break
+            }
+        }
+        if m.end > m.start {
+            prev_nonempty_end = m.end.to_i64()
+            pos = m.end
+        } else {
+            pos = m.end + 1
+        }
+    }
+    if !replaced {
+        return (line.clone(), false)
+    }
+    out.push(slice_str(line, last_copy, n))
+    (out, true)
+}
+
+priv struct SedRuntime {
+    lines: Vec<str>
+    ended_nl: bool
+    line_idx: u64 // 0-based index into lines
+    pattern_space: str
+    hold_space: str
+    append_queue: Vec<str>
+    out: str
+    quiet: bool
+    extended: bool
+    last_regex: str
+    subst_made: bool
+    in_range: Vec<bool>
+    range_end_line: Vec<u64>
+    deleted: bool
+    restart_cycle: bool
+    quit_flag: bool
+    exit_code: i32
+    branch_target: Option<str>
+    steps: u64
+}
+
+priv fn SedRuntime.eval_single_addr(
+    mut rt: SedRuntime,
+    addr: SedAddr,
+    line_num: u64,
+    is_last: bool,
+) -> Result<bool, str> {
+    match addr {
+        SedAddr.Line { num } => .Ok(line_num == num)
+        SedAddr.LastLine => .Ok(is_last)
+        SedAddr.RelOffset { .. } => .Ok(false)
+        SedAddr.Regex { pattern, ignore_case } => {
+            let eff = if pattern.is_empty() { rt.last_regex.clone() } else { pattern.clone() }
+            if eff.is_empty() {
+                return .Err("sed: no previous regular expression")
+            }
+            rt.last_regex = eff.clone()
+            match regex_compile(eff, rt.extended, ignore_case) {
+                .Ok(re) => .Ok(regex_is_match(re, rt.pattern_space))
+                .Err(m) => .Err("sed: $m")
+            }
+        }
+    }
+}
+
+priv fn SedRuntime.addr_matches(mut rt: SedRuntime, cmd: SedCmd) -> Result<(bool, bool), str> {
+    // Returns (matched, is_range_end)
+    let line_num = rt.line_idx + 1
+    let is_last = rt.line_idx + 1 >= rt.lines.len()
+    let raw_match = true
+    let is_range_end = true
+
+    match cmd.addr1 {
+        .None => {
+            raw_match = true
+            is_range_end = true
+        }
+        .Some(a1) => {
+            match cmd.addr2 {
+                .None => {
+                    raw_match = match rt.eval_single_addr(a1, line_num, is_last) {
+                        .Ok(b) => b
+                        .Err(m) => return .Err(m)
+                    }
+                    is_range_end = raw_match
+                }
+                .Some(a2) => {
+                    let cid = cmd.id
+                    if !rt.in_range[cid] {
+                        let start_hit = match a1 {
+                            SedAddr.Line { num: 0 } => true
+                            other => match rt.eval_single_addr(other, line_num, is_last) {
+                                .Ok(b) => b
+                                .Err(m) => return .Err(m)
+                            }
+                        }
+                        if start_hit {
+                            raw_match = true
+                            match a2 {
+                                SedAddr.RelOffset { delta } => {
+                                    if delta == 0 {
+                                        is_range_end = true
+                                    } else {
+                                        rt.in_range[cid] = true
+                                        rt.range_end_line[cid] = line_num + delta
+                                        is_range_end = false
+                                    }
+                                }
+                                SedAddr.Line { num } => {
+                                    if num <= line_num {
+                                        is_range_end = true
+                                    } else {
+                                        rt.in_range[cid] = true
+                                        is_range_end = false
+                                    }
+                                }
+                                _ => {
+                                    // For 0,/re/, check end on line 1 too!
+                                    let is_zero = match a1 {
+                                        SedAddr.Line { num: 0 } => true
+                                        _ => false
+                                    }
+                                    if is_zero {
+                                        let end_hit = match rt.eval_single_addr(a2, line_num, is_last) {
+                                            .Ok(b) => b
+                                            .Err(m) => return .Err(m)
+                                        }
+                                        if end_hit {
+                                            is_range_end = true
+                                        } else {
+                                            rt.in_range[cid] = true
+                                            is_range_end = false
+                                        }
+                                    } else {
+                                        rt.in_range[cid] = true
+                                        is_range_end = false
+                                    }
+                                }
+                            }
+                        } else {
+                            raw_match = false
+                            is_range_end = false
+                        }
+                    } else {
+                        raw_match = true
+                        let end_hit = match a2 {
+                            SedAddr.RelOffset { .. } => line_num >= rt.range_end_line[cid]
+                            SedAddr.Line { num } => line_num >= num
+                            other => match rt.eval_single_addr(other, line_num, is_last) {
+                                .Ok(b) => b
+                                .Err(m) => return .Err(m)
+                            }
+                        }
+                        if end_hit || is_last {
+                            rt.in_range[cid] = false
+                            is_range_end = true
+                        } else {
+                            is_range_end = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let final_match = if cmd.negated { !raw_match } else { raw_match }
+    .Ok((final_match, if cmd.negated { final_match } else { is_range_end }))
+}
+
+priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<(), str> {
+    let idx: u64 = 0
+    while idx < cmds.len() {
+        rt.steps += 1
+        if rt.steps > 200000 {
+            return .Err("sed: step limit exceeded")
+        }
+        if rt.deleted || rt.restart_cycle || rt.quit_flag {
+            return .Ok(())
+        }
+        if rt.branch_target is .Some(lbl) {
+            if lbl.is_empty() {
+                return .Ok(())
+            }
+            // Search forward/backward in this block for matching label
+            let found: Option<u64> = .None
+            for k in 0..cmds.len() {
+                match cmds[k].kind {
+                    SedKind.Label { name } if name == lbl => {
+                        found = .Some(k)
+                        break
+                    }
+                    _ => {}
+                }
+            }
+            if found is .Some(pos) {
+                rt.branch_target = .None
+                idx = pos + 1
+                continue
+            } else {
+                // Propagate up to outer block
+                return .Ok(())
+            }
+        }
+        let cmd = cmds[idx]
+        let (matched, is_range_end) = match rt.addr_matches(cmd) {
+            .Ok(pair) => pair
+            .Err(m) => return .Err(m)
+        }
+        if !matched {
+            idx += 1
+            continue
+        }
+        match cmd.kind {
+            SedKind.Group { cmds: sub } => {
+                match rt.exec_cmds(sub) {
+                    .Ok(_) => {}
+                    .Err(m) => return .Err(m)
+                }
+            }
+            SedKind.Subst { pattern, replacement, global, ignore_case, print_flag, nth } => {
+                let eff = if pattern.is_empty() { rt.last_regex.clone() } else { pattern.clone() }
+                if eff.is_empty() {
+                    return .Err("sed: no previous regular expression")
+                }
+                rt.last_regex = eff.clone()
+                let re = match regex_compile(eff, rt.extended, ignore_case) {
+                    .Ok(r) => r
+                    .Err(m) => return .Err("sed: $m")
+                }
+                let (new_ps, did) = sed_apply_subst(rt.pattern_space, re, replacement, global, nth)
+                rt.pattern_space = new_ps
+                if did {
+                    rt.subst_made = true
+                    if print_flag {
+                        rt.out.push(rt.pattern_space)
+                        rt.out.push("\n")
+                    }
+                }
+            }
+            SedKind.Delete => {
+                rt.deleted = true
+                return .Ok(())
+            }
+            SedKind.DeleteFirst => {
+                let nl_pos: Option<u64> = .None
+                for k in 0..rt.pattern_space.len() {
+                    if rt.pattern_space.byte(k) == '\n' {
+                        nl_pos = .Some(k)
+                        break
+                    }
+                }
+                match nl_pos {
+                    .Some(p) => {
+                        rt.pattern_space = slice_str(rt.pattern_space, p + 1, rt.pattern_space.len())
+                        rt.restart_cycle = true
+                        return .Ok(())
+                    }
+                    .None => {
+                        rt.deleted = true
+                        return .Ok(())
+                    }
+                }
+            }
+            SedKind.Print => {
+                rt.out.push(rt.pattern_space)
+                rt.out.push("\n")
+            }
+            SedKind.PrintFirst => {
+                let nl_pos: Option<u64> = .None
+                for k in 0..rt.pattern_space.len() {
+                    if rt.pattern_space.byte(k) == '\n' {
+                        nl_pos = .Some(k)
+                        break
+                    }
+                }
+                match nl_pos {
+                    .Some(p) => rt.out.push(slice_str(rt.pattern_space, 0, p))
+                    .None => rt.out.push(rt.pattern_space)
+                }
+                rt.out.push("\n")
+            }
+            SedKind.Quit { code, print_first } => {
+                if print_first && !rt.quiet {
+                    rt.out.push(rt.pattern_space)
+                    rt.out.push("\n")
+                }
+                rt.flush_appends()
+                rt.quit_flag = true
+                rt.exit_code = code
+                return .Ok(())
+            }
+            SedKind.Append { text } => {
+                rt.append_queue.push(text.clone())
+            }
+            SedKind.Insert { text } => {
+                rt.out.push(text)
+                rt.out.push("\n")
+            }
+            SedKind.Change { text } => {
+                if is_range_end {
+                    rt.out.push(text)
+                    rt.out.push("\n")
+                }
+                rt.deleted = true
+                return .Ok(())
+            }
+            SedKind.Translit { src, dst } => {
+                let b = std.bytes.Bytes.with_capacity(rt.pattern_space.len())
+                for k in 0..rt.pattern_space.len() {
+                    let ch = rt.pattern_space.byte(k)
+                    let mapped = ch
+                    for ti in 0..src.len() {
+                        if src[ti] == ch {
+                            mapped = dst[ti]
+                            break
+                        }
+                    }
+                    b.push_byte(mapped)
+                }
+                rt.pattern_space = b.to_str() ?? ""
+            }
+            SedKind.LineNum => {
+                std.text.push_u64(mut rt.out, rt.line_idx + 1)
+                rt.out.push("\n")
+            }
+            SedKind.Next { append } => {
+                if !append {
+                    if !rt.quiet {
+                        rt.out.push(rt.pattern_space)
+                        rt.out.push("\n")
+                    }
+                    rt.flush_appends()
+                    if rt.line_idx + 1 >= rt.lines.len() {
+                        rt.quit_flag = true
+                        return .Ok(())
+                    }
+                    rt.line_idx += 1
+                    rt.pattern_space = rt.lines[rt.line_idx].clone()
+                } else {
+                    if rt.line_idx + 1 >= rt.lines.len() {
+                        if !rt.quiet {
+                            rt.out.push(rt.pattern_space)
+                            rt.out.push("\n")
+                        }
+                        rt.flush_appends()
+                        rt.quit_flag = true
+                        return .Ok(())
+                    }
+                    rt.line_idx += 1
+                    rt.pattern_space.push("\n")
+                    rt.pattern_space.push(rt.lines[rt.line_idx])
+                }
+            }
+            SedKind.Hold { append } => {
+                if append {
+                    rt.hold_space.push("\n")
+                    rt.hold_space.push(rt.pattern_space)
+                } else {
+                    rt.hold_space = rt.pattern_space.clone()
+                }
+            }
+            SedKind.Get { append } => {
+                if append {
+                    rt.pattern_space.push("\n")
+                    rt.pattern_space.push(rt.hold_space)
+                } else {
+                    rt.pattern_space = rt.hold_space.clone()
+                }
+            }
+            SedKind.Exchange => {
+                let tmp = rt.pattern_space.clone()
+                rt.pattern_space = rt.hold_space.clone()
+                rt.hold_space = tmp
+            }
+            SedKind.Label { .. } => {}
+            SedKind.Branch { target, kind } => {
+                let take = if kind == 0 {
+                    true
+                } else if kind == 1 {
+                    let s = rt.subst_made
+                    rt.subst_made = false
+                    s
+                } else {
+                    let s = !rt.subst_made
+                    rt.subst_made = false
+                    s
+                }
+                if take {
+                    rt.branch_target = .Some(target.clone())
+                    continue
+                }
+            }
+        }
+        idx += 1
+    }
+    .Ok(())
+}
+
+priv fn SedRuntime.flush_appends(mut rt: SedRuntime) -> () {
+    for a in rt.append_queue {
+        rt.out.push(a)
+        rt.out.push("\n")
+    }
+    rt.append_queue = []
+}
+
+priv fn sed_run_stream(
+    data: str,
+    cmds: Vec<SedCmd>,
+    num_ids: u64,
+    quiet: bool,
+    extended: bool,
+) -> Result<(str, i32), str> {
+    let (lines, ended_nl) = split_lines_raw(data)
+    let rt = SedRuntime {
+        lines
+        ended_nl
+        line_idx: 0
+        pattern_space: ""
+        hold_space: ""
+        append_queue: []
+        out: ""
+        quiet
+        extended
+        last_regex: ""
+        subst_made: false
+        in_range: Vec.filled<bool>(num_ids, false)
+        range_end_line: Vec.filled<u64>(num_ids, 0)
+        deleted: false
+        restart_cycle: false
+        quit_flag: false
+        exit_code: 0
+        branch_target: .None
+        steps: 0
+    }
+    while rt.line_idx < rt.lines.len() && !rt.quit_flag {
+        rt.pattern_space = rt.lines[rt.line_idx].clone()
+        rt.deleted = false
+        rt.subst_made = false
+        rt.append_queue = []
+        rt.branch_target = .None
+
+        while true {
+            rt.restart_cycle = false
+            rt.branch_target = .None
+            match rt.exec_cmds(cmds) {
+                .Ok(_) => {}
+                .Err(m) => return .Err(m)
+            }
+            if !rt.restart_cycle || rt.deleted || rt.quit_flag {
+                break
+            }
+        }
+        if rt.quit_flag {
+            break
+        }
+        if !rt.deleted && !rt.quiet {
+            rt.out.push(rt.pattern_space)
+            let is_last = rt.line_idx + 1 >= rt.lines.len()
+            if !is_last || rt.ended_nl {
+                rt.out.push("\n")
+            }
+        }
+        rt.flush_appends()
+        rt.line_idx += 1
+    }
+    .Ok((rt.out, rt.exit_code))
+}
+
+priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let quiet = false
+    let extended = false
+    let in_place = false
+    let backup_suffix = ""
+    let scripts: Vec<str> = []
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            if scripts.is_empty() {
+                scripts.push(a.clone())
+            } else {
+                files.push(a.clone())
+            }
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        if a == "--quiet" || a == "--silent" { quiet = true; i += 1; continue }
+        if a == "--regexp-extended" { extended = true; i += 1; continue }
+        if a.starts_with("--in-place=") {
+            in_place = true
+            backup_suffix = slice_str(a, 11, a.len())
+            i += 1
+            continue
+        }
+        if a == "--in-place" { in_place = true; backup_suffix = ""; i += 1; continue }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'n' { quiet = true }
+            else if c == 'E' || c == 'r' { extended = true }
+            else if c == 'i' {
+                in_place = true
+                if j + 1 < a.len() {
+                    backup_suffix = slice_str(a, j + 1, a.len())
+                }
+                break
+            } else if c == 'e' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 4, stdout: "", stderr: "sed: option requires an argument -- 'e'\n" }
+                }
+                scripts.push(val)
+                break
+            } else {
+                return CmdResult { exit_code: 4, stdout: "", stderr: "sed: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if scripts.is_empty() {
+        return CmdResult { exit_code: 4, stdout: "", stderr: "sed: no script provided\n" }
+    }
+    let full_script = std.text.join(scripts, "\n")
+    let parser = SedParser {
+        src: full_script
+        pos: 0
+        extended
+        next_id: 0
+    }
+    let cmds = match parser.parse_cmd_list(false) {
+        .Ok(c) => c
+        .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: "$m\n" }
+    }
+
+    if in_place {
+        if files.is_empty() {
+            return CmdResult { exit_code: 4, stdout: "", stderr: "sed: no input files\n" }
+        }
+        for f in files {
+            let abs = st.vfs.resolve(st.cwd, f)
+            let orig = match read_vfs_file(st, abs) {
+                .Ok(d) => d
+                .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't read $f: No such file or directory\n" }
+            }
+            let (result, code) = match sed_run_stream(orig, cmds, parser.next_id, quiet, extended) {
+                .Ok(r) => r
+                .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: "$m\n" }
+            }
+            if !backup_suffix.is_empty() {
+                let bak_abs = st.vfs.resolve(st.cwd, "${f}${backup_suffix}")
+                let _ = write_vfs_file(mut st, bak_abs, orig)
+            }
+            match write_vfs_file(mut st, abs, result) {
+                .Ok(_) => {}
+                .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't write $f\n" }
+            }
+            if code != 0 {
+                return CmdResult { exit_code: code, stdout: "", stderr: "" }
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    let combined = ""
+    if files.is_empty() {
+        combined = stdin.clone()
+    } else {
+        for f in files {
+            if f == "-" {
+                combined.push(stdin)
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => combined.push(d)
+                    .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't read $f: No such file or directory\n" }
+                }
+            }
+        }
+    }
+    match sed_run_stream(combined, cmds, parser.next_id, quiet, extended) {
+        .Ok((out, code)) => CmdResult { exit_code: code, stdout: out, stderr: "" }
+        .Err(m) => CmdResult { exit_code: 1, stdout: "", stderr: "$m\n" }
+    }
+}

@@ -1,0 +1,2810 @@
+namespace bloodkit
+
+// ============================================================================
+// GNU-parity `jq` Builtin (Pure-Blood JSON AST, Parser, Pretty-Printer & Engine)
+// ============================================================================
+
+priv enum JVal {
+    Null
+    Bool { val: bool }
+    Num { val: f64, raw: str }
+    Str { text: str }
+    Arr { items: Vec<JVal> }
+    Obj { entries: Vec<(str, JVal)> }
+}
+
+priv fn jval_num(v: f64) -> JVal {
+    JVal.Num { val: v, raw: "" }
+}
+
+priv fn jval_type_name(v: JVal) -> str {
+    match v {
+        JVal.Null => "null"
+        JVal.Bool { .. } => "boolean"
+        JVal.Num { .. } => "number"
+        JVal.Str { .. } => "string"
+        JVal.Arr { .. } => "array"
+        JVal.Obj { .. } => "object"
+    }
+}
+
+priv fn jval_type_rank(v: JVal) -> u8 {
+    match v {
+        JVal.Null => 0
+        JVal.Bool { val: false } => 1
+        JVal.Bool { val: true } => 2
+        JVal.Num { .. } => 3
+        JVal.Str { .. } => 4
+        JVal.Arr { .. } => 5
+        JVal.Obj { .. } => 6
+    }
+}
+
+priv fn jval_is_truthy(v: JVal) -> bool {
+    match v {
+        JVal.Null => false
+        JVal.Bool { val } => val
+        _ => true
+    }
+}
+
+priv fn jval_cmp(a: JVal, b: JVal) -> Ordering {
+    let ra = jval_type_rank(a)
+    let rb = jval_type_rank(b)
+    if ra != rb {
+        return if ra < rb { Ordering.Less } else { Ordering.Greater }
+    }
+    match (a, b) {
+        (JVal.Null, JVal.Null) => Ordering.Equal
+        (JVal.Bool { .. }, JVal.Bool { .. }) => Ordering.Equal
+        (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => {
+            if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+        }
+        (JVal.Str { text: x }, JVal.Str { text: y }) => str_cmp(x, y)
+        (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
+            let m = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..m {
+                let c = jval_cmp(xs[i], ys[i])
+                if c != Ordering.Equal { return c }
+            }
+            if xs.len() < ys.len() { Ordering.Less } else if xs.len() > ys.len() { Ordering.Greater } else { Ordering.Equal }
+        }
+        (JVal.Obj { entries: xs }, JVal.Obj { entries: ys }) => {
+            let kx: Vec<str> = []
+            for (k, _) in xs { kx.push(k.clone()) }
+            kx.sort()
+            let ky: Vec<str> = []
+            for (k, _) in ys { ky.push(k.clone()) }
+            ky.sort()
+            let m = if kx.len() < ky.len() { kx.len() } else { ky.len() }
+            for i in 0..m {
+                let c = str_cmp(kx[i], ky[i])
+                if c != Ordering.Equal { return c }
+            }
+            if kx.len() != ky.len() {
+                return if kx.len() < ky.len() { Ordering.Less } else { Ordering.Greater }
+            }
+            for k in kx {
+                let vx = jval_obj_get(xs, k) ?? JVal.Null
+                let vy = jval_obj_get(ys, k) ?? JVal.Null
+                let c = jval_cmp(vx, vy)
+                if c != Ordering.Equal { return c }
+            }
+            Ordering.Equal
+        }
+        _ => Ordering.Equal
+    }
+}
+
+priv fn jval_eq(a: JVal, b: JVal) -> bool {
+    jval_cmp(a, b) == Ordering.Equal
+}
+
+priv fn jval_obj_get(entries: Vec<(str, JVal)>, key: str) -> Option<JVal> {
+    for (k, v) in entries {
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn jval_obj_set(mut entries: Vec<(str, JVal)>, key: str, val: JVal) -> () {
+    for i in 0..entries.len() {
+        let (k, _) = entries[i]
+        if k == key {
+            entries[i] = (key.clone(), val.clone())
+            return
+        }
+    }
+    entries.push((key.clone(), val.clone()))
+}
+
+priv fn jval_contains(a: JVal, b: JVal) -> Result<bool, str> {
+    match (a, b) {
+        (JVal.Str { text: sa }, JVal.Str { text: sb }) => .Ok(sa.contains(sb))
+        (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
+            for y in ys {
+                let found = false
+                for x in xs {
+                    match jval_contains(x, y) {
+                        .Ok(true) => { found = true; break }
+                        .Ok(false) => {}
+                        .Err(_) => {}
+                    }
+                }
+                if !found { return .Ok(false) }
+            }
+            .Ok(true)
+        }
+        (JVal.Obj { entries: ea }, JVal.Obj { entries: eb }) => {
+            for (kb, vb) in eb {
+                let .Some(va) = jval_obj_get(ea, kb) else {
+                    return .Ok(false)
+                }
+                match jval_contains(va, vb) {
+                    .Ok(true) => {}
+                    .Ok(false) => return .Ok(false)
+                    .Err(m) => return .Err(m.clone())
+                }
+            }
+            .Ok(true)
+        }
+        (x, y) => {
+            if jval_type_rank(x) != jval_type_rank(y) && !(x is JVal.Bool { .. } && y is JVal.Bool { .. }) {
+                return .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot have their containment checked")
+            }
+            .Ok(jval_eq(x, y))
+        }
+    }
+}
+
+priv fn jval_sort_keys_deep(v: JVal) -> JVal {
+    match v {
+        JVal.Arr { items } => {
+            let out: Vec<JVal> = []
+            for it in items { out.push(jval_sort_keys_deep(it)) }
+            JVal.Arr { items: out }
+        }
+        JVal.Obj { entries } => {
+            let pairs = entries.clone()
+            pairs.sort_by { a, b => str_cmp(a.0, b.0) }
+            let out: Vec<(str, JVal)> = []
+            for (k, val) in pairs {
+                out.push((k.clone(), jval_sort_keys_deep(val)))
+            }
+            JVal.Obj { entries: out }
+        }
+        other => other.clone()
+    }
+}
+
+// ============================================================================
+// Pure-Blood JSON Stream Parser & Pretty-Printer
+// ============================================================================
+
+priv struct JsonParser {
+    src: str
+    pos: u64
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) -> () {
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn push_utf8_scalar(mut b: std.bytes.Bytes, cp: u32) -> () {
+    if cp < 128 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        b.push_byte((192 + (cp / 64)).to_u8())
+        b.push_byte((128 + (cp % 64)).to_u8())
+    } else if cp < 65536 {
+        b.push_byte((224 + (cp / 4096)).to_u8())
+        b.push_byte((128 + ((cp / 64) % 64)).to_u8())
+        b.push_byte((128 + (cp % 64)).to_u8())
+    } else {
+        b.push_byte((240 + (cp / 262144)).to_u8())
+        b.push_byte((128 + ((cp / 4096) % 64)).to_u8())
+        b.push_byte((128 + ((cp / 64) % 64)).to_u8())
+        b.push_byte((128 + (cp % 64)).to_u8())
+    }
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> Option<u32> {
+    if pos + 4 > s.len() { return .None }
+    let acc: u32 = 0
+    for k in 0..4 {
+        let c = s.byte(pos + k)
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() }
+            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u32() }
+            else { return .None }
+        acc = acc * 16 + d
+    }
+    .Some(acc)
+}
+
+priv fn JsonParser.parse_string(mut p: JsonParser) -> Result<str, str> {
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != '"' {
+        return .Err("parse error: expected '\"'")
+    }
+    p.pos += 1
+    let b = std.bytes.Bytes.new()
+    let n = p.src.len()
+    while p.pos < n {
+        let c = p.src.byte(p.pos)
+        if c == '"' {
+            p.pos += 1
+            return .Ok(b.to_str() ?? "")
+        }
+        if c == '\\' {
+            p.pos += 1
+            if p.pos >= n { return .Err("parse error: unterminated escape") }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1
+            if esc == '"' { b.push_byte('"') }
+            else if esc == '\\' { b.push_byte('\\') }
+            else if esc == '/' { b.push_byte('/') }
+            else if esc == 'b' { b.push_byte(8) }
+            else if esc == 'f' { b.push_byte(12) }
+            else if esc == 'n' { b.push_byte('\n') }
+            else if esc == 'r' { b.push_byte('\r') }
+            else if esc == 't' { b.push_byte('\t') }
+            else if esc == 'u' {
+                let .Some(cp) = parse_hex4(p.src, p.pos) else {
+                    return .Err("parse error: invalid \\u escape")
+                }
+                p.pos += 4
+                // Handle UTF-16 surrogate pair
+                if cp >= 55296 && cp <= 56319 && p.pos + 6 <= n
+                    && p.src.byte(p.pos) == '\\' && p.src.byte(p.pos + 1) == 'u'
+                {
+                    if parse_hex4(p.src, p.pos + 2) is .Some(lo) {
+                        if lo >= 56320 && lo <= 57343 {
+                            p.pos += 6
+                            let full = 65536 + ((cp - 55296) * 1024) + (lo - 56320)
+                            push_utf8_scalar(mut b, full)
+                            continue
+                        }
+                    }
+                }
+                push_utf8_scalar(mut b, cp)
+            } else {
+                return .Err("parse error: invalid escape")
+            }
+            continue
+        }
+        if c < 32 {
+            return .Err("parse error: Invalid string: control characters from U+0000 through U+001F must be escaped")
+        }
+        b.push_byte(c)
+        p.pos += 1
+    }
+    .Err("parse error: unterminated string")
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser) -> Result<JVal, str> {
+    p.skip_ws()
+    if p.pos >= p.src.len() {
+        return .Err("parse error: unexpected EOF")
+    }
+    let c = p.src.byte(p.pos)
+    if c == '"' {
+        let s = match p.parse_string() { .Ok(x) => x, .Err(m) => return .Err(m) }
+        return .Ok(JVal.Str { text: s })
+    }
+    if c == '[' {
+        p.pos += 1
+        let items: Vec<JVal> = []
+        p.skip_ws()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ']' {
+            p.pos += 1
+            return .Ok(JVal.Arr { items })
+        }
+        while true {
+            let v = match p.parse_value() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            items.push(v)
+            p.skip_ws()
+            if p.pos < p.src.len() && p.src.byte(p.pos) == ',' {
+                p.pos += 1
+                continue
+            }
+            if p.pos < p.src.len() && p.src.byte(p.pos) == ']' {
+                p.pos += 1
+                break
+            }
+            return .Err("parse error: expected ',' or ']'")
+        }
+        return .Ok(JVal.Arr { items })
+    }
+    if c == '{' {
+        p.pos += 1
+        let entries: Vec<(str, JVal)> = []
+        p.skip_ws()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+            p.pos += 1
+            return .Ok(JVal.Obj { entries })
+        }
+        while true {
+            p.skip_ws()
+            let key = match p.parse_string() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            p.skip_ws()
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != ':' {
+                return .Err("parse error: expected ':'")
+            }
+            p.pos += 1
+            let val = match p.parse_value() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            jval_obj_set(mut entries, key, val)
+            p.skip_ws()
+            if p.pos < p.src.len() && p.src.byte(p.pos) == ',' {
+                p.pos += 1
+                continue
+            }
+            if p.pos < p.src.len() && p.src.byte(p.pos) == '}' {
+                p.pos += 1
+                break
+            }
+            return .Err("parse error: expected ',' or '}'")
+        }
+        return .Ok(JVal.Obj { entries })
+    }
+    if c == 't' && slice_str(p.src, p.pos, p.pos + 4) == "true" {
+        p.pos += 4
+        return .Ok(JVal.Bool { val: true })
+    }
+    if c == 'f' && slice_str(p.src, p.pos, p.pos + 5) == "false" {
+        p.pos += 5
+        return .Ok(JVal.Bool { val: false })
+    }
+    if c == 'n' && slice_str(p.src, p.pos, p.pos + 4) == "null" {
+        p.pos += 4
+        return .Ok(JVal.Null)
+    }
+    if c == '-' || is_digit_byte(c) {
+        let start = p.pos
+        if c == '-' { p.pos += 1 }
+        while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos += 1 }
+        if p.pos < p.src.len() && p.src.byte(p.pos) == '.' {
+            p.pos += 1
+            while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos += 1 }
+        }
+        if p.pos < p.src.len() && (p.src.byte(p.pos) == 'e' || p.src.byte(p.pos) == 'E') {
+            p.pos += 1
+            if p.pos < p.src.len() && (p.src.byte(p.pos) == '+' || p.src.byte(p.pos) == '-') { p.pos += 1 }
+            while p.pos < p.src.len() && is_digit_byte(p.src.byte(p.pos)) { p.pos += 1 }
+        }
+        let raw = slice_str(p.src, start, p.pos)
+        let .Some(v) = parse_f64_strict(raw) else {
+            return .Err("parse error: invalid number '$raw'")
+        }
+        return .Ok(JVal.Num { val: v, raw })
+    }
+    .Err("parse error: unexpected character '${slice_str(p.src, p.pos, p.pos + 1)}'")
+}
+
+priv fn parse_json_stream(src: str) -> Result<Vec<JVal>, str> {
+    let p = JsonParser { src: src.clone(), pos: 0 }
+    let vals: Vec<JVal> = []
+    while true {
+        p.skip_ws()
+        if p.pos >= p.src.len() { break }
+        let v = match p.parse_value() { .Ok(x) => x, .Err(m) => return .Err(m) }
+        vals.push(v)
+    }
+    .Ok(vals)
+}
+
+priv fn parse_json_single(src: str) -> Result<JVal, str> {
+    let p = JsonParser { src: src.clone(), pos: 0 }
+    let v = match p.parse_value() { .Ok(x) => x, .Err(m) => return .Err(m) }
+    p.skip_ws()
+    if p.pos < p.src.len() {
+        return .Err("parse error: trailing characters")
+    }
+    .Ok(v)
+}
+
+priv fn jq_escape_json_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else if c == '\r' { b.push_str("\\r") }
+        else if c == '\t' { b.push_str("\\t") }
+        else if c == 8 { b.push_str("\\b") }
+        else if c == 12 { b.push_str("\\f") }
+        else if c < 32 {
+            b.push_str("\\u00")
+            b.push_str(std.text.fmt_hex_u64(c.to_u64(), 2))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte('"')
+    b.to_str() ?? "\"\""
+}
+
+priv fn jq_format_val(v: JVal, compact: bool, indent: u64) -> str {
+    match v {
+        JVal.Null => "null"
+        JVal.Bool { val } => if val { "true" } else { "false" }
+        JVal.Num { val, raw } => if !raw.is_empty() { raw.clone() } else { fmt_f64_json(val) }
+        JVal.Str { text } => jq_escape_json_str(text)
+        JVal.Arr { items } => {
+            if items.is_empty() { return "[]" }
+            let out = "["
+            if !compact { out.push("\n") }
+            let child_pad = if compact { "" } else { pad_left("", indent + 2, ' ') }
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                    if !compact { out.push("\n") }
+                }
+                if !compact { out.push(child_pad) }
+                out.push(jq_format_val(items[i], compact, indent + 2))
+            }
+            if !compact {
+                out.push("\n")
+                out.push(pad_left("", indent, ' '))
+            }
+            out.push("]")
+            out
+        }
+        JVal.Obj { entries } => {
+            if entries.is_empty() { return "{}" }
+            let out = "{"
+            if !compact { out.push("\n") }
+            let child_pad = if compact { "" } else { pad_left("", indent + 2, ' ') }
+            for i in 0..entries.len() {
+                let (k, val) = entries[i]
+                if i > 0 {
+                    out.push(",")
+                    if !compact { out.push("\n") }
+                }
+                if !compact { out.push(child_pad) }
+                out.push(jq_escape_json_str(k))
+                out.push(if compact { ":" } else { ": " })
+                out.push(jq_format_val(val, compact, indent + 2))
+            }
+            if !compact {
+                out.push("\n")
+                out.push(pad_left("", indent, ' '))
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+// ============================================================================
+// jq Filter AST, Lexer & Parser
+// ============================================================================
+
+priv enum JqStrPart {
+    Lit { text: str }
+    Expr { expr: JqExpr }
+}
+
+priv struct JqObjEntry {
+    key_expr: JqExpr
+    val_expr: Option<JqExpr> // None means shorthand `{a}` -> `{"a": .a}`
+    shorthand_name: str
+    is_var_shorthand: bool
+}
+
+priv enum JqExpr {
+    Identity
+    Recurse
+    Lit { val: JVal }
+    Var { name: str }
+    InterpStr { parts: Vec<JqStrPart> }
+    Field { base: JqExpr, name: str, optional: bool }
+    Index { base: JqExpr, idx: JqExpr, optional: bool }
+    Slice { base: JqExpr, start: Option<JqExpr>, end: Option<JqExpr>, optional: bool }
+    Iter { base: JqExpr, optional: bool }
+    Pipe { lhs: JqExpr, rhs: JqExpr }
+    Bind { lhs: JqExpr, var_name: str, rhs: JqExpr }
+    Comma { lhs: JqExpr, rhs: JqExpr }
+    ArrCons { body: Option<JqExpr> }
+    ObjCons { entries: Vec<JqObjEntry> }
+    UnaryNeg { expr: JqExpr }
+    Binary { op: str, lhs: JqExpr, rhs: JqExpr }
+    Alt { lhs: JqExpr, rhs: JqExpr }
+    If { branches: Vec<(JqExpr, JqExpr)>, else_e: Option<JqExpr> }
+    Try { body: JqExpr, handler: Option<JqExpr> }
+    Reduce { gen: JqExpr, var_name: str, init: JqExpr, update: JqExpr }
+    Call { name: str, args: Vec<JqExpr> }
+    Format { name: str }
+    Update { op: str, path: JqExpr, rhs: JqExpr }
+}
+
+priv enum JqTok {
+    Dot
+    DotDot
+    Pipe
+    Comma
+    Semi
+    Colon
+    Question
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    EqEq
+    NotEq
+    Lt
+    Le
+    Gt
+    Ge
+    Alt // //
+    Eq
+    PipeEq
+    PlusEq
+    MinusEq
+    Ident { name: str }
+    Var { name: str }
+    Format { name: str }
+    Num { val: f64, raw: str }
+    Str { raw_parts: Vec<(bool, str)> } // (is_expr, content)
+    Eof
+}
+
+priv fn jq_lex_string_parts(src: str, start_quote: u64) -> Result<(Vec<(bool, str)>, u64), str> {
+    let parts: Vec<(bool, str)> = []
+    let i = start_quote + 1
+    let n = src.len()
+    let b = std.bytes.Bytes.new()
+    while i < n {
+        let c = src.byte(i)
+        if c == '"' {
+            let lit = b.to_str() ?? ""
+            if !lit.is_empty() || parts.is_empty() {
+                parts.push((false, lit))
+            }
+            return .Ok((parts, i + 1))
+        }
+        if c == '\\' && i + 1 < n {
+            let nxt = src.byte(i + 1)
+            if nxt == '(' {
+                let lit = b.to_str() ?? ""
+                if !lit.is_empty() {
+                    parts.push((false, lit))
+                    b.clear()
+                }
+                i += 2
+                let expr_start = i
+                let depth: u64 = 1
+                let in_q = false
+                while i < n && depth > 0 {
+                    let ec = src.byte(i)
+                    if in_q {
+                        if ec == '\\' && i + 1 < n { i += 2; continue }
+                        if ec == '"' { in_q = false }
+                    } else {
+                        if ec == '"' { in_q = true }
+                        else if ec == '(' { depth += 1 }
+                        else if ec == ')' { depth -= 1; if depth == 0 { break } }
+                    }
+                    i += 1
+                }
+                if depth != 0 {
+                    return .Err("jq: unterminated string interpolation")
+                }
+                parts.push((true, slice_str(src, expr_start, i)))
+                i += 1 // skip ')'
+                continue
+            }
+            if nxt == '"' { b.push_byte('"') }
+            else if nxt == '\\' { b.push_byte('\\') }
+            else if nxt == '/' { b.push_byte('/') }
+            else if nxt == 'n' { b.push_byte('\n') }
+            else if nxt == 'r' { b.push_byte('\r') }
+            else if nxt == 't' { b.push_byte('\t') }
+            else if nxt == 'b' { b.push_byte(8) }
+            else if nxt == 'f' { b.push_byte(12) }
+            else if nxt == 'u' {
+                let .Some(cp) = parse_hex4(src, i + 2) else {
+                    return .Err("jq: invalid \\u escape")
+                }
+                push_utf8_scalar(mut b, cp)
+                i += 6
+                continue
+            } else {
+                b.push_byte(nxt)
+            }
+            i += 2
+            continue
+        }
+        b.push_byte(c)
+        i += 1
+    }
+    .Err("jq: unterminated string")
+}
+
+priv fn jq_tokenize(src: str) -> Result<Vec<JqTok>, str> {
+    let toks: Vec<JqTok> = []
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let c = src.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '#' {
+            while i < n && src.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            let (parts, next_i) = match jq_lex_string_parts(src, i) {
+                .Ok(r) => r
+                .Err(m) => return .Err(m)
+            }
+            toks.push(JqTok.Str { raw_parts: parts })
+            i = next_i
+            continue
+        }
+        let nxt: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        if c == '.' && nxt == '.' { toks.push(JqTok.DotDot); i += 2; continue }
+        if c == '/' && nxt == '/' { toks.push(JqTok.Alt); i += 2; continue }
+        if c == '=' && nxt == '=' { toks.push(JqTok.EqEq); i += 2; continue }
+        if c == '!' && nxt == '=' { toks.push(JqTok.NotEq); i += 2; continue }
+        if c == '<' && nxt == '=' { toks.push(JqTok.Le); i += 2; continue }
+        if c == '>' && nxt == '=' { toks.push(JqTok.Ge); i += 2; continue }
+        if c == '|' && nxt == '=' { toks.push(JqTok.PipeEq); i += 2; continue }
+        if c == '+' && nxt == '=' { toks.push(JqTok.PlusEq); i += 2; continue }
+        if c == '-' && nxt == '=' { toks.push(JqTok.MinusEq); i += 2; continue }
+
+        if c == '$' && i + 1 < n && (is_alpha_byte(src.byte(i + 1)) || src.byte(i + 1) == '_') {
+            i += 1
+            let start = i
+            while i < n && (is_alnum_byte(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+            toks.push(JqTok.Var { name: slice_str(src, start, i) })
+            continue
+        }
+        if c == '@' && i + 1 < n && (is_alpha_byte(src.byte(i + 1)) || src.byte(i + 1) == '_') {
+            i += 1
+            let start = i
+            while i < n && (is_alnum_byte(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+            toks.push(JqTok.Format { name: slice_str(src, start, i) })
+            continue
+        }
+        if is_digit_byte(c) || (c == '.' && is_digit_byte(nxt)) {
+            let start = i
+            while i < n && is_digit_byte(src.byte(i)) { i += 1 }
+            if i < n && src.byte(i) == '.' {
+                i += 1
+                while i < n && is_digit_byte(src.byte(i)) { i += 1 }
+            }
+            if i < n && (src.byte(i) == 'e' || src.byte(i) == 'E') {
+                i += 1
+                if i < n && (src.byte(i) == '+' || src.byte(i) == '-') { i += 1 }
+                while i < n && is_digit_byte(src.byte(i)) { i += 1 }
+            }
+            let raw = slice_str(src, start, i)
+            let v = parse_f64_strict(raw) ?? 0.0
+            toks.push(JqTok.Num { val: v, raw })
+            continue
+        }
+        if is_alpha_byte(c) || c == '_' {
+            let start = i
+            while i < n && (is_alnum_byte(src.byte(i)) || src.byte(i) == '_') { i += 1 }
+            toks.push(JqTok.Ident { name: slice_str(src, start, i) })
+            continue
+        }
+
+        if c == '.' { toks.push(JqTok.Dot) }
+        else if c == '|' { toks.push(JqTok.Pipe) }
+        else if c == ',' { toks.push(JqTok.Comma) }
+        else if c == ';' { toks.push(JqTok.Semi) }
+        else if c == ':' { toks.push(JqTok.Colon) }
+        else if c == '?' { toks.push(JqTok.Question) }
+        else if c == '(' { toks.push(JqTok.LParen) }
+        else if c == ')' { toks.push(JqTok.RParen) }
+        else if c == '[' { toks.push(JqTok.LBracket) }
+        else if c == ']' { toks.push(JqTok.RBracket) }
+        else if c == '{' { toks.push(JqTok.LBrace) }
+        else if c == '}' { toks.push(JqTok.RBrace) }
+        else if c == '+' { toks.push(JqTok.Plus) }
+        else if c == '-' { toks.push(JqTok.Minus) }
+        else if c == '*' { toks.push(JqTok.Star) }
+        else if c == '/' { toks.push(JqTok.Slash) }
+        else if c == '%' { toks.push(JqTok.Percent) }
+        else if c == '<' { toks.push(JqTok.Lt) }
+        else if c == '>' { toks.push(JqTok.Gt) }
+        else if c == '=' { toks.push(JqTok.Eq) }
+        else {
+            return .Err("jq: unexpected character '${slice_str(src, i, i + 1)}'")
+        }
+        i += 1
+    }
+    toks.push(JqTok.Eof)
+    .Ok(toks)
+}
+
+priv struct JqParser {
+    toks: Vec<JqTok>
+    pos: u64
+}
+
+priv fn JqParser.peek(p: JqParser) -> JqTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { JqTok.Eof }
+}
+
+priv fn JqParser.advance(mut p: JqParser) -> JqTok {
+    let t = p.peek()
+    if p.pos < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn JqParser.is_kw(p: JqParser, kw: str) -> bool {
+    match p.peek() {
+        JqTok.Ident { name } => name == kw
+        _ => false
+    }
+}
+
+priv fn jq_parse_filter(src: str) -> Result<JqExpr, str> {
+    let toks = match jq_tokenize(src) {
+        .Ok(t) => t
+        .Err(m) => return .Err(m)
+    }
+    let p = JqParser { toks, pos: 0 }
+    let e = match p.parse_pipe() {
+        .Ok(x) => x
+        .Err(m) => return .Err(m)
+    }
+    if !(p.peek() is JqTok.Eof) {
+        return .Err("jq: unexpected trailing tokens")
+    }
+    .Ok(e)
+}
+
+priv fn JqParser.parse_pipe(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_comma() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    if p.is_kw("as") {
+        p.advance()
+        let vname = match p.advance() {
+            JqTok.Var { name } => name
+            _ => return .Err("jq: expected $$var after 'as'")
+        }
+        if !(p.advance() is JqTok.Pipe) {
+            return .Err("jq: expected '|' after 'as $$var'")
+        }
+        let rhs = match p.parse_pipe() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        return .Ok(JqExpr.Bind { lhs, var_name: vname, rhs })
+    }
+    if p.peek() is JqTok.Pipe {
+        p.advance()
+        let rhs = match p.parse_pipe() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        return .Ok(JqExpr.Pipe { lhs, rhs })
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_comma(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_update() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is JqTok.Comma {
+        p.advance()
+        let rhs = match p.parse_update() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Comma { lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_update(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_alt() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    let op = match p.peek() {
+        JqTok.PipeEq => "|="
+        JqTok.Eq => "="
+        JqTok.PlusEq => "+="
+        JqTok.MinusEq => "-="
+        _ => return .Ok(lhs)
+    }
+    p.advance()
+    let rhs = match p.parse_update() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    .Ok(JqExpr.Update { op, path: lhs, rhs })
+}
+
+priv fn JqParser.parse_alt(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_or() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is JqTok.Alt {
+        p.advance()
+        let rhs = match p.parse_or() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Alt { lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_or(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_and() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.is_kw("or") {
+        p.advance()
+        let rhs = match p.parse_and() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Binary { op: "or", lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_and(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_cmp() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.is_kw("and") {
+        p.advance()
+        let rhs = match p.parse_cmp() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Binary { op: "and", lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_cmp(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_add() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    let op = match p.peek() {
+        JqTok.EqEq => "=="
+        JqTok.NotEq => "!="
+        JqTok.Lt => "<"
+        JqTok.Le => "<="
+        JqTok.Gt => ">"
+        JqTok.Ge => ">="
+        _ => return .Ok(lhs)
+    }
+    p.advance()
+    let rhs = match p.parse_add() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    .Ok(JqExpr.Binary { op, lhs, rhs })
+}
+
+priv fn JqParser.parse_add(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_mul() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is JqTok.Plus | JqTok.Minus {
+        let op = if p.peek() is JqTok.Plus { "+" } else { "-" }
+        p.advance()
+        let rhs = match p.parse_mul() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Binary { op, lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_mul(mut p: JqParser) -> Result<JqExpr, str> {
+    let lhs = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    while p.peek() is JqTok.Star | JqTok.Slash | JqTok.Percent {
+        let op = match p.peek() {
+            JqTok.Star => "*"
+            JqTok.Slash => "/"
+            _ => "%"
+        }
+        p.advance()
+        let rhs = match p.parse_unary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+        lhs = JqExpr.Binary { op, lhs, rhs }
+    }
+    .Ok(lhs)
+}
+
+priv fn JqParser.parse_unary(mut p: JqParser) -> Result<JqExpr, str> {
+    if p.peek() is JqTok.Minus {
+        p.advance()
+        let e = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+        return .Ok(JqExpr.UnaryNeg { expr: e })
+    }
+    p.parse_postfix()
+}
+
+priv fn JqParser.parse_postfix(mut p: JqParser) -> Result<JqExpr, str> {
+    let base = match p.parse_primary() { .Ok(e) => e, .Err(m) => return .Err(m) }
+    p.parse_postfix_tail(move base)
+}
+
+priv fn JqParser.parse_postfix_tail(mut p: JqParser, move base_in: JqExpr) -> Result<JqExpr, str> {
+    let base = base_in
+    while true {
+        if p.peek() is JqTok.Dot {
+            p.advance()
+            match p.peek() {
+                JqTok.Ident { name } => {
+                    p.advance()
+                    let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                    base = JqExpr.Field { base, name, optional: opt }
+                }
+                JqTok.Str { raw_parts } => {
+                    p.advance()
+                    let s = match p.build_str_expr(raw_parts) { .Ok(e) => e, .Err(m) => return .Err(m) }
+                    let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                    match s {
+                        JqExpr.Lit { val: JVal.Str { text } } => {
+                            base = JqExpr.Field { base, name: text.clone(), optional: opt }
+                        }
+                        other => {
+                            base = JqExpr.Index { base, idx: other.clone(), optional: opt }
+                        }
+                    }
+                }
+                _ => return .Err("jq: expected field name after '.'")
+            }
+            continue
+        }
+        if p.peek() is JqTok.LBracket {
+            p.advance()
+            if p.peek() is JqTok.RBracket {
+                p.advance()
+                let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                base = JqExpr.Iter { base, optional: opt }
+                continue
+            }
+            if p.peek() is JqTok.Colon {
+                p.advance()
+                let end_e = match p.parse_pipe() { .Ok(e) => e, .Err(m) => return .Err(m) }
+                if !(p.advance() is JqTok.RBracket) { return .Err("jq: expected ']'") }
+                let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                base = JqExpr.Slice { base, start: .None, end: .Some(end_e), optional: opt }
+                continue
+            }
+            let first = match p.parse_pipe() { .Ok(e) => e, .Err(m) => return .Err(m) }
+            if p.peek() is JqTok.Colon {
+                p.advance()
+                let end_opt: Option<JqExpr> = if p.peek() is JqTok.RBracket {
+                    .None
+                } else {
+                    let e = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    .Some(e)
+                }
+                if !(p.advance() is JqTok.RBracket) { return .Err("jq: expected ']'") }
+                let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                base = JqExpr.Slice { base, start: .Some(first), end: end_opt, optional: opt }
+                continue
+            }
+            if !(p.advance() is JqTok.RBracket) { return .Err("jq: expected ']'") }
+            let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+            base = JqExpr.Index { base, idx: first, optional: opt }
+            continue
+        }
+        if p.peek() is JqTok.Question {
+            p.advance()
+            base = JqExpr.Try { body: base, handler: .None }
+            continue
+        }
+        break
+    }
+    .Ok(base)
+}
+
+priv fn JqParser.build_str_expr(_p: JqParser, raw_parts: Vec<(bool, str)>) -> Result<JqExpr, str> {
+    if raw_parts.len() == 1 && !raw_parts[0].0 {
+        return .Ok(JqExpr.Lit { val: JVal.Str { text: raw_parts[0].1.clone() } })
+    }
+    let parts: Vec<JqStrPart> = []
+    for (is_expr, content) in raw_parts {
+        if is_expr {
+            let sub = match jq_parse_filter(content) { .Ok(e) => e, .Err(m) => return .Err(m) }
+            parts.push(JqStrPart.Expr { expr: sub })
+        } else {
+            parts.push(JqStrPart.Lit { text: content.clone() })
+        }
+    }
+    .Ok(JqExpr.InterpStr { parts })
+}
+
+priv fn JqParser.parse_primary(mut p: JqParser) -> Result<JqExpr, str> {
+    match p.peek() {
+        JqTok.DotDot => {
+            p.advance()
+            .Ok(JqExpr.Recurse)
+        }
+        JqTok.Dot => {
+            p.advance()
+            match p.peek() {
+                JqTok.Ident { name } => {
+                    p.advance()
+                    let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                    .Ok(JqExpr.Field { base: JqExpr.Identity, name, optional: opt })
+                }
+                JqTok.Str { raw_parts } => {
+                    p.advance()
+                    let s = match p.build_str_expr(raw_parts) { .Ok(e) => e, .Err(m) => return .Err(m) }
+                    let opt = if p.peek() is JqTok.Question { p.advance(); true } else { false }
+                    match s {
+                        JqExpr.Lit { val: JVal.Str { text } } => .Ok(JqExpr.Field { base: JqExpr.Identity, name: text.clone(), optional: opt })
+                        other => .Ok(JqExpr.Index { base: JqExpr.Identity, idx: other.clone(), optional: opt })
+                    }
+                }
+                _ => .Ok(JqExpr.Identity)
+            }
+        }
+        JqTok.Num { val, raw } => {
+            p.advance()
+            .Ok(JqExpr.Lit { val: JVal.Num { val, raw } })
+        }
+        JqTok.Str { raw_parts } => {
+            p.advance()
+            p.build_str_expr(raw_parts)
+        }
+        JqTok.Var { name } => {
+            p.advance()
+            .Ok(JqExpr.Var { name })
+        }
+        JqTok.Format { name } => {
+            p.advance()
+            .Ok(JqExpr.Format { name })
+        }
+        JqTok.LParen => {
+            p.advance()
+            let e = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if !(p.advance() is JqTok.RParen) { return .Err("jq: expected ')'") }
+            .Ok(e)
+        }
+        JqTok.LBracket => {
+            p.advance()
+            if p.peek() is JqTok.RBracket {
+                p.advance()
+                return .Ok(JqExpr.ArrCons { body: .None })
+            }
+            let body = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if !(p.advance() is JqTok.RBracket) { return .Err("jq: expected ']'") }
+            .Ok(JqExpr.ArrCons { body: .Some(body) })
+        }
+        JqTok.LBrace => {
+            p.advance()
+            let entries: Vec<JqObjEntry> = []
+            if p.peek() is JqTok.RBrace {
+                p.advance()
+                return .Ok(JqExpr.ObjCons { entries })
+            }
+            while true {
+                let entry = match p.parse_obj_entry() { .Ok(e) => e, .Err(m) => return .Err(m) }
+                entries.push(entry)
+                if p.peek() is JqTok.Comma {
+                    p.advance()
+                    if p.peek() is JqTok.RBrace {
+                        p.advance()
+                        break
+                    }
+                    continue
+                }
+                if p.peek() is JqTok.RBrace {
+                    p.advance()
+                    break
+                }
+                return .Err("jq: expected ',' or '}' in object")
+            }
+            .Ok(JqExpr.ObjCons { entries })
+        }
+        JqTok.Ident { name } => {
+            p.advance()
+            if name == "null" { return .Ok(JqExpr.Lit { val: JVal.Null }) }
+            if name == "true" { return .Ok(JqExpr.Lit { val: JVal.Bool { val: true } }) }
+            if name == "false" { return .Ok(JqExpr.Lit { val: JVal.Bool { val: false } }) }
+            if name == "if" {
+                let branches: Vec<(JqExpr, JqExpr)> = []
+                let cond = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !p.is_kw("then") { return .Err("jq: expected 'then'") }
+                p.advance()
+                let then_e = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                branches.push((cond, then_e))
+                while p.is_kw("elif") {
+                    p.advance()
+                    let c2 = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    if !p.is_kw("then") { return .Err("jq: expected 'then'") }
+                    p.advance()
+                    let t2 = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    branches.push((c2, t2))
+                }
+                let else_e: Option<JqExpr> = if p.is_kw("else") {
+                    p.advance()
+                    let ee = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    .Some(ee)
+                } else {
+                    .None
+                }
+                if !p.is_kw("end") { return .Err("jq: expected 'end'") }
+                p.advance()
+                return .Ok(JqExpr.If { branches, else_e })
+            }
+            if name == "try" {
+                let body = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                let handler: Option<JqExpr> = if p.is_kw("catch") {
+                    p.advance()
+                    let h = match p.parse_unary() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                    .Some(h)
+                } else {
+                    .None
+                }
+                return .Ok(JqExpr.Try { body, handler })
+            }
+            if name == "reduce" {
+                let gen = match p.parse_alt() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !p.is_kw("as") { return .Err("jq: expected 'as' in reduce") }
+                p.advance()
+                let vname = match p.advance() {
+                    JqTok.Var { name: vn } => vn
+                    _ => return .Err("jq: expected $$var in reduce")
+                }
+                if !(p.advance() is JqTok.LParen) { return .Err("jq: expected '(' in reduce") }
+                let init = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !(p.advance() is JqTok.Semi) { return .Err("jq: expected ';' in reduce") }
+                let update = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                if !(p.advance() is JqTok.RParen) { return .Err("jq: expected ')' in reduce") }
+                return .Ok(JqExpr.Reduce { gen, var_name: vname, init, update })
+            }
+            // Function call with optional `(arg1; arg2; ...)`
+            let args: Vec<JqExpr> = []
+            if p.peek() is JqTok.LParen {
+                p.advance()
+                if !(p.peek() is JqTok.RParen) {
+                    while true {
+                        let a = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                        args.push(a)
+                        if p.peek() is JqTok.Semi {
+                            p.advance()
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if !(p.advance() is JqTok.RParen) { return .Err("jq: expected ')' after $name args") }
+            }
+            .Ok(JqExpr.Call { name, args })
+        }
+        _ => .Err("jq: syntax error in filter")
+    }
+}
+
+priv fn JqParser.parse_obj_entry(mut p: JqParser) -> Result<JqObjEntry, str> {
+    match p.peek() {
+        JqTok.Ident { name } => {
+            p.advance()
+            if p.peek() is JqTok.Colon {
+                p.advance()
+                let ve = match p.parse_alt() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Ok(JqObjEntry {
+                    key_expr: JqExpr.Lit { val: JVal.Str { text: name.clone() } }
+                    val_expr: .Some(ve)
+                    shorthand_name: name
+                    is_var_shorthand: false
+                })
+            } else {
+                .Ok(JqObjEntry {
+                    key_expr: JqExpr.Lit { val: JVal.Str { text: name.clone() } }
+                    val_expr: .None
+                    shorthand_name: name
+                    is_var_shorthand: false
+                })
+            }
+        }
+        JqTok.Var { name } => {
+            p.advance()
+            if p.peek() is JqTok.Colon {
+                p.advance()
+                let ve = match p.parse_alt() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Ok(JqObjEntry {
+                    key_expr: JqExpr.Var { name: name.clone() }
+                    val_expr: .Some(ve)
+                    shorthand_name: name
+                    is_var_shorthand: true
+                })
+            } else {
+                .Ok(JqObjEntry {
+                    key_expr: JqExpr.Lit { val: JVal.Str { text: name.clone() } }
+                    val_expr: .None
+                    shorthand_name: name
+                    is_var_shorthand: true
+                })
+            }
+        }
+        JqTok.Str { raw_parts } => {
+            p.advance()
+            let ke = match p.build_str_expr(raw_parts) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if p.peek() is JqTok.Colon {
+                p.advance()
+                let ve = match p.parse_alt() { .Ok(x) => x, .Err(m) => return .Err(m) }
+                .Ok(JqObjEntry { key_expr: ke, val_expr: .Some(ve), shorthand_name: "", is_var_shorthand: false })
+            } else {
+                match ke {
+                    JqExpr.Lit { val: JVal.Str { text } } => {
+                        .Ok(JqObjEntry {
+                            key_expr: JqExpr.Lit { val: JVal.Str { text: text.clone() } }
+                            val_expr: .None
+                            shorthand_name: text.clone()
+                            is_var_shorthand: false
+                        })
+                    }
+                    _ => .Err("jq: expected ':' after computed key")
+                }
+            }
+        }
+        JqTok.LParen => {
+            p.advance()
+            let ke = match p.parse_pipe() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if !(p.advance() is JqTok.RParen) { return .Err("jq: expected ')' after computed key") }
+            if !(p.advance() is JqTok.Colon) { return .Err("jq: expected ':' after computed key") }
+            let ve = match p.parse_alt() { .Ok(x) => x, .Err(m) => return .Err(m) }
+            .Ok(JqObjEntry { key_expr: ke, val_expr: .Some(ve), shorthand_name: "", is_var_shorthand: false })
+        }
+        _ => .Err("jq: invalid object entry")
+    }
+}
+
+// ============================================================================
+// jq Evaluator
+// ============================================================================
+
+priv fn jq_tostring_val(v: JVal) -> str {
+    match v {
+        JVal.Str { text } => text.clone()
+        other => jq_format_val(other, true, 0)
+    }
+}
+
+priv fn jq_collect_recurse(v: JVal, mut out: Vec<JVal>) -> () {
+    out.push(v.clone())
+    match v {
+        JVal.Arr { items } => {
+            for it in items { jq_collect_recurse(it, mut out) }
+        }
+        JVal.Obj { entries } => {
+            for (_, val) in entries { jq_collect_recurse(val, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn jq_eval_add(a: JVal, b: JVal) -> Result<JVal, str> {
+    match (a, b) {
+        (JVal.Null, y) => .Ok(y.clone())
+        (x, JVal.Null) => .Ok(x.clone())
+        (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => .Ok(jval_num(x + y))
+        (JVal.Str { text: x }, JVal.Str { text: y }) => .Ok(JVal.Str { text: "${x}${y}" })
+        (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
+            let out = xs.clone()
+            for y in ys { out.push(y.clone()) }
+            .Ok(JVal.Arr { items: out })
+        }
+        (JVal.Obj { entries: ea }, JVal.Obj { entries: eb }) => {
+            let out = ea.clone()
+            for (k, v) in eb { jval_obj_set(mut out, k.clone(), v.clone()) }
+            .Ok(JVal.Obj { entries: out })
+        }
+        (x, y) => .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot be added")
+    }
+}
+
+priv fn jq_eval_sub(a: JVal, b: JVal) -> Result<JVal, str> {
+    match (a, b) {
+        (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => .Ok(jval_num(x - y))
+        (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
+            let out: Vec<JVal> = []
+            for x in xs {
+                let rm = false
+                for y in ys {
+                    if jval_eq(x, y) { rm = true; break }
+                }
+                if !rm { out.push(x.clone()) }
+            }
+            .Ok(JVal.Arr { items: out })
+        }
+        (x, y) => .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot be subtracted")
+    }
+}
+
+priv fn jq_eval_mul(a: JVal, b: JVal) -> Result<JVal, str> {
+    match (a, b) {
+        (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => .Ok(jval_num(x * y))
+        (JVal.Str { text }, JVal.Num { val, .. }) | (JVal.Num { val, .. }, JVal.Str { text }) => {
+            let n = val.to_i64()
+            if n <= 0 { return .Ok(JVal.Null) }
+            let out = ""
+            for _ in 0..n.to_u64() { out.push(text) }
+            .Ok(JVal.Str { text: out })
+        }
+        (JVal.Obj { entries: ea }, JVal.Obj { entries: eb }) => {
+            let out = ea.clone()
+            for (k, vb) in eb {
+                if jval_obj_get(out, k) is .Some(va) {
+                    if va is JVal.Obj { .. } && vb is JVal.Obj { .. } {
+                        let merged = match jq_eval_mul(va, vb) { .Ok(m) => m, .Err(e) => return .Err(e) }
+                        jval_obj_set(mut out, k.clone(), merged)
+                        continue
+                    }
+                }
+                jval_obj_set(mut out, k.clone(), vb.clone())
+            }
+            .Ok(JVal.Obj { entries: out })
+        }
+        (x, y) => .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot be multiplied")
+    }
+}
+
+priv fn jq_eval_div(a: JVal, b: JVal) -> Result<JVal, str> {
+    match (a, b) {
+        (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => {
+            if y == 0.0 { return .Err("jq: error: number cannot be divided by zero") }
+            .Ok(jval_num(x / y))
+        }
+        (JVal.Str { text: s }, JVal.Str { text: sep }) => {
+            let items: Vec<JVal> = []
+            if sep.is_empty() {
+                for i in 0..s.len() {
+                    items.push(JVal.Str { text: slice_str(s, i, i + 1) })
+                }
+            } else {
+                for p in s.split(sep) {
+                    items.push(JVal.Str { text: p.clone() })
+                }
+            }
+            .Ok(JVal.Arr { items })
+        }
+        (x, y) => .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot be divided")
+    }
+}
+
+priv fn jq_resolve_index(len: u64, idx: i64) -> Option<u64> {
+    if idx >= 0 {
+        let u = idx.to_u64()
+        if u < len { .Some(u) } else { .None }
+    } else {
+        let off = (-idx).to_u64()
+        if off <= len { .Some(len - off) } else { .None }
+    }
+}
+
+priv fn jq_clamp_slice_bound(len: u64, idx: i64) -> u64 {
+    if idx >= 0 {
+        let u = idx.to_u64()
+        if u > len { len } else { u }
+    } else {
+        let off = (-idx).to_u64()
+        if off >= len { 0 } else { len - off }
+    }
+}
+
+priv fn jq_eval(expr: JqExpr, input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
+    match expr {
+        JqExpr.Identity => .Ok([input.clone()])
+        JqExpr.Recurse => {
+            let out: Vec<JVal> = []
+            jq_collect_recurse(input, mut out)
+            .Ok(out)
+        }
+        JqExpr.Lit { val } => .Ok([val.clone()])
+        JqExpr.Var { name } => {
+            match env.lookup(name) {
+                .Some(v) => .Ok([v])
+                .None => .Err("jq: error: $$${name} is not defined")
+            }
+        }
+        JqExpr.InterpStr { parts } => {
+            let results: Vec<str> = [""]
+            for part in parts {
+                match part {
+                    JqStrPart.Lit { text } => {
+                        for i in 0..results.len() {
+                            results[i].push(text)
+                        }
+                    }
+                    JqStrPart.Expr { expr: sub } => {
+                        let vals = match jq_eval(sub, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                        let next_res: Vec<str> = []
+                        for prefix in results {
+                            for v in vals {
+                                let s = prefix.clone()
+                                s.push(jq_tostring_val(v))
+                                next_res.push(s)
+                            }
+                        }
+                        results = next_res
+                    }
+                }
+            }
+            let out: Vec<JVal> = []
+            for r in results { out.push(JVal.Str { text: r.clone() }) }
+            .Ok(out)
+        }
+        JqExpr.Field { base, name, optional } => {
+            let bases = match jq_eval(base, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for b in bases {
+                match b {
+                    JVal.Obj { entries } => {
+                        out.push(jval_obj_get(entries, name) ?? JVal.Null)
+                    }
+                    JVal.Null => out.push(JVal.Null)
+                    other => {
+                        if !optional {
+                            return .Err("jq: error: Cannot index ${jval_type_name(other)} with string \"$name\"")
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.Index { base, idx, optional } => {
+            let bases = match jq_eval(base, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let idxs = match jq_eval(idx, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for b in bases {
+                for iv in idxs {
+                    match (b, iv) {
+                        (JVal.Obj { entries }, JVal.Str { text }) => {
+                            out.push(jval_obj_get(entries, text) ?? JVal.Null)
+                        }
+                        (JVal.Arr { items }, JVal.Num { val, .. }) => {
+                            let i_pos = val.to_i64()
+                            match jq_resolve_index(items.len(), i_pos) {
+                                .Some(u) => out.push(items[u].clone())
+                                .None => out.push(JVal.Null)
+                            }
+                        }
+                        (JVal.Null, _) => out.push(JVal.Null)
+                        (other, key_v) => {
+                            if !optional {
+                                return .Err("jq: error: Cannot index ${jval_type_name(other)} with ${jval_type_name(key_v)}")
+                            }
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.Slice { base, start, end, optional } => {
+            let bases = match jq_eval(base, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let s_vals: Vec<Option<i64>> = match start {
+                .None => [.None]
+                .Some(se) => {
+                    let vs = match jq_eval(se, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    let r: Vec<Option<i64>> = []
+                    for v in vs {
+                        match v {
+                            JVal.Null => r.push(.None)
+                            JVal.Num { val, .. } => r.push(.Some(val.to_i64()))
+                            _ => if !optional { return .Err("jq: error: slice index must be number") }
+                        }
+                    }
+                    r
+                }
+            }
+            let e_vals: Vec<Option<i64>> = match end {
+                .None => [.None]
+                .Some(ee) => {
+                    let vs = match jq_eval(ee, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    let r: Vec<Option<i64>> = []
+                    for v in vs {
+                        match v {
+                            JVal.Null => r.push(.None)
+                            JVal.Num { val, .. } => r.push(.Some(val.to_i64()))
+                            _ => if !optional { return .Err("jq: error: slice index must be number") }
+                        }
+                    }
+                    r
+                }
+            }
+            let out: Vec<JVal> = []
+            for b in bases {
+                for sv in s_vals {
+                    for ev in e_vals {
+                        match b {
+                            JVal.Arr { items } => {
+                                let lo = match sv { .Some(n) => jq_clamp_slice_bound(items.len(), n), .None => 0 }
+                                let hi = match ev { .Some(n) => jq_clamp_slice_bound(items.len(), n), .None => items.len() }
+                                let sl: Vec<JVal> = []
+                                if lo < hi {
+                                    for k in lo..hi { sl.push(items[k].clone()) }
+                                }
+                                out.push(JVal.Arr { items: sl })
+                            }
+                            JVal.Str { text } => {
+                                let lo = match sv { .Some(n) => jq_clamp_slice_bound(text.len(), n), .None => 0 }
+                                let hi = match ev { .Some(n) => jq_clamp_slice_bound(text.len(), n), .None => text.len() }
+                                let sub = if lo < hi { slice_str(text, lo, hi) } else { "" }
+                                out.push(JVal.Str { text: sub })
+                            }
+                            JVal.Null => out.push(JVal.Null)
+                            other => {
+                                if !optional {
+                                    return .Err("jq: error: Cannot slice ${jval_type_name(other)}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.Iter { base, optional } => {
+            let bases = match jq_eval(base, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for b in bases {
+                match b {
+                    JVal.Arr { items } => {
+                        for it in items { out.push(it.clone()) }
+                    }
+                    JVal.Obj { entries } => {
+                        for (_, val) in entries { out.push(val.clone()) }
+                    }
+                    other => {
+                        if !optional {
+                            return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.Pipe { lhs, rhs } => {
+            let mids = match jq_eval(lhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for m in mids {
+                let res = match jq_eval(rhs, m, env) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                for r in res { out.push(r.clone()) }
+            }
+            .Ok(out)
+        }
+        JqExpr.Bind { lhs, var_name, rhs } => {
+            let vals = match jq_eval(lhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for v in vals {
+                let sub_env = env.clone()
+                sub_env.insert(var_name.clone(), v.clone())
+                let res = match jq_eval(rhs, input, sub_env) { .Ok(vs) => vs, .Err(m) => return .Err(m) }
+                for r in res { out.push(r.clone()) }
+            }
+            .Ok(out)
+        }
+        JqExpr.Comma { lhs, rhs } => {
+            let out = match jq_eval(lhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let r2 = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            for v in r2 { out.push(v.clone()) }
+            .Ok(out)
+        }
+        JqExpr.ArrCons { body } => {
+            match body {
+                .None => .Ok([JVal.Arr { items: [] }])
+                .Some(e) => {
+                    let items = match jq_eval(e, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    .Ok([JVal.Arr { items }])
+                }
+            }
+        }
+        JqExpr.ObjCons { entries } => {
+            let objs: Vec<Vec<(str, JVal)>> = [[]]
+            for ent in entries {
+                let kvals = match jq_eval(ent.key_expr, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                let vvals: Vec<JVal> = match ent.val_expr {
+                    .Some(ve) => match jq_eval(ve, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    .None => {
+                        if ent.is_var_shorthand {
+                            match env.lookup(ent.shorthand_name) {
+                                .Some(v) => [v]
+                                .None => return .Err("jq: error: $$${ent.shorthand_name} is not defined")
+                            }
+                        } else {
+                            match input {
+                                JVal.Obj { entries: ie } => [jval_obj_get(ie, ent.shorthand_name) ?? JVal.Null]
+                                JVal.Null => [JVal.Null]
+                                other => return .Err("jq: error: Cannot index ${jval_type_name(other)} with string \"${ent.shorthand_name}\"")
+                            }
+                        }
+                    }
+                }
+                let next_objs: Vec<Vec<(str, JVal)>> = []
+                for obj in objs {
+                    for kv in kvals {
+                        let kstr = match kv {
+                            JVal.Str { text } => text.clone()
+                            other => return .Err("jq: error: Cannot use ${jval_type_name(other)} as object key")
+                        }
+                        for vv in vvals {
+                            let copy = obj.clone()
+                            jval_obj_set(mut copy, kstr, vv)
+                            next_objs.push(copy)
+                        }
+                    }
+                }
+                objs = next_objs
+            }
+            let out: Vec<JVal> = []
+            for o in objs { out.push(JVal.Obj { entries: o.clone() }) }
+            .Ok(out)
+        }
+        JqExpr.UnaryNeg { expr: sub } => {
+            let vs = match jq_eval(sub, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for v in vs {
+                match v {
+                    JVal.Num { val, .. } => out.push(jval_num(-val))
+                    other => return .Err("jq: error: ${jval_type_name(other)} cannot be negated")
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.Alt { lhs, rhs } => {
+            let lv = match jq_eval(lhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let kept: Vec<JVal> = []
+            for v in lv {
+                if jval_is_truthy(v) { kept.push(v.clone()) }
+            }
+            if !kept.is_empty() {
+                return .Ok(kept)
+            }
+            jq_eval(rhs, input, env)
+        }
+        JqExpr.Binary { op, lhs, rhs } => {
+            let lvs = match jq_eval(lhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if op == "and" {
+                let out: Vec<JVal> = []
+                for lv in lvs {
+                    if !jval_is_truthy(lv) {
+                        out.push(JVal.Bool { val: false })
+                    } else {
+                        let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                        for rv in rvs { out.push(JVal.Bool { val: jval_is_truthy(rv) }) }
+                    }
+                }
+                return .Ok(out)
+            }
+            if op == "or" {
+                let out: Vec<JVal> = []
+                for lv in lvs {
+                    if jval_is_truthy(lv) {
+                        out.push(JVal.Bool { val: true })
+                    } else {
+                        let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                        for rv in rvs { out.push(JVal.Bool { val: jval_is_truthy(rv) }) }
+                    }
+                }
+                return .Ok(out)
+            }
+            let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for rv in rvs {
+                for lv in lvs {
+                    if op == "==" { out.push(JVal.Bool { val: jval_eq(lv, rv) }) }
+                    else if op == "!=" { out.push(JVal.Bool { val: !jval_eq(lv, rv) }) }
+                    else if op == "<" { out.push(JVal.Bool { val: jval_cmp(lv, rv) == Ordering.Less }) }
+                    else if op == "<=" { out.push(JVal.Bool { val: jval_cmp(lv, rv) != Ordering.Greater }) }
+                    else if op == ">" { out.push(JVal.Bool { val: jval_cmp(lv, rv) == Ordering.Greater }) }
+                    else if op == ">=" { out.push(JVal.Bool { val: jval_cmp(lv, rv) != Ordering.Less }) }
+                    else if op == "+" {
+                        match jq_eval_add(lv, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+                    } else if op == "-" {
+                        match jq_eval_sub(lv, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+                    } else if op == "*" {
+                        match jq_eval_mul(lv, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+                    } else if op == "/" {
+                        match jq_eval_div(lv, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+                    } else if op == "%" {
+                        match (lv, rv) {
+                            (JVal.Num { val: x, .. }, JVal.Num { val: y, .. }) => {
+                                if y == 0.0 { return .Err("jq: error: modulo by zero") }
+                                let xi = x.to_i64()
+                                let yi = y.to_i64()
+                                out.push(jval_num((xi % yi).to_f64()))
+                            }
+                            _ => return .Err("jq: error: modulo requires numbers")
+                        }
+                    }
+                }
+            }
+            .Ok(out)
+        }
+        JqExpr.If { branches, else_e } => {
+            jq_eval_if_branches(branches, 0, else_e, input, env)
+        }
+        JqExpr.Try { body, handler } => {
+            match jq_eval(body, input, env) {
+                .Ok(vs) => .Ok(vs)
+                .Err(msg) => {
+                    match handler {
+                        .None => .Ok([])
+                        .Some(h) => jq_eval(h, JVal.Str { text: msg }, env)
+                    }
+                }
+            }
+        }
+        JqExpr.Reduce { gen, var_name, init, update } => {
+            let init_vs = match jq_eval(init, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let gen_vs = match jq_eval(gen, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for start_acc in init_vs {
+                let acc = start_acc.clone()
+                for gv in gen_vs {
+                    let sub_env = env.clone()
+                    sub_env.insert(var_name.clone(), gv.clone())
+                    let next_vs = match jq_eval(update, acc, sub_env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    if !next_vs.is_empty() {
+                        acc = next_vs[next_vs.len() - 1].clone()
+                    }
+                }
+                out.push(acc)
+            }
+            .Ok(out)
+        }
+        JqExpr.Format { name } => jq_eval_format(name, input)
+        JqExpr.Update { op, path, rhs } => jq_eval_update(op, path, rhs, input, env)
+        JqExpr.Call { name, args } => jq_eval_call(name, args, input, env)
+    }
+}
+
+priv fn jq_eval_if_branches(
+    branches: Vec<(JqExpr, JqExpr)>,
+    idx: u64,
+    else_e: Option<JqExpr>,
+    input: JVal,
+    env: Map<str, JVal>,
+) -> Result<Vec<JVal>, str> {
+    if idx >= branches.len() {
+        return match else_e {
+            .Some(ee) => jq_eval(ee, input, env)
+            .None => .Ok([input.clone()])
+        }
+    }
+    let (cond, then_e) = branches[idx]
+    let cvs = match jq_eval(cond, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let out: Vec<JVal> = []
+    for cv in cvs {
+        let sub = if jval_is_truthy(cv) {
+            match jq_eval(then_e, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        } else {
+            match jq_eval_if_branches(branches, idx + 1, else_e, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        }
+        for r in sub { out.push(r.clone()) }
+    }
+    .Ok(out)
+}
+
+priv fn jq_eval_update(op: str, path: JqExpr, rhs: JqExpr, input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
+    match path {
+        JqExpr.Identity => {
+            if op == "|=" || op == "=" {
+                return jq_eval(rhs, input, env)
+            }
+            let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let out: Vec<JVal> = []
+            for rv in rvs {
+                let res = if op == "+=" { jq_eval_add(input, rv) } else { jq_eval_sub(input, rv) }
+                match res { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+            }
+            .Ok(out)
+        }
+        JqExpr.Field { base: JqExpr.Identity, name, .. } => {
+            let entries = match input {
+                JVal.Obj { entries: e } => e.clone()
+                JVal.Null => []
+                other => return .Err("jq: error: Cannot update field of ${jval_type_name(other)}")
+            }
+            let cur = jval_obj_get(entries, name) ?? JVal.Null
+            let new_vs = if op == "|=" {
+                match jq_eval(rhs, cur, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            } else if op == "=" {
+                match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            } else {
+                let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                let tmp: Vec<JVal> = []
+                for rv in rvs {
+                    let r = if op == "+=" { jq_eval_add(cur, rv) } else { jq_eval_sub(cur, rv) }
+                    match r { .Ok(v) => tmp.push(v), .Err(m) => return .Err(m) }
+                }
+                tmp
+            }
+            if new_vs.is_empty() {
+                let kept: Vec<(str, JVal)> = []
+                for (k, v) in entries {
+                    if k != name { kept.push((k.clone(), v.clone())) }
+                }
+                return .Ok([JVal.Obj { entries: kept }])
+            }
+            jval_obj_set(mut entries, name, new_vs[0].clone())
+            .Ok([JVal.Obj { entries }])
+        }
+        _ => .Err("jq: error: unsupported update path")
+    }
+}
+
+priv fn jq_eval_format(name: str, input: JVal) -> Result<Vec<JVal>, str> {
+    if name == "json" {
+        return .Ok([JVal.Str { text: jq_format_val(input, true, 0) }])
+    }
+    if name == "text" {
+        return .Ok([JVal.Str { text: jq_tostring_val(input) }])
+    }
+    if name == "csv" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be csv-formatted, only array")
+        }
+        let cols: Vec<str> = []
+        for it in items {
+            match it {
+                JVal.Null => cols.push("")
+                JVal.Bool { val } => cols.push(if val { "true" } else { "false" })
+                JVal.Num { val, raw } => cols.push(if !raw.is_empty() { raw.clone() } else { fmt_f64_json(val) })
+                JVal.Str { text } => {
+                    let q = "\""
+                    for i in 0..text.len() {
+                        if text.byte(i) == '"' { q.push("\"\"") }
+                        else { q.push(slice_str(text, i, i + 1)) }
+                    }
+                    q.push("\"")
+                    cols.push(q)
+                }
+                other => return .Err("jq: error: ${jval_type_name(other)} is not valid in a csv row")
+            }
+        }
+        return .Ok([JVal.Str { text: std.text.join(cols, ",") }])
+    }
+    if name == "tsv" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be tsv-formatted, only array")
+        }
+        let cols: Vec<str> = []
+        for it in items {
+            match it {
+                JVal.Null => cols.push("")
+                JVal.Bool { val } => cols.push(if val { "true" } else { "false" })
+                JVal.Num { val, raw } => cols.push(if !raw.is_empty() { raw.clone() } else { fmt_f64_json(val) })
+                JVal.Str { text } => {
+                    let b = std.bytes.Bytes.new()
+                    for i in 0..text.len() {
+                        let c = text.byte(i)
+                        if c == '\t' { b.push_str("\\t") }
+                        else if c == '\n' { b.push_str("\\n") }
+                        else if c == '\r' { b.push_str("\\r") }
+                        else if c == '\\' { b.push_str("\\\\") }
+                        else { b.push_byte(c) }
+                    }
+                    cols.push(b.to_str() ?? "")
+                }
+                other => return .Err("jq: error: ${jval_type_name(other)} is not valid in a tsv row")
+            }
+        }
+        return .Ok([JVal.Str { text: std.text.join(cols, "\t") }])
+    }
+    if name == "uri" {
+        let s = jq_tostring_val(input)
+        let b = std.bytes.Bytes.new()
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if is_alnum_byte(c) || c == '-' || c == '_' || c == '.' || c == '~' {
+                b.push_byte(c)
+            } else {
+                b.push_byte('%')
+                b.push_str(std.text.fmt_hex_u64_upper(c.to_u64(), 2))
+            }
+        }
+        return .Ok([JVal.Str { text: b.to_str() ?? "" }])
+    }
+    .Err("jq: error: unknown format @${name}")
+}
+
+priv fn jq_flatten_into(items: Vec<JVal>, depth: i64, mut out: Vec<JVal>) -> () {
+    for it in items {
+        if depth != 0 {
+            if it is JVal.Arr { items: sub } {
+                let next_d = if depth < 0 { -1 } else { depth - 1 }
+                jq_flatten_into(sub, next_d, mut out)
+                continue
+            }
+        }
+        out.push(it.clone())
+    }
+}
+
+priv fn jq_eval_call(name: str, args: Vec<JqExpr>, input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
+    if name == "empty" { return .Ok([]) }
+    if name == "not" { return .Ok([JVal.Bool { val: !jval_is_truthy(input) }]) }
+    if name == "type" { return .Ok([JVal.Str { text: jval_type_name(input) }]) }
+    if name == "values" {
+        return match input {
+            JVal.Null => .Ok([])
+            other => .Ok([other.clone()])
+        }
+    }
+    if name == "arrays" { return if input is JVal.Arr { .. } { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "objects" { return if input is JVal.Obj { .. } { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "strings" { return if input is JVal.Str { .. } { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "numbers" { return if input is JVal.Num { .. } { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "booleans" { return if input is JVal.Bool { .. } { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "nulls" { return if input is JVal.Null { .Ok([input.clone()]) } else { .Ok([]) } }
+    if name == "iterables" {
+        return if input is JVal.Arr { .. } | JVal.Obj { .. } { .Ok([input.clone()]) } else { .Ok([]) }
+    }
+    if name == "scalars" {
+        return if input is JVal.Arr { .. } | JVal.Obj { .. } { .Ok([]) } else { .Ok([input.clone()]) }
+    }
+    if name == "length" {
+        return match input {
+            JVal.Null => .Ok([jval_num(0.0)])
+            JVal.Str { text } => .Ok([jval_num(std.text.char_count(text).to_f64())])
+            JVal.Arr { items } => .Ok([jval_num(items.len().to_f64())])
+            JVal.Obj { entries } => .Ok([jval_num(entries.len().to_f64())])
+            JVal.Num { val, .. } => .Ok([jval_num(std.f64.abs(val))])
+            other => .Err("jq: error: ${jval_type_name(other)} has no length")
+        }
+    }
+    if name == "utf8bytelength" {
+        return match input {
+            JVal.Str { text } => .Ok([jval_num(text.len().to_f64())])
+            other => .Err("jq: error: ${jval_type_name(other)} only strings have UTF-8 byte length")
+        }
+    }
+    if name == "keys" || name == "keys_unsorted" {
+        return match input {
+            JVal.Obj { entries } => {
+                let ks: Vec<str> = []
+                for (k, _) in entries { ks.push(k.clone()) }
+                if name == "keys" { ks.sort() }
+                let items: Vec<JVal> = []
+                for k in ks { items.push(JVal.Str { text: k.clone() }) }
+                .Ok([JVal.Arr { items }])
+            }
+            JVal.Arr { items } => {
+                let out: Vec<JVal> = []
+                for idx in 0..items.len() { out.push(jval_num(idx.to_f64())) }
+                .Ok([JVal.Arr { items: out }])
+            }
+            other => .Err("jq: error: ${jval_type_name(other)} has no keys")
+        }
+    }
+    if name == "select" {
+        if args.is_empty() { return .Err("jq: select requires 1 argument") }
+        let cvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for cv in cvs {
+            if jval_is_truthy(cv) { out.push(input.clone()) }
+        }
+        return .Ok(out)
+    }
+    if name == "map" {
+        if args.is_empty() { return .Err("jq: map requires 1 argument") }
+        let out_items: Vec<JVal> = []
+        match input {
+            JVal.Arr { items } => {
+                for it in items {
+                    let vs = match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    for v in vs { out_items.push(v.clone()) }
+                }
+            }
+            JVal.Obj { entries } => {
+                for (_, val) in entries {
+                    let vs = match jq_eval(args[0], val, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    for v in vs { out_items.push(v.clone()) }
+                }
+            }
+            other => return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+        }
+        return .Ok([JVal.Arr { items: out_items }])
+    }
+    if name == "map_values" {
+        if args.is_empty() { return .Err("jq: map_values requires 1 argument") }
+        match input {
+            JVal.Arr { items } => {
+                let out: Vec<JVal> = []
+                for it in items {
+                    let vs = match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    if !vs.is_empty() { out.push(vs[0].clone()) }
+                }
+                return .Ok([JVal.Arr { items: out }])
+            }
+            JVal.Obj { entries } => {
+                let out: Vec<(str, JVal)> = []
+                for (k, val) in entries {
+                    let vs = match jq_eval(args[0], val, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                    if !vs.is_empty() { out.push((k.clone(), vs[0].clone())) }
+                }
+                return .Ok([JVal.Obj { entries: out }])
+            }
+            other => return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+        }
+    }
+    if name == "has" {
+        if args.is_empty() { return .Err("jq: has requires 1 argument") }
+        let kvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for kv in kvs {
+            match (input, kv) {
+                (JVal.Obj { entries }, JVal.Str { text }) => {
+                    out.push(JVal.Bool { val: jval_obj_get(entries, text).is_some() })
+                }
+                (JVal.Arr { items }, JVal.Num { val, .. }) => {
+                    let idx = val.to_i64()
+                    out.push(JVal.Bool { val: idx >= 0 && idx.to_u64() < items.len() })
+                }
+                _ => out.push(JVal.Bool { val: false })
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "in" {
+        if args.is_empty() { return .Err("jq: in requires 1 argument") }
+        let objs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for obj in objs {
+            match (obj, input) {
+                (JVal.Obj { entries }, JVal.Str { text }) => {
+                    out.push(JVal.Bool { val: jval_obj_get(entries, text).is_some() })
+                }
+                (JVal.Arr { items }, JVal.Num { val, .. }) => {
+                    let idx = val.to_i64()
+                    out.push(JVal.Bool { val: idx >= 0 && idx.to_u64() < items.len() })
+                }
+                _ => out.push(JVal.Bool { val: false })
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "contains" || name == "inside" {
+        if args.is_empty() { return .Err("jq: $name requires 1 argument") }
+        let vs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for v in vs {
+            let r = if name == "contains" { jval_contains(input, v) } else { jval_contains(v, input) }
+            match r { .Ok(b) => out.push(JVal.Bool { val: b }), .Err(m) => return .Err(m) }
+        }
+        return .Ok(out)
+    }
+    if name == "add" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+        }
+        if items.is_empty() { return .Ok([JVal.Null]) }
+        let acc = items[0].clone()
+        for i in 1..items.len() {
+            acc = match jq_eval_add(acc, items[i]) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        }
+        return .Ok([acc])
+    }
+    if name == "any" || name == "all" {
+        let is_any = name == "any"
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+        }
+        for it in items {
+            let vals: Vec<JVal> = if args.is_empty() {
+                [it.clone()]
+            } else {
+                match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            }
+            for v in vals {
+                let t = jval_is_truthy(v)
+                if is_any && t { return .Ok([JVal.Bool { val: true }]) }
+                if !is_any && !t { return .Ok([JVal.Bool { val: false }]) }
+            }
+        }
+        return .Ok([JVal.Bool { val: !is_any }])
+    }
+    if name == "sort" {
+        let items = match input {
+            JVal.Arr { items } => items.clone()
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be sorted")
+        }
+        items.sort_by { a, b => jval_cmp(a, b) }
+        return .Ok([JVal.Arr { items }])
+    }
+    if name == "sort_by" {
+        if args.is_empty() { return .Err("jq: sort_by requires 1 argument") }
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be sorted")
+        }
+        let keyed: Vec<(JVal, JVal)> = []
+        for it in items {
+            let ks = match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            keyed.push((JVal.Arr { items: ks }, it.clone()))
+        }
+        keyed.sort_by { a, b => jval_cmp(a.0, b.0) }
+        let out: Vec<JVal> = []
+        for (_, v) in keyed { out.push(v.clone()) }
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "group_by" {
+        if args.is_empty() { return .Err("jq: group_by requires 1 argument") }
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be grouped")
+        }
+        let keyed: Vec<(JVal, JVal)> = []
+        for it in items {
+            let ks = match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            keyed.push((JVal.Arr { items: ks }, it.clone()))
+        }
+        keyed.sort_by { a, b => jval_cmp(a.0, b.0) }
+        let groups: Vec<JVal> = []
+        let i: u64 = 0
+        while i < keyed.len() {
+            let cur_k = keyed[i].0.clone()
+            let grp: Vec<JVal> = []
+            while i < keyed.len() && jval_eq(keyed[i].0, cur_k) {
+                grp.push(keyed[i].1.clone())
+                i += 1
+            }
+            groups.push(JVal.Arr { items: grp })
+        }
+        return .Ok([JVal.Arr { items: groups }])
+    }
+    if name == "unique" {
+        let items = match input {
+            JVal.Arr { items } => items.clone()
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be deduplicated")
+        }
+        items.sort_by { a, b => jval_cmp(a, b) }
+        let out: Vec<JVal> = []
+        for it in items {
+            if out.is_empty() || !jval_eq(out[out.len() - 1], it) {
+                out.push(it.clone())
+            }
+        }
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "unique_by" {
+        if args.is_empty() { return .Err("jq: unique_by requires 1 argument") }
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be deduplicated")
+        }
+        let keyed: Vec<(JVal, JVal)> = []
+        for it in items {
+            let ks = match jq_eval(args[0], it, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            keyed.push((JVal.Arr { items: ks }, it.clone()))
+        }
+        keyed.sort_by { a, b => jval_cmp(a.0, b.0) }
+        let out: Vec<JVal> = []
+        let has_prev = false
+        let prev_k = JVal.Null
+        for (k, v) in keyed {
+            if !has_prev || !jval_eq(prev_k, k) {
+                out.push(v.clone())
+                prev_k = k.clone()
+                has_prev = true
+            }
+        }
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "reverse" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be reversed")
+        }
+        let out: Vec<JVal> = []
+        let k = items.len()
+        while k > 0 {
+            k -= 1
+            out.push(items[k].clone())
+        }
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "flatten" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be flattened")
+        }
+        let depth: i64 = if args.is_empty() {
+            -1
+        } else {
+            let ds = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if ds.is_empty() { -1 } else {
+                match ds[0] {
+                    JVal.Num { val, .. } => val.to_i64()
+                    _ => return .Err("jq: error: flatten depth must be a number")
+                }
+            }
+        }
+        let out: Vec<JVal> = []
+        jq_flatten_into(items, depth, mut out)
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "min" || name == "max" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} has no $name")
+        }
+        if items.is_empty() { return .Ok([JVal.Null]) }
+        let best = items[0].clone()
+        for i in 1..items.len() {
+            let c = jval_cmp(items[i], best)
+            if (name == "min" && c == Ordering.Less) || (name == "max" && c == Ordering.Greater) {
+                best = items[i].clone()
+            }
+        }
+        return .Ok([best])
+    }
+    if name == "min_by" || name == "max_by" {
+        if args.is_empty() { return .Err("jq: $name requires 1 argument") }
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} has no $name")
+        }
+        if items.is_empty() { return .Ok([JVal.Null]) }
+        let best = items[0].clone()
+        let best_k = JVal.Arr { items: match jq_eval(args[0], best, env) { .Ok(v) => v, .Err(m) => return .Err(m) } }
+        for i in 1..items.len() {
+            let cur_k = JVal.Arr { items: match jq_eval(args[0], items[i], env) { .Ok(v) => v, .Err(m) => return .Err(m) } }
+            let c = jval_cmp(cur_k, best_k)
+            if (name == "min_by" && c == Ordering.Less) || (name == "max_by" && c == Ordering.Greater) {
+                best = items[i].clone()
+                best_k = cur_k
+            }
+        }
+        return .Ok([best])
+    }
+    if name == "first" || name == "last" {
+        if args.is_empty() {
+            let items = match input {
+                JVal.Arr { items } => items
+                other => return .Err("jq: error: Cannot index ${jval_type_name(other)}")
+            }
+            if items.is_empty() { return .Ok([JVal.Null]) }
+            return .Ok([if name == "first" { items[0].clone() } else { items[items.len() - 1].clone() }])
+        }
+        let vs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if vs.is_empty() { return .Ok([]) }
+        return .Ok([if name == "first" { vs[0].clone() } else { vs[vs.len() - 1].clone() }])
+    }
+    if name == "nth" {
+        if args.is_empty() { return .Err("jq: nth requires at least 1 argument") }
+        let nvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let idx = if !nvs.is_empty() {
+            match nvs[0] { JVal.Num { val, .. } => val.to_i64(), _ => 0 }
+        } else { 0 }
+        if args.len() == 1 {
+            let items = match input {
+                JVal.Arr { items } => items
+                _ => return .Err("jq: error: nth requires array")
+            }
+            return match jq_resolve_index(items.len(), idx) {
+                .Some(u) => .Ok([items[u].clone()])
+                .None => .Ok([JVal.Null])
+            }
+        }
+        let vs = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if idx >= 0 && idx.to_u64() < vs.len() { return .Ok([vs[idx.to_u64()].clone()]) }
+        return .Ok([])
+    }
+    if name == "limit" {
+        if args.len() < 2 { return .Err("jq: limit requires 2 arguments") }
+        let nvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let lim = if !nvs.is_empty() {
+            match nvs[0] { JVal.Num { val, .. } => val.to_i64(), _ => 0 }
+        } else { 0 }
+        let vs = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let take = if lim <= 0 { 0 } else if lim.to_u64() < vs.len() { lim.to_u64() } else { vs.len() }
+        let out: Vec<JVal> = []
+        for i in 0..take { out.push(vs[i].clone()) }
+        return .Ok(out)
+    }
+    if name == "range" {
+        let r_start: i64 = 0
+        let r_end: i64 = 0
+        let r_step: i64 = 1
+        if args.len() == 1 {
+            let vs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if !vs.is_empty() && vs[0] is JVal.Num { val, .. } { r_end = val.to_i64() }
+        } else if args.len() >= 2 {
+            let vs1 = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            let vs2 = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if !vs1.is_empty() && vs1[0] is JVal.Num { val, .. } { r_start = val.to_i64() }
+            if !vs2.is_empty() && vs2[0] is JVal.Num { val, .. } { r_end = val.to_i64() }
+            if args.len() >= 3 {
+                let vs3 = match jq_eval(args[2], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+                if !vs3.is_empty() && vs3[0] is JVal.Num { val, .. } { r_step = val.to_i64() }
+            }
+        }
+        let out: Vec<JVal> = []
+        if r_step > 0 {
+            let cur = r_start
+            while cur < r_end && out.len() < 100000 {
+                out.push(jval_num(cur.to_f64()))
+                cur += r_step
+            }
+        } else if r_step < 0 {
+            let cur = r_start
+            while cur > r_end && out.len() < 100000 {
+                out.push(jval_num(cur.to_f64()))
+                cur += r_step
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "to_entries" {
+        let out: Vec<JVal> = []
+        match input {
+            JVal.Obj { entries } => {
+                for (k, v) in entries {
+                    let e: Vec<(str, JVal)> = [("key", JVal.Str { text: k.clone() }), ("value", v.clone())]
+                    out.push(JVal.Obj { entries: e })
+                }
+            }
+            JVal.Arr { items } => {
+                for i in 0..items.len() {
+                    let e: Vec<(str, JVal)> = [("key", jval_num(i.to_f64())), ("value", items[i].clone())]
+                    out.push(JVal.Obj { entries: e })
+                }
+            }
+            other => return .Err("jq: error: ${jval_type_name(other)} has no entries")
+        }
+        return .Ok([JVal.Arr { items: out }])
+    }
+    if name == "from_entries" {
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be converted with from_entries")
+        }
+        let entries: Vec<(str, JVal)> = []
+        for it in items {
+            let es = match it {
+                JVal.Obj { entries: e } => e
+                _ => return .Err("jq: error: from_entries expects objects")
+            }
+            let k_val = jval_obj_get(es, "key") ?? (jval_obj_get(es, "Key") ?? (jval_obj_get(es, "name") ?? (jval_obj_get(es, "Name") ?? JVal.Null)))
+            let v_val = jval_obj_get(es, "value") ?? (jval_obj_get(es, "Value") ?? JVal.Null)
+            let kstr = match k_val {
+                JVal.Str { text } => text
+                _ => return .Err("jq: error: from_entries key must be string")
+            }
+            jval_obj_set(mut entries, kstr, v_val)
+        }
+        return .Ok([JVal.Obj { entries }])
+    }
+    if name == "with_entries" {
+        if args.is_empty() { return .Err("jq: with_entries requires 1 argument") }
+        let te = match jq_eval_call("to_entries", [], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if te.is_empty() { return .Ok([]) }
+        let mapped = match jq_eval_call("map", args, te[0], env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if mapped.is_empty() { return .Ok([]) }
+        return jq_eval_call("from_entries", [], mapped[0], env)
+    }
+    if name == "ascii_downcase" {
+        return match input {
+            JVal.Str { text } => .Ok([JVal.Str { text: to_ascii_lower(text) }])
+            other => .Err("jq: error: ${jval_type_name(other)} cannot be lowercased")
+        }
+    }
+    if name == "ascii_upcase" {
+        return match input {
+            JVal.Str { text } => .Ok([JVal.Str { text: to_ascii_upper(text) }])
+            other => .Err("jq: error: ${jval_type_name(other)} cannot be uppercased")
+        }
+    }
+    if name == "split" {
+        if args.is_empty() { return .Err("jq: split requires 1 argument") }
+        let s = match input {
+            JVal.Str { text } => text
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be split")
+        }
+        let seps = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for sp in seps {
+            match jq_eval_div(JVal.Str { text: s.clone() }, sp) {
+                .Ok(v) => out.push(v)
+                .Err(m) => return .Err(m)
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "join" {
+        if args.is_empty() { return .Err("jq: join requires 1 argument") }
+        let items = match input {
+            JVal.Arr { items } => items
+            other => return .Err("jq: error: Cannot iterate over ${jval_type_name(other)}")
+        }
+        let seps = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for sp in seps {
+            let sep_s = match sp {
+                JVal.Str { text } => text
+                _ => return .Err("jq: error: join separator must be string")
+            }
+            let parts: Vec<str> = []
+            for it in items {
+                match it {
+                    JVal.Null => parts.push("")
+                    JVal.Str { text } => parts.push(text.clone())
+                    JVal.Num { val, raw } => parts.push(if !raw.is_empty() { raw.clone() } else { fmt_f64_json(val) })
+                    JVal.Bool { val } => parts.push(if val { "true" } else { "false" })
+                    other => return .Err("jq: error: ${jval_type_name(other)} cannot be joined")
+                }
+            }
+            out.push(JVal.Str { text: std.text.join(parts, sep_s) })
+        }
+        return .Ok(out)
+    }
+    if name == "startswith" || name == "endswith" || name == "ltrimstr" || name == "rtrimstr" {
+        if args.is_empty() { return .Err("jq: $name requires 1 argument") }
+        let s = match input {
+            JVal.Str { text } => text
+            other => {
+                if name == "ltrimstr" || name == "rtrimstr" { return .Ok([other.clone()]) }
+                return .Err("jq: error: $name requires string input")
+            }
+        }
+        let pvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for pv in pvs {
+            let p = match pv {
+                JVal.Str { text } => text
+                _ => return .Err("jq: error: $name requires string argument")
+            }
+            if name == "startswith" { out.push(JVal.Bool { val: s.starts_with(p) }) }
+            else if name == "endswith" { out.push(JVal.Bool { val: s.ends_with(p) }) }
+            else if name == "ltrimstr" {
+                out.push(JVal.Str { text: if s.starts_with(p) { slice_str(s, p.len(), s.len()) } else { s.clone() } })
+            } else {
+                out.push(JVal.Str { text: if s.ends_with(p) { slice_str(s, 0, s.len() - p.len()) } else { s.clone() } })
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "index" || name == "rindex" || name == "indices" {
+        if args.is_empty() { return .Err("jq: $name requires 1 argument") }
+        let nvs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let out: Vec<JVal> = []
+        for nv in nvs {
+            let hits: Vec<u64> = []
+            match (input, nv) {
+                (JVal.Str { text: hay }, JVal.Str { text: ndl }) => {
+                    if !ndl.is_empty() && ndl.len() <= hay.len() {
+                        let p: u64 = 0
+                        while p + ndl.len() <= hay.len() {
+                            if slice_str(hay, p, p + ndl.len()) == ndl {
+                                hits.push(p)
+                            }
+                            p += 1
+                        }
+                    }
+                }
+                (JVal.Arr { items }, target) => {
+                    for i in 0..items.len() {
+                        if jval_eq(items[i], target) { hits.push(i) }
+                    }
+                }
+                _ => {}
+            }
+            if name == "indices" {
+                let arr: Vec<JVal> = []
+                for h in hits { arr.push(jval_num(h.to_f64())) }
+                out.push(JVal.Arr { items: arr })
+            } else if hits.is_empty() {
+                out.push(JVal.Null)
+            } else if name == "index" {
+                out.push(jval_num(hits[0].to_f64()))
+            } else {
+                out.push(jval_num(hits[hits.len() - 1].to_f64()))
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "test" {
+        if args.is_empty() { return .Err("jq: test requires 1 or 2 arguments") }
+        let s = match input {
+            JVal.Str { text } => text
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be matched, as it is not a string")
+        }
+        let pats = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let flags = if args.len() >= 2 {
+            let fvs = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if !fvs.is_empty() && fvs[0] is JVal.Str { text } { text.clone() } else { "" }
+        } else { "" }
+        let ci = flags.contains("i")
+        let out: Vec<JVal> = []
+        for pv in pats {
+            let pat = match pv { JVal.Str { text } => text, _ => return .Err("jq: test pattern must be string") }
+            let re = match regex_compile(pat, true, ci) { .Ok(r) => r, .Err(m) => return .Err("jq: $m") }
+            out.push(JVal.Bool { val: regex_is_match(re, s) })
+        }
+        return .Ok(out)
+    }
+    if name == "sub" || name == "gsub" {
+        if args.len() < 2 { return .Err("jq: $name requires 2 or 3 arguments") }
+        let s = match input {
+            JVal.Str { text } => text
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be substituted")
+        }
+        let pats = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let reps = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let flags = if args.len() >= 3 {
+            let fvs = match jq_eval(args[2], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if !fvs.is_empty() && fvs[0] is JVal.Str { text } { text.clone() } else { "" }
+        } else { "" }
+        let ci = flags.contains("i")
+        let global = name == "gsub" || flags.contains("g")
+        let out: Vec<JVal> = []
+        for pv in pats {
+            let pat = match pv { JVal.Str { text } => text, _ => return .Err("jq: $name pattern must be string") }
+            let re = match regex_compile(pat, true, ci) { .Ok(r) => r, .Err(m) => return .Err("jq: $m") }
+            for rv in reps {
+                let rep = match rv { JVal.Str { text } => text, _ => return .Err("jq: $name replacement must be string") }
+                let (res, _) = sed_apply_subst(s, re, rep, global, 1)
+                out.push(JVal.Str { text: res })
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "match" {
+        if args.is_empty() { return .Err("jq: match requires 1 or 2 arguments") }
+        let s = match input {
+            JVal.Str { text } => text
+            other => return .Err("jq: error: ${jval_type_name(other)} cannot be matched")
+        }
+        let pats = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let flags = if args.len() >= 2 {
+            let fvs = match jq_eval(args[1], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if !fvs.is_empty() && fvs[0] is JVal.Str { text } { text.clone() } else { "" }
+        } else { "" }
+        let ci = flags.contains("i")
+        let out: Vec<JVal> = []
+        for pv in pats {
+            let pat = match pv { JVal.Str { text } => text, _ => return .Err("jq: match pattern must be string") }
+            let re = match regex_compile(pat, true, ci) { .Ok(r) => r, .Err(m) => return .Err("jq: $m") }
+            let ms: Vec<RegexMatch> = if flags.contains("g") {
+                regex_find_all(re, s)
+            } else {
+                match regex_find_from(re, s, 0) { .Some(m) => [m], .None => [] }
+            }
+            for m in ms {
+                let caps: Vec<JVal> = []
+                for g in m.groups {
+                    match g {
+                        .Some((gs, ge)) => {
+                            let ce: Vec<(str, JVal)> = [
+                                ("offset", jval_num(gs.to_f64()))
+                                ("length", jval_num((ge - gs).to_f64()))
+                                ("string", JVal.Str { text: slice_str(s, gs, ge) })
+                                ("name", JVal.Null)
+                            ]
+                            caps.push(JVal.Obj { entries: ce })
+                        }
+                        .None => {
+                            let ce: Vec<(str, JVal)> = [
+                                ("offset", jval_num(-1.0))
+                                ("length", jval_num(0.0))
+                                ("string", JVal.Null)
+                                ("name", JVal.Null)
+                            ]
+                            caps.push(JVal.Obj { entries: ce })
+                        }
+                    }
+                }
+                let me: Vec<(str, JVal)> = [
+                    ("offset", jval_num(m.start.to_f64()))
+                    ("length", jval_num((m.end - m.start).to_f64()))
+                    ("string", JVal.Str { text: slice_str(s, m.start, m.end) })
+                    ("captures", JVal.Arr { items: caps })
+                ]
+                out.push(JVal.Obj { entries: me })
+            }
+        }
+        return .Ok(out)
+    }
+    if name == "tostring" {
+        return .Ok([JVal.Str { text: jq_tostring_val(input) }])
+    }
+    if name == "tonumber" {
+        return match input {
+            JVal.Num { .. } => .Ok([input.clone()])
+            JVal.Str { text } => {
+                match parse_f64_strict(text.trim()) {
+                    .Some(n) => .Ok([JVal.Num { val: n, raw: text.trim() }])
+                    .None => .Err("jq: error: string (\"$text\") cannot be parsed as a number")
+                }
+            }
+            other => .Err("jq: error: ${jval_type_name(other)} cannot be parsed as a number")
+        }
+    }
+    if name == "floor" || name == "ceil" || name == "round" || name == "fabs" || name == "abs" {
+        return match input {
+            JVal.Num { val, .. } => {
+                let r = if name == "floor" { std.f64.floor(val) }
+                    else if name == "ceil" { std.f64.ceil(val) }
+                    else if name == "round" { std.f64.round(val) }
+                    else { std.f64.abs(val) }
+                .Ok([jval_num(r)])
+            }
+            other => .Err("jq: error: $name requires number, got ${jval_type_name(other)}")
+        }
+    }
+    if name == "error" {
+        if args.is_empty() {
+            return .Err(jq_tostring_val(input))
+        }
+        let vs = match jq_eval(args[0], input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+        let msg = if !vs.is_empty() { jq_tostring_val(vs[0]) } else { "error" }
+        return .Err(msg)
+    }
+    .Err("jq: error: $name/${args.len()} is not defined")
+}
+
+// ============================================================================
+// jq CLI Builtin
+// ============================================================================
+
+priv fn builtin_jq(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let raw_out = false
+    let compact = false
+    let exit_status = false
+    let null_input = false
+    let slurp = false
+    let sort_keys = false
+    let raw_input = false
+    let join_out = false
+    let env = Map.new<str, JVal>()
+    let filter_opt: Option<str> = .None
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            if filter_opt.is_none() {
+                filter_opt = .Some(a.clone())
+            } else {
+                files.push(a.clone())
+            }
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        if a == "--raw-output" { raw_out = true; i += 1; continue }
+        if a == "--compact-output" { compact = true; i += 1; continue }
+        if a == "--exit-status" { exit_status = true; i += 1; continue }
+        if a == "--null-input" { null_input = true; i += 1; continue }
+        if a == "--slurp" { slurp = true; i += 1; continue }
+        if a == "--sort-keys" { sort_keys = true; i += 1; continue }
+        if a == "--raw-input" { raw_input = true; i += 1; continue }
+        if a == "--join-output" { join_out = true; raw_out = true; i += 1; continue }
+        if a == "--arg" {
+            if i + 2 >= args.len() {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "jq: --arg takes two parameters\n" }
+            }
+            env.insert(args[i + 1].clone(), JVal.Str { text: args[i + 2].clone() })
+            i += 3
+            continue
+        }
+        if a == "--argjson" {
+            if i + 2 >= args.len() {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "jq: --argjson takes two parameters\n" }
+            }
+            let jv = match parse_json_single(args[i + 2]) {
+                .Ok(v) => v
+                .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: "jq: invalid JSON text passed to --argjson: $m\n" }
+            }
+            env.insert(args[i + 1].clone(), jv)
+            i += 3
+            continue
+        }
+        if a.starts_with("--") {
+            return CmdResult { exit_code: 2, stdout: "", stderr: "jq: Unknown option $a\n" }
+        }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'r' { raw_out = true }
+            else if c == 'c' { compact = true }
+            else if c == 'e' { exit_status = true }
+            else if c == 'n' { null_input = true }
+            else if c == 's' { slurp = true }
+            else if c == 'S' { sort_keys = true }
+            else if c == 'R' { raw_input = true }
+            else if c == 'j' { join_out = true; raw_out = true }
+            else if c == 'f' {
+                let fpath = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "jq: -f requires a filename\n" }
+                }
+                let abs = st.vfs.resolve(st.cwd, fpath)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => filter_opt = .Some(d)
+                    .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "jq: Could not open $fpath\n" }
+                }
+                break
+            } else {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "jq: Unknown option -${slice_str(a, j, j + 1)}\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let filter_src = filter_opt ?? "."
+    let expr = match jq_parse_filter(filter_src) {
+        .Ok(e) => e
+        .Err(m) => return CmdResult { exit_code: 3, stdout: "", stderr: "$m\n" }
+    }
+
+    let inputs: Vec<JVal> = []
+    if null_input {
+        inputs.push(JVal.Null)
+    } else {
+        let raw_chunks: Vec<str> = []
+        if files.is_empty() {
+            raw_chunks.push(stdin.clone())
+        } else {
+            for f in files {
+                if f == "-" {
+                    raw_chunks.push(stdin.clone())
+                } else {
+                    let abs = st.vfs.resolve(st.cwd, f)
+                    match read_vfs_file(st, abs) {
+                        .Ok(d) => raw_chunks.push(d)
+                        .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "jq: error: Could not open file $f: No such file or directory\n" }
+                    }
+                }
+            }
+        }
+        if raw_input {
+            if slurp {
+                let all = std.text.join(raw_chunks, "")
+                inputs.push(JVal.Str { text: all })
+            } else {
+                for ch in raw_chunks {
+                    let (ls, _) = split_lines_raw(ch)
+                    for l in ls { inputs.push(JVal.Str { text: l.clone() }) }
+                }
+            }
+        } else {
+            for ch in raw_chunks {
+                match parse_json_stream(ch) {
+                    .Ok(vs) => {
+                        for v in vs { inputs.push(v.clone()) }
+                    }
+                    .Err(m) => return CmdResult { exit_code: 4, stdout: "", stderr: "jq: $m\n" }
+                }
+            }
+            if slurp {
+                let all_items = inputs
+                inputs = [JVal.Arr { items: all_items }]
+            }
+        }
+    }
+
+    let out = ""
+    let has_output = false
+    let last_truthy = false
+    for inp in inputs {
+        let results = match jq_eval(expr, inp, env) {
+            .Ok(vs) => vs
+            .Err(m) => return CmdResult { exit_code: 5, stdout: out, stderr: "$m\n" }
+        }
+        for raw_v in results {
+            let v = if sort_keys { jval_sort_keys_deep(raw_v) } else { raw_v.clone() }
+            has_output = true
+            last_truthy = jval_is_truthy(v)
+            if raw_out {
+                match v {
+                    JVal.Str { text } => out.push(text)
+                    other => out.push(jq_format_val(other, compact, 0))
+                }
+            } else {
+                out.push(jq_format_val(v, compact, 0))
+            }
+            if !join_out {
+                out.push("\n")
+            }
+        }
+    }
+
+    let code: i32 = if exit_status {
+        if !has_output { 4 } else if last_truthy { 0 } else { 1 }
+    } else {
+        0
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: "" }
+}

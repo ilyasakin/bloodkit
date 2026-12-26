@@ -1,0 +1,477 @@
+namespace bloodkit
+
+// ============================================================================
+// Comprehensive Unit Tests for grep, sed, awk, jq, and text coreutils
+// ============================================================================
+
+test "grep basic BRE ERE fixed and exit codes" {
+    let f: Vec<FileEntry> = [FileEntry { path: "a.txt", content: "hello world\nfoo123bar\nHELLO again\nfoo.bar\n" }]
+    let r1 = run(RunRequest { script: "grep 'hello' a.txt", files: f.clone() })
+    assert r1.exit_code == 0
+    assert r1.stdout == "hello world\n"
+
+    let r2 = run(RunRequest { script: "grep -i 'hello' a.txt", files: f.clone() })
+    assert r2.exit_code == 0
+    assert r2.stdout == "hello world\nHELLO again\n"
+
+    let r3 = run(RunRequest { script: "grep -E 'foo[0-9]+bar' a.txt", files: f.clone() })
+    assert r3.exit_code == 0
+    assert r3.stdout == "foo123bar\n"
+
+    let r4 = run(RunRequest { script: "grep -F 'foo.bar' a.txt", files: f.clone() })
+    assert r4.exit_code == 0
+    assert r4.stdout == "foo.bar\n"
+
+    let r5 = run(RunRequest { script: "grep 'nomatch' a.txt", files: f.clone() })
+    assert r5.exit_code == 1
+    assert r5.stdout == ""
+
+    let r6 = run(RunRequest { script: "grep 'x' missing.txt", files: f.clone() })
+    assert r6.exit_code == 2
+
+    let r7 = run(RunRequest { script: "egrep 'hello|foo\\.bar' a.txt", files: f.clone() })
+    assert r7.exit_code == 0
+    assert r7.stdout == "hello world\nfoo.bar\n"
+
+    let r8 = run(RunRequest { script: "fgrep 'foo.bar' a.txt", files: f })
+    assert r8.exit_code == 0
+    assert r8.stdout == "foo.bar\n"
+}
+
+test "grep flags v n c l L o w x q h H m e" {
+    let files: Vec<FileEntry> = [
+        FileEntry { path: "f1.txt", content: "cat\ncaterpillar\nthe cat sat\ndog\n" }
+        FileEntry { path: "f2.txt", content: "bird\nfish\n" }
+    ]
+
+    let rv = run(RunRequest { script: "grep -v 'cat' f1.txt", files: files.clone() })
+    assert rv.stdout == "dog\n"
+
+    let rn = run(RunRequest { script: "grep -n -w 'cat' f1.txt", files: files.clone() })
+    assert rn.stdout == "1:cat\n3:the cat sat\n"
+
+    let rx = run(RunRequest { script: "grep -x 'cat' f1.txt", files: files.clone() })
+    assert rx.stdout == "cat\n"
+
+    let rc = run(RunRequest { script: "grep -c 'cat' f1.txt f2.txt", files: files.clone() })
+    assert rc.stdout == "f1.txt:3\nf2.txt:0\n"
+
+    let rl = run(RunRequest { script: "grep -l 'cat' f1.txt f2.txt", files: files.clone() })
+    assert rl.stdout == "f1.txt\n"
+
+    let r_cap_l = run(RunRequest { script: "grep -L 'cat' f1.txt f2.txt", files: files.clone() })
+    assert r_cap_l.stdout == "f2.txt\n"
+
+    let ro = run(RunRequest { script: "grep -o -E '[a-z]{3}' f1.txt | head -n 3", files: files.clone() })
+    assert ro.stdout == "cat\ncat\nerp\n"
+
+    let rq = run(RunRequest { script: "grep -q 'dog' f1.txt", files: files.clone() })
+    assert rq.exit_code == 0
+    assert rq.stdout == ""
+
+    let rh = run(RunRequest { script: "grep -h 'cat' f1.txt f2.txt | head -n 1", files: files.clone() })
+    assert rh.stdout == "cat\n"
+
+    let r_cap_h = run(RunRequest { script: "grep -H 'dog' f1.txt", files: files.clone() })
+    assert r_cap_h.stdout == "f1.txt:dog\n"
+
+    let rm = run(RunRequest { script: "grep -m 2 'cat' f1.txt", files: files.clone() })
+    assert rm.stdout == "cat\ncaterpillar\n"
+
+    let re = run(RunRequest { script: "grep -e 'dog' -e 'fish' f1.txt f2.txt", files: files })
+    assert re.stdout == "f1.txt:dog\nf2.txt:fish\n"
+}
+
+test "grep context A B C and recursive include exclude" {
+    let ctx_files: Vec<FileEntry> = [FileEntry { path: "lines.txt", content: "1\n2\nhit1\n4\n5\n6\nhit2\n8\n" }]
+    let rctx = run(RunRequest { script: "grep -n -C 1 'hit' lines.txt", files: ctx_files })
+    assert rctx.exit_code == 0
+    assert rctx.stdout == "2-2\n3:hit1\n4-4\n--\n6-6\n7:hit2\n8-8\n"
+
+    let tree: Vec<FileEntry> = [
+        FileEntry { path: "src/a.txt", content: "needle here\n" }
+        FileEntry { path: "src/b.log", content: "needle in log\n" }
+        FileEntry { path: "src/sub/c.txt", content: "another needle\n" }
+    ]
+    let rr = run(RunRequest { script: "grep -r --include='*.txt' 'needle' src", files: tree.clone() })
+    assert rr.exit_code == 0
+    assert rr.stdout == "src/a.txt:needle here\nsrc/sub/c.txt:another needle\n"
+
+    let rx = run(RunRequest { script: "grep -r --exclude='*.log' 'needle' src", files: tree })
+    assert rx.exit_code == 0
+    assert rx.stdout == "src/a.txt:needle here\nsrc/sub/c.txt:another needle\n"
+}
+
+test "grep regex shorthands quantifiers and end of flags" {
+    let r1 = run(RunRequest {
+        script: "printf 'a12\\nb3\\nc456\\n-flag\\n' | grep -E '^[a-z]\\d{2,3}$$'"
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "a12\nc456\n"
+
+    let r2 = run(RunRequest {
+        script: "printf 'a12\\n-flag\\n' | grep -- '-flag'"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "-flag\n"
+}
+
+test "sed substitution delimiters backrefs and flags" {
+    let r1 = run(RunRequest {
+        script: "printf 'foo bar foo\\nFOO\\n' | sed 's/foo/baz/g'"
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "baz bar baz\nFOO\n"
+
+    let r2 = run(RunRequest {
+        script: "printf 'foo bar foo\\nFOO\\n' | sed 's/foo/baz/gi'"
+    })
+    assert r2.stdout == "baz bar baz\nbaz\n"
+
+    let r3 = run(RunRequest {
+        script: "printf 'a/b/c\\n' | sed 's|a/b|X/Y|'"
+    })
+    assert r3.stdout == "X/Y/c\n"
+
+    let r4 = run(RunRequest {
+        script: "printf 'hello world\\n' | sed -E 's/([a-z]+) ([a-z]+)/\\2-\\1 [&]/'"
+    })
+    assert r4.stdout == "world-hello [hello world]\n"
+
+    let r5 = run(RunRequest {
+        script: "printf 'a a a a\\n' | sed 's/a/X/2'"
+    })
+    assert r5.stdout == "a X a a\n"
+
+    let r6 = run(RunRequest {
+        script: "printf 'one\\ntwo\\nthree\\n' | sed -n 's/two/TWO/p'"
+    })
+    assert r6.stdout == "TWO\n"
+}
+
+test "sed addresses ranges commands groups and inplace" {
+    let r1 = run(RunRequest {
+        script: "printf '1\\n2\\n3\\n4\\n5\\n' | sed '2,4d'"
+    })
+    assert r1.stdout == "1\n5\n"
+
+    let r2 = run(RunRequest {
+        script: "printf 'a\\nstart\\nmid\\nend\\nz\\n' | sed -n '/start/,/end/p'"
+    })
+    assert r2.stdout == "start\nmid\nend\n"
+
+    let r3 = run(RunRequest {
+        script: "printf 'a\\nb\\nc\\n' | sed '2!d'"
+    })
+    assert r3.stdout == "b\n"
+
+    let r4 = run(RunRequest {
+        script: "printf 'abc\\n' | sed 'y/abc/XYZ/'"
+    })
+    assert r4.stdout == "XYZ\n"
+
+    let r5 = run(RunRequest {
+        script: "printf 'alpha\\nbeta\\n' | sed -e '1i\\TOP' -e '$$a\\BOT'"
+    })
+    assert r5.stdout == "TOP\nalpha\nbeta\nBOT\n"
+
+    let r6 = run(RunRequest {
+        script: "printf 'x\\ny\\nz\\n' | sed '2{=;s/y/Y/}'"
+    })
+    assert r6.stdout == "x\n2\nY\nz\n"
+
+    let r7 = run(RunRequest {
+        script: "printf 'a\\nb\\nc\\nd\\n' | sed '2q'"
+    })
+    assert r7.stdout == "a\nb\n"
+
+    let r8 = run(RunRequest {
+        script: "sed -i.bak 's/old/new/g' doc.txt && cat doc.txt && cat doc.txt.bak"
+        files: [FileEntry { path: "doc.txt", content: "old value\n" }]
+    })
+    assert r8.exit_code == 0
+    assert r8.stdout == "new value\nold value\n"
+    assert r8.changes.len() == 2
+}
+
+test "awk fields vars BEGIN END and arithmetic" {
+    let data: Vec<FileEntry> = [FileEntry { path: "scores.csv", content: "alice,10\nbob,25\ncarol,15\n" }]
+    let r1 = run(RunRequest {
+        script: "awk -F, -v bonus=5 'BEGIN { sum=0 } { sum += $$2 + bonus; print NR, $$1, $$NF } END { print \"total=\" sum }' scores.csv"
+        files: data.clone()
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "1 alice 10\n2 bob 25\n3 carol 15\ntotal=65\n"
+
+    let r2 = run(RunRequest {
+        script: "awk -F, '$$2 >= 15 { print $$1 }' scores.csv"
+        files: data.clone()
+    })
+    assert r2.stdout == "bob\ncarol\n"
+
+    let r3 = run(RunRequest {
+        script: "awk -F, 'BEGIN { OFS=\":\" } { $$2 = $$2 * 2; print $$0 }' scores.csv"
+        files: data
+    })
+    assert r3.stdout == "alice:20\nbob:50\ncarol:30\n"
+}
+
+test "awk control flow arrays regex and builtin functions" {
+    let r1 = run(RunRequest {
+        script: "printf 'apple\\nbanana\\napple\\ncherry\\nbanana\\napple\\n' | awk '{ c[$$1]++ } END { delete c[\"cherry\"]; for (k in c) printf \"%s:%d\\n\", k, c[k] }'"
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "apple:3\nbanana:2\n"
+
+    let r2 = run(RunRequest {
+        script: "awk 'BEGIN { s=\"Hello World\"; print length(s), substr(s,7,5), index(s,\"World\"), tolower(s), toupper(\"ab\"), int(3.9) }'"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "11 World 7 hello world AB 3\n"
+
+    let r3 = run(RunRequest {
+        script: "awk 'BEGIN { n=split(\"a:b:c\", arr, \":\"); out=\"\"; for (i=1; i<=n; i++) out = out arr[i]; print n, out }'"
+    })
+    assert r3.stdout == "3 abc\n"
+
+    let r4 = run(RunRequest {
+        script: "printf 'foo123bar456\\n' | awk '{ gsub(/[0-9]+/, \"#\", $$0); print $$0 }'"
+    })
+    assert r4.stdout == "foo#bar#\n"
+
+    let r5 = run(RunRequest {
+        script: "printf 'abc123def\\n' | awk '{ match($$0, /[0-9]+/); print RSTART, RLENGTH }'"
+    })
+    assert r5.stdout == "4 3\n"
+
+    let r6 = run(RunRequest {
+        script: "printf '1\\n2\\n3\\n4\\n' | awk '$$1 == 2 { next } { print ($$1 > 2 ? \"hi\" : \"lo\") }'"
+    })
+    assert r6.stdout == "lo\nhi\nhi\n"
+}
+
+test "jq pretty print compact raw slurp sort keys and args" {
+    let r1 = run(RunRequest {
+        script: "printf '{\"b\":1,\"a\":[2,3]}' | jq -S ."
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "{\n  \"a\": [\n    2,\n    3\n  ],\n  \"b\": 1\n}\n"
+
+    let r2 = run(RunRequest {
+        script: "printf '{\"name\":\"alice\",\"age\":30}' | jq -r '.name'"
+    })
+    assert r2.stdout == "alice\n"
+
+    let r3 = run(RunRequest {
+        script: "printf '1\\n2\\n3\\n' | jq -s -c 'map(. * 2)'"
+    })
+    assert r3.stdout == "[2,4,6]\n"
+
+    let r4 = run(RunRequest {
+        script: "jq -n -c --arg k hello --argjson n 42 '{msg: $$k, val: ($$n + 1)}'"
+    })
+    assert r4.stdout == "{\"msg\":\"hello\",\"val\":43}\n"
+
+    let r5 = run(RunRequest {
+        script: "printf 'false' | jq -e ."
+    })
+    assert r5.exit_code == 1
+
+    let r6 = run(RunRequest {
+        script: "printf 'a\\nb\\n' | jq -R -s -c 'split(\"\\n\") | map(select(length > 0))'"
+    })
+    assert r6.stdout == "[\"a\",\"b\"]\n"
+}
+
+test "jq filters builtins interpolation and formats" {
+    let json = "[{\"name\":\"bob\",\"score\":20,\"tag\":\"x\"},{\"name\":\"alice\",\"score\":30,\"tag\":\"x\"},{\"name\":\"carol\",\"score\":10,\"tag\":\"y\"}]"
+    let r1 = run(RunRequest {
+        script: "jq -c 'sort_by(.score) | map(.name)' data.json"
+        files: [FileEntry { path: "data.json", content: json.clone() }]
+    })
+    assert r1.exit_code == 0
+    assert r1.stdout == "[\"carol\",\"bob\",\"alice\"]\n"
+
+    let r2 = run(RunRequest {
+        script: "jq -c 'group_by(.tag) | map({tag: .[0].tag, total: (map(.score) | add)})' data.json"
+        files: [FileEntry { path: "data.json", content: json.clone() }]
+    })
+    assert r2.stdout == "[{\"tag\":\"x\",\"total\":50},{\"tag\":\"y\",\"total\":10}]\n"
+
+    let r3 = run(RunRequest {
+        script: "jq -r '.[] | \"\\(.name)=\\(.score)\"' data.json"
+        files: [FileEntry { path: "data.json", content: json }]
+    })
+    assert r3.stdout == "bob=20\nalice=30\ncarol=10\n"
+
+    let r4 = run(RunRequest {
+        script: "printf '[3,1,2,1,3]' | jq -c 'unique | reverse'"
+    })
+    assert r4.stdout == "[3,2,1]\n"
+
+    let r5 = run(RunRequest {
+        script: "printf '{\"a\":1,\"b\":2}' | jq -c 'with_entries(.value += 10)'"
+    })
+    assert r5.stdout == "{\"a\":11,\"b\":12}\n"
+
+    let r6 = run(RunRequest {
+        script: "printf '[\"a,b\",1,true]' | jq -r '@csv'"
+    })
+    assert r6.stdout == "\"a,b\",1,true\n"
+
+    let r7 = run(RunRequest {
+        script: "printf '{\"x\":\"Hello_123\"}' | jq -c '{ok: (.x | test(\"^[A-Z]+_[0-9]+$$\"; \"i\")), sub: (.x | gsub(\"[0-9]+\"; \"X\")), low: (.x | ascii_downcase), alt: (.missing // \"def\")}'"
+    })
+    assert r7.stdout == "{\"ok\":true,\"sub\":\"Hello_X\",\"low\":\"hello_123\",\"alt\":\"def\"}\n"
+
+    let r8 = run(RunRequest {
+        script: "printf '[1,[2,[3,4]]]' | jq -c 'flatten | [first, last, min, max, .[1:3]]'"
+    })
+    assert r8.stdout == "[1,4,1,4,[2,3]]\n"
+
+    let r9 = run(RunRequest {
+        script: "printf '[\"a\\\\tb\",1,true]' | jq -r '@tsv, @json'"
+    })
+    assert r9.exit_code == 0
+    assert r9.stdout == "a\\tb\t1\ttrue\n[\"a\\tb\",1,true]\n"
+
+    let r10 = run(RunRequest {
+        script: "printf '[\"a\\tb\",1,true]' | jq -r '@tsv'"
+    })
+    assert r10.exit_code == 4
+}
+
+test "sort flags r n u f b k t V c o" {
+    let r1 = run(RunRequest { script: "printf '10\\n2\\n1\\n20\\n' | sort -n" })
+    assert r1.stdout == "1\n2\n10\n20\n"
+
+    let r2 = run(RunRequest { script: "printf '10\\n2\\n1\\n2\\n' | sort -nr -u" })
+    assert r2.stdout == "10\n2\n1\n"
+
+    let r3 = run(RunRequest { script: "printf 'b,2\\na,10\\nc,1\\n' | sort -t, -k2,2n" })
+    assert r3.stdout == "c,1\nb,2\na,10\n"
+
+    let r4 = run(RunRequest { script: "printf 'v1.10\\nv1.2\\nv1.1\\n' | sort -V" })
+    assert r4.stdout == "v1.1\nv1.2\nv1.10\n"
+
+    let r5 = run(RunRequest { script: "printf 'a\\nb\\nc\\n' | sort -c" })
+    assert r5.exit_code == 0
+
+    let r6 = run(RunRequest { script: "printf 'b\\na\\n' | sort -c" })
+    assert r6.exit_code == 1
+
+    let r7 = run(RunRequest {
+        script: "sort -o data.txt data.txt && cat data.txt"
+        files: [FileEntry { path: "data.txt", content: "c\na\nb\n" }]
+    })
+    assert r7.exit_code == 0
+    assert r7.stdout == "a\nb\nc\n"
+}
+
+test "uniq c exact GNU format d D u i f s" {
+    let r1 = run(RunRequest { script: "printf 'a\\na\\na\\nb\\nc\\nc\\n' | uniq -c" })
+    assert r1.stdout == "      3 a\n      1 b\n      2 c\n"
+
+    let r2 = run(RunRequest { script: "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -d" })
+    assert r2.stdout == "a\nc\n"
+
+    let r3 = run(RunRequest { script: "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -D" })
+    assert r3.stdout == "a\na\nc\nc\n"
+
+    let r4 = run(RunRequest { script: "printf 'a\\na\\nb\\nc\\nc\\n' | uniq -u" })
+    assert r4.stdout == "b\n"
+
+    let r5 = run(RunRequest { script: "printf 'Foo\\nfoo\\nbar\\n' | uniq -i" })
+    assert r5.stdout == "Foo\nbar\n"
+
+    let r6 = run(RunRequest { script: "printf '1 apple\\n2 apple\\n3 pear\\n' | uniq -f 1" })
+    assert r6.stdout == "1 apple\n3 pear\n"
+
+    let r7 = run(RunRequest { script: "printf 'xxcat\\nyycat\\nzzdog\\n' | uniq -s 2" })
+    assert r7.stdout == "xxcat\nzzdog\n"
+}
+
+test "cut tr rev paste nl fold comm" {
+    let r_cut = run(RunRequest { script: "printf 'a:b:c:d\\nno_delim\\n' | cut -d: -f1,3 -s --output-delimiter='|'" })
+    assert r_cut.stdout == "a|c\n"
+
+    let r_cut_c = run(RunRequest { script: "printf 'abcdef\\n' | cut --complement -c2-4" })
+    assert r_cut_c.stdout == "aef\n"
+
+    let r_tr1 = run(RunRequest { script: "printf 'hello   world\\n' | tr -s ' ' | tr '[:lower:]' '[:upper:]'" })
+    assert r_tr1.stdout == "HELLO WORLD\n"
+
+    let r_tr2 = run(RunRequest { script: "printf 'abc123def\\n' | tr -cd '[:digit:]\\n'" })
+    assert r_tr2.stdout == "123\n"
+
+    let r_rev = run(RunRequest { script: "printf 'hello\\nabcd\\n' | rev" })
+    assert r_rev.stdout == "olleh\ndcba\n"
+
+    let r_paste = run(RunRequest {
+        script: "paste -d ',:' a.txt b.txt c.txt"
+        files: [
+            FileEntry { path: "a.txt", content: "1\n2\n" }
+            FileEntry { path: "b.txt", content: "a\nb\n" }
+            FileEntry { path: "c.txt", content: "x\ny\n" }
+        ]
+    })
+    assert r_paste.stdout == "1,a:x\n2,b:y\n"
+
+    let r_paste_s = run(RunRequest { script: "printf 'a\\nb\\nc\\n' | paste -s -d," })
+    assert r_paste_s.stdout == "a,b,c\n"
+
+    let r_nl = run(RunRequest { script: "printf 'alpha\\n\\nbeta\\n' | nl -w 3 -n rz -s ': '" })
+    assert r_nl.stdout == "001: alpha\n     \n002: beta\n"
+
+    let r_fold = run(RunRequest { script: "printf 'hello world foo\\n' | fold -s -w 10" })
+    assert r_fold.stdout == "hello \nworld foo\n"
+
+    let r_comm = run(RunRequest {
+        script: "comm -12 f1.txt f2.txt"
+        files: [
+            FileEntry { path: "f1.txt", content: "a\nb\nc\n" }
+            FileEntry { path: "f2.txt", content: "b\nc\nd\n" }
+        ]
+    })
+    assert r_comm.stdout == "b\nc\n"
+}
+
+test "diff unified normal brief ignore flags and exit codes" {
+    let files: Vec<FileEntry> = [
+        FileEntry { path: "a.txt", content: "line1\nline2\nline3\n" }
+        FileEntry { path: "b.txt", content: "line1\nline2_mod\nline3\nline4\n" }
+        FileEntry { path: "a_ci.txt", content: "LINE1\nLINE2\nLINE3\n" }
+    ]
+
+    let r_same = run(RunRequest { script: "diff a.txt a.txt", files: files.clone() })
+    assert r_same.exit_code == 0
+    assert r_same.stdout == ""
+
+    let r_ci = run(RunRequest { script: "diff -i a.txt a_ci.txt", files: files.clone() })
+    assert r_ci.exit_code == 0
+    assert r_ci.stdout == ""
+
+    let r_q = run(RunRequest { script: "diff -q a.txt b.txt", files: files.clone() })
+    assert r_q.exit_code == 1
+    assert r_q.stdout == "Files a.txt and b.txt differ\n"
+
+    let r_u = run(RunRequest { script: "diff -u a.txt b.txt", files: files.clone() })
+    assert r_u.exit_code == 1
+    assert r_u.stdout == "--- a.txt\n+++ b.txt\n@@ -1,3 +1,4 @@\n line1\n-line2\n+line2_mod\n line3\n+line4\n"
+
+    let r_err = run(RunRequest { script: "diff a.txt missing.txt", files: files })
+    assert r_err.exit_code == 2
+}
+
+test "end to end text processing pipeline" {
+    let log: Vec<FileEntry> = [FileEntry {
+        path: "app.log"
+        content: "INFO user=alice latency=12\nERROR user=bob latency=95\nERROR user=alice latency=40\nERROR user=bob latency=80\n"
+    }]
+    let r = run(RunRequest {
+        script: "grep '^ERROR' app.log | sed -E 's/.*user=([a-z]+).*/\\1/' | sort | uniq -c | awk '{ print $$2 \":\" $$1 }'"
+        files: log
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "alice:1\nbob:2\n"
+}

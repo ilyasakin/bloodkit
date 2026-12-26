@@ -1,0 +1,2530 @@
+namespace bloodkit
+
+// ============================================================================
+// Text & Structured-Data Builtin Dispatcher
+// ============================================================================
+
+pub fn dispatch_text_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<CmdResult> {
+    match name {
+        "grep" => .Some(builtin_grep(st, args, stdin, false, false))
+        "egrep" => .Some(builtin_grep(st, args, stdin, true, false))
+        "fgrep" => .Some(builtin_grep(st, args, stdin, false, true))
+        "sed" => .Some(builtin_sed(mut st, args, stdin))
+        "awk" => .Some(builtin_awk(mut st, args, stdin))
+        "jq" => .Some(builtin_jq(st, args, stdin))
+        "sort" => .Some(builtin_sort(mut st, args, stdin))
+        "uniq" => .Some(builtin_uniq(mut st, args, stdin))
+        "cut" => .Some(builtin_cut(st, args, stdin))
+        "tr" => .Some(builtin_tr(args, stdin))
+        "rev" => .Some(builtin_rev(st, args, stdin))
+        "paste" => .Some(builtin_paste(st, args, stdin))
+        "nl" => .Some(builtin_nl(st, args, stdin))
+        "fold" => .Some(builtin_fold(st, args, stdin))
+        "comm" => .Some(builtin_comm(st, args, stdin))
+        "diff" => .Some(builtin_diff(st, args, stdin))
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Shared Pure-Blood Utilities (used by grep, sed, awk, jq, and text applets)
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(ascii_upper_byte(s.byte(i)))
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_alnum_byte(b: u8) -> bool {
+    is_alpha_byte(b) || is_digit_byte(b)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_alnum_byte(b) || b == '_'
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_blank_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_cmp(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn str_cmp_ci(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = ascii_upper_byte(a.byte(i))
+        let cb = ascii_upper_byte(b.byte(i))
+        if ca < cb { return Ordering.Less }
+        if ca > cb { return Ordering.Greater }
+    }
+    if a.len() < b.len() { return Ordering.Less }
+    if a.len() > b.len() { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn glob_match(pat: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: i64 = -1
+    let star_ti: u64 = 0
+    let pn = pat.len()
+    let tn = text.len()
+    while ti < tn {
+        if pi < pn && pat.byte(pi) == '?' {
+            pi += 1
+            ti += 1
+        } else if pi < pn && pat.byte(pi) == '*' {
+            star_pi = pi.to_i64()
+            pi += 1
+            star_ti = ti
+        } else if pi < pn && pat.byte(pi) == '[' {
+            let close = pi + 1
+            if close < pn && (pat.byte(close) == '!' || pat.byte(close) == '^') {
+                close += 1
+            }
+            if close < pn && pat.byte(close) == ']' {
+                close += 1
+            }
+            while close < pn && pat.byte(close) != ']' {
+                close += 1
+            }
+            if close < pn {
+                let neg = pat.byte(pi + 1) == '!' || pat.byte(pi + 1) == '^'
+                let k = if neg { pi + 2 } else { pi + 1 }
+                let tc = text.byte(ti)
+                let hit = false
+                while k < close {
+                    let lo = pat.byte(k)
+                    if k + 2 < close && pat.byte(k + 1) == '-' {
+                        let hi = pat.byte(k + 2)
+                        if tc >= lo && tc <= hi { hit = true }
+                        k += 3
+                    } else {
+                        if tc == lo { hit = true }
+                        k += 1
+                    }
+                }
+                if (neg && !hit) || (!neg && hit) {
+                    pi = close + 1
+                    ti += 1
+                    continue
+                }
+            }
+            if star_pi >= 0 {
+                pi = (star_pi + 1).to_u64()
+                star_ti += 1
+                ti = star_ti
+            } else {
+                return false
+            }
+        } else if pi < pn && pat.byte(pi) == text.byte(ti) {
+            pi += 1
+            ti += 1
+        } else if star_pi >= 0 {
+            pi = (star_pi + 1).to_u64()
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pn
+}
+
+priv fn split_lines_raw(text: str) -> (Vec<str>, bool) {
+    let lines: Vec<str> = []
+    let n = text.len()
+    if n == 0 {
+        return (lines, false)
+    }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            lines.push(slice_str(text, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    let ended_nl = text.byte(n - 1) == '\n'
+    if start < n {
+        lines.push(slice_str(text, start, n))
+    }
+    (lines, ended_nl)
+}
+
+priv fn read_vfs_file(st: ShellState, abs_path: str) -> Result<str, VfsError> {
+    try {
+        .Ok(st.vfs.read_file(abs_path)?)
+    } catch {
+        VfsError.NotFound { path } => .Err(VfsError.NotFound { path })
+        VfsError.IsDir { path } => .Err(VfsError.IsDir { path })
+        VfsError.NotDir { path } => .Err(VfsError.NotDir { path })
+        VfsError.AlreadyExists { path } => .Err(VfsError.AlreadyExists { path })
+        VfsError.NotEmpty { path } => .Err(VfsError.NotEmpty { path })
+    }
+}
+
+priv fn write_vfs_file(mut st: ShellState, abs_path: str, content: str) -> Result<(), VfsError> {
+    try {
+        st.vfs.write_file(abs_path, content)?
+        .Ok(())
+    } catch {
+        VfsError.NotFound { path } => .Err(VfsError.NotFound { path })
+        VfsError.IsDir { path } => .Err(VfsError.IsDir { path })
+        VfsError.NotDir { path } => .Err(VfsError.NotDir { path })
+        VfsError.AlreadyExists { path } => .Err(VfsError.AlreadyExists { path })
+        VfsError.NotEmpty { path } => .Err(VfsError.NotEmpty { path })
+    }
+}
+
+priv fn collect_vfs_files_recursive(st: ShellState, raw_dir: str) -> Result<Vec<str>, VfsError> {
+    let abs = st.vfs.resolve(st.cwd, raw_dir)
+    if !st.vfs.is_dir(abs) {
+        if st.vfs.is_file(abs) {
+            let out: Vec<str> = []
+            out.push(raw_dir.clone())
+            return .Ok(out)
+        }
+        return .Err(VfsError.NotFound { path: abs })
+    }
+    let prefix = if abs == "/" { "/" } else { "${abs}/" }
+    let rels: Vec<str> = []
+    for k in st.vfs.files.keys_view() {
+        if k.starts_with(prefix) {
+            let rel = slice_str(k, prefix.len(), k.len())
+            if !rel.is_empty() {
+                rels.push(rel)
+            }
+        }
+    }
+    rels.sort()
+    let out: Vec<str> = []
+    let disp_prefix = if raw_dir == "/" {
+        "/"
+    } else if raw_dir.ends_with("/") {
+        raw_dir.clone()
+    } else {
+        "${raw_dir}/"
+    }
+    for rel in rels {
+        out.push("${disp_prefix}${rel}")
+    }
+    .Ok(out)
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_i64_strict(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_f64_strict(s: str) -> Option<f64> {
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+// Parse leading numeric prefix like GNU sort -n / awk coercion (returns (val, consumed_any))
+priv fn parse_f64_leading(s: str) -> (f64, bool) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_blank_byte(s.byte(i)) {
+        i += 1
+    }
+    let start = i
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        i += 1
+    }
+    let has_digits = false
+    while i < n && is_digit_byte(s.byte(i)) {
+        has_digits = true
+        i += 1
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        while i < n && is_digit_byte(s.byte(i)) {
+            has_digits = true
+            i += 1
+        }
+    }
+    if !has_digits {
+        return (0.0, false)
+    }
+    // Optional exponent
+    let exp_save = i
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let exp_digits = false
+        while i < n && is_digit_byte(s.byte(i)) {
+            exp_digits = true
+            i += 1
+        }
+        if !exp_digits {
+            i = exp_save
+        }
+    }
+    let num_str = slice_str(s, start, i)
+    match parse_f64_strict(num_str) {
+        .Some(v) => (v, true)
+        .None => (0.0, false)
+    }
+}
+
+priv fn fmt_f64_clean(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "nan"
+    }
+    if std.f64.is_infinite(x) {
+        return if x < 0.0 { "-inf" } else { "inf" }
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let ax = std.f64.abs(x)
+    let trunc = std.f64.trunc(x)
+    if trunc == x && ax < 9007199254740992.0 {
+        return std.text.show(trunc.to_i64())
+    }
+    let s = if ax >= 1000000.0 || ax < 0.0001 {
+        std.text.fmt_f64_sci(x, 6)
+    } else {
+        std.text.fmt_f64_fixed(x, 6)
+    }
+    trim_float_zeros(s)
+}
+
+priv fn fmt_f64_json(x: f64) -> str {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) {
+        return "null"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    let ax = std.f64.abs(x)
+    let trunc = std.f64.trunc(x)
+    if trunc == x && ax < 9007199254740992.0 {
+        return std.text.show(trunc.to_i64())
+    }
+    let s = if ax >= 1e15 || ax < 1e-6 {
+        std.text.fmt_f64_sci(x, 12)
+    } else {
+        std.text.fmt_f64_fixed(x, 12)
+    }
+    trim_float_zeros(s)
+}
+
+priv fn trim_float_zeros(s: str) -> str {
+    // Handle scientific notation mantissa vs exponent separately
+    let e_pos: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == 'e' || s.byte(i) == 'E' {
+            e_pos = .Some(i)
+            break
+        }
+    }
+    let (mant, exp_part) = match e_pos {
+        .Some(ep) => (slice_str(s, 0, ep), slice_str(s, ep, s.len()))
+        .None => (s.clone(), "")
+    }
+    if !mant.contains(".") {
+        return s.clone()
+    }
+    let end = mant.len()
+    while end > 0 && mant.byte(end - 1) == '0' {
+        end -= 1
+    }
+    if end > 0 && mant.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let trimmed = slice_str(mant, 0, end)
+    if exp_part.is_empty() {
+        trimmed
+    } else {
+        "${trimmed}${exp_part}"
+    }
+}
+
+priv fn pad_left(s: str, width: u64, fill: u8) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(width)
+    let pad = width - s.len()
+    for _ in 0..pad {
+        b.push_byte(fill)
+    }
+    b.push_str(s)
+    b.to_str() ?? s.clone()
+}
+
+priv fn pad_right(s: str, width: u64, fill: u8) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(width)
+    b.push_str(s)
+    let pad = width - s.len()
+    for _ in 0..pad {
+        b.push_byte(fill)
+    }
+    b.to_str() ?? s.clone()
+}
+
+// ============================================================================
+// 1. sort (-r, -n, -u, -f, -b, -k, -t, -V, -c, -o)
+// ============================================================================
+
+priv struct SortKeySpec {
+    start_field: u64
+    start_char: u64
+    end_field: u64
+    end_char: u64
+    has_opts: bool
+    reverse: bool
+    numeric: bool
+    ignore_case: bool
+    ignore_blanks_start: bool
+    ignore_blanks_end: bool
+    version: bool
+}
+
+priv struct SortOpts {
+    reverse: bool
+    numeric: bool
+    unique: bool
+    ignore_case: bool
+    ignore_blanks: bool
+    version: bool
+    check_only: bool
+    sep: Option<u8>
+    output_file: Option<str>
+    keys: Vec<SortKeySpec>
+    files: Vec<str>
+}
+
+priv fn parse_sort_key(raw: str) -> Result<SortKeySpec, str> {
+    let spec = SortKeySpec {
+        start_field: 1
+        start_char: 0
+        end_field: 0
+        end_char: 0
+        has_opts: false
+        reverse: false
+        numeric: false
+        ignore_case: false
+        ignore_blanks_start: false
+        ignore_blanks_end: false
+        version: false
+    }
+    let comma_idx: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw.byte(i) == ',' {
+            comma_idx = .Some(i)
+            break
+        }
+    }
+    let lhs = raw.clone()
+    let rhs_opt: Option<str> = .None
+    if comma_idx is .Some(ci) {
+        lhs = slice_str(raw, 0, ci)
+        rhs_opt = .Some(slice_str(raw, ci + 1, raw.len()))
+    }
+    match parse_sort_key_half(lhs, true, mut spec) {
+        .Err(m) => return .Err(m)
+        .Ok(_) => {}
+    }
+    if rhs_opt is .Some(rhs) {
+        match parse_sort_key_half(rhs, false, mut spec) {
+            .Err(m) => return .Err(m)
+            .Ok(_) => {}
+        }
+    }
+    .Ok(spec)
+}
+
+priv fn parse_sort_key_half(part: str, is_start: bool, mut spec: SortKeySpec) -> Result<(), str> {
+    let i: u64 = 0
+    let n = part.len()
+    let f_start = i
+    while i < n && is_digit_byte(part.byte(i)) {
+        i += 1
+    }
+    if i == f_start {
+        return .Err("sort: invalid key '$part'\n")
+    }
+    let fnum = parse_u64_strict(slice_str(part, f_start, i)) ?? 0
+    if fnum == 0 {
+        return .Err("sort: field number is zero: '$part'\n")
+    }
+    let cnum: u64 = 0
+    if i < n && part.byte(i) == '.' {
+        i += 1
+        let c_start = i
+        while i < n && is_digit_byte(part.byte(i)) {
+            i += 1
+        }
+        cnum = parse_u64_strict(slice_str(part, c_start, i)) ?? 0
+    }
+    if is_start {
+        spec.start_field = fnum
+        spec.start_char = cnum
+    } else {
+        spec.end_field = fnum
+        spec.end_char = cnum
+    }
+    while i < n {
+        let ch = part.byte(i)
+        if ch == 'r' { spec.reverse = true; spec.has_opts = true }
+        else if ch == 'n' { spec.numeric = true; spec.has_opts = true }
+        else if ch == 'f' { spec.ignore_case = true; spec.has_opts = true }
+        else if ch == 'V' { spec.version = true; spec.has_opts = true }
+        else if ch == 'b' {
+            if is_start { spec.ignore_blanks_start = true } else { spec.ignore_blanks_end = true }
+            spec.has_opts = true
+        } else {
+            return .Err("sort: invalid key option in '$part'\n")
+        }
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn sort_extract_field_bounds(line: str, sep: Option<u8>) -> Vec<(u64, u64)> {
+    let bounds: Vec<(u64, u64)> = []
+    let n = line.len()
+    match sep {
+        .Some(delim) => {
+            let start: u64 = 0
+            let i: u64 = 0
+            while i < n {
+                if line.byte(i) == delim {
+                    bounds.push((start, i))
+                    start = i + 1
+                }
+                i += 1
+            }
+            bounds.push((start, n))
+        }
+        .None => {
+            // GNU sort default: field spans leading blanks + non-blanks
+            let i: u64 = 0
+            while i < n {
+                let fstart = i
+                while i < n && is_blank_byte(line.byte(i)) {
+                    i += 1
+                }
+                while i < n && !is_blank_byte(line.byte(i)) {
+                    i += 1
+                }
+                bounds.push((fstart, i))
+            }
+        }
+    }
+    bounds
+}
+
+priv fn sort_extract_key(line: str, key: SortKeySpec, sep: Option<u8>, global_blanks: bool) -> str {
+    let bounds = sort_extract_field_bounds(line, sep)
+    let f1_idx = if key.start_field > 0 { key.start_field - 1 } else { 0 }
+    if f1_idx >= bounds.len() {
+        return ""
+    }
+    let (mut_lo, _) = bounds[f1_idx]
+    let lo = mut_lo
+    let skip_b_start = if key.has_opts { key.ignore_blanks_start } else { global_blanks }
+    if skip_b_start || (sep.is_none() && key.start_char == 0) {
+        // Note: when sep is None and start_char == 0, GNU sort ignores leading blanks
+        // in key extraction only when -b or numeric; for plain text comparison leading blanks
+        // count unless -b is set!
+        if skip_b_start {
+            while lo < line.len() && is_blank_byte(line.byte(lo)) {
+                lo += 1
+            }
+        }
+    }
+    if key.start_char > 1 {
+        lo += key.start_char - 1
+        if lo > line.len() { lo = line.len() }
+    }
+    let hi = line.len()
+    if key.end_field > 0 {
+        let f2_idx = key.end_field - 1
+        if f2_idx < bounds.len() {
+            let (f2_lo, f2_hi) = bounds[f2_idx]
+            if key.end_char > 0 {
+                let base = f2_lo
+                let skip_b_end = if key.has_opts { key.ignore_blanks_end } else { global_blanks }
+                if skip_b_end {
+                    while base < f2_hi && is_blank_byte(line.byte(base)) {
+                        base += 1
+                    }
+                }
+                hi = base + key.end_char
+                if hi > line.len() { hi = line.len() }
+            } else {
+                hi = f2_hi
+            }
+        }
+    }
+    if lo >= hi {
+        return ""
+    }
+    slice_str(line, lo, hi)
+}
+
+priv fn version_cmp(a: str, b: str) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while ia < na || ib < nb {
+        // Non-digit prefix
+        while (ia < na && !is_digit_byte(a.byte(ia))) || (ib < nb && !is_digit_byte(b.byte(ib))) {
+            let ca_is_d = ia >= na || is_digit_byte(a.byte(ia))
+            let cb_is_d = ib >= nb || is_digit_byte(b.byte(ib))
+            if ca_is_d && !cb_is_d { return Ordering.Less }
+            if !ca_is_d && cb_is_d { return Ordering.Greater }
+            let ca = a.byte(ia)
+            let cb = b.byte(ib)
+            if ca != cb {
+                return if ca < cb { Ordering.Less } else { Ordering.Greater }
+            }
+            ia += 1
+            ib += 1
+        }
+        // Digit run
+        let da_start = ia
+        while ia < na && is_digit_byte(a.byte(ia)) { ia += 1 }
+        let db_start = ib
+        while ib < nb && is_digit_byte(b.byte(ib)) { ib += 1 }
+        // Skip leading zeros
+        let za = da_start
+        while za < ia && a.byte(za) == '0' { za += 1 }
+        let zb = db_start
+        while zb < ib && b.byte(zb) == '0' { zb += 1 }
+        let len_a = ia - za
+        let len_b = ib - zb
+        if len_a != len_b {
+            return if len_a < len_b { Ordering.Less } else { Ordering.Greater }
+        }
+        for k in 0..len_a {
+            let ca = a.byte(za + k)
+            let cb = b.byte(zb + k)
+            if ca != cb {
+                return if ca < cb { Ordering.Less } else { Ordering.Greater }
+            }
+        }
+        // If numerically equal, more leading zeros sorts earlier in GNU -V
+        let lead_a = za - da_start
+        let lead_b = zb - db_start
+        if lead_a != lead_b {
+            return if lead_a > lead_b { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    Ordering.Equal
+}
+
+priv fn sort_cmp_chunk(a: str, b: str, numeric: bool, version: bool, ignore_case: bool, ignore_blanks: bool) -> Ordering {
+    if numeric {
+        let (va, _) = parse_f64_leading(a)
+        let (vb, _) = parse_f64_leading(b)
+        if va < vb { return Ordering.Less }
+        if va > vb { return Ordering.Greater }
+        return Ordering.Equal
+    }
+    let sa = if ignore_blanks { trim_leading_blanks(a) } else { a.clone() }
+    let sb = if ignore_blanks { trim_leading_blanks(b) } else { b.clone() }
+    if version {
+        if ignore_case {
+            return version_cmp(to_ascii_upper(sa), to_ascii_upper(sb))
+        }
+        return version_cmp(sa, sb)
+    }
+    if ignore_case {
+        str_cmp_ci(sa, sb)
+    } else {
+        str_cmp(sa, sb)
+    }
+}
+
+priv fn trim_leading_blanks(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && is_blank_byte(s.byte(i)) {
+        i += 1
+    }
+    slice_str(s, i, s.len())
+}
+
+priv fn flip_ord(o: Ordering) -> Ordering {
+    match o {
+        Ordering.Less => Ordering.Greater
+        Ordering.Greater => Ordering.Less
+        Ordering.Equal => Ordering.Equal
+    }
+}
+
+priv fn sort_compare_keys(a: str, b: str, opts: SortOpts) -> Ordering {
+    if opts.keys.is_empty() {
+        let o = sort_cmp_chunk(a, b, opts.numeric, opts.version, opts.ignore_case, opts.ignore_blanks)
+        return if opts.reverse { flip_ord(o) } else { o }
+    }
+    for k in opts.keys {
+        let ka = sort_extract_key(a, k, opts.sep, opts.ignore_blanks)
+        let kb = sort_extract_key(b, k, opts.sep, opts.ignore_blanks)
+        let num = if k.has_opts { k.numeric } else { opts.numeric }
+        let ver = if k.has_opts { k.version } else { opts.version }
+        let ci = if k.has_opts { k.ignore_case } else { opts.ignore_case }
+        let rev = if k.has_opts { k.reverse } else { opts.reverse }
+        let blk = if k.has_opts { k.ignore_blanks_start } else { opts.ignore_blanks }
+        let o = sort_cmp_chunk(ka, kb, num, ver, ci, blk)
+        if o != Ordering.Equal {
+            return if rev { flip_ord(o) } else { o }
+        }
+    }
+    Ordering.Equal
+}
+
+priv fn sort_compare_full(a: str, b: str, opts: SortOpts) -> Ordering {
+    let o = sort_compare_keys(a, b, opts)
+    if o != Ordering.Equal {
+        return o
+    }
+    if opts.unique {
+        return Ordering.Equal
+    }
+    let last = str_cmp(a, b)
+    if opts.reverse { flip_ord(last) } else { last }
+}
+
+priv fn builtin_sort(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let opts = SortOpts {
+        reverse: false
+        numeric: false
+        unique: false
+        ignore_case: false
+        ignore_blanks: false
+        version: false
+        check_only: false
+        sep: .None
+        output_file: .None
+        keys: []
+        files: []
+    }
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            opts.files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            end_flags = true
+            i += 1
+            continue
+        }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'r' { opts.reverse = true }
+            else if c == 'n' { opts.numeric = true }
+            else if c == 'u' { opts.unique = true }
+            else if c == 'f' { opts.ignore_case = true }
+            else if c == 'b' { opts.ignore_blanks = true }
+            else if c == 'V' { opts.version = true }
+            else if c == 'c' { opts.check_only = true }
+            else if c == 'k' || c == 't' || c == 'o' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "sort: option requires an argument -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+                if c == 'k' {
+                    match parse_sort_key(val) {
+                        .Ok(k) => opts.keys.push(k)
+                        .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: m }
+                    }
+                } else if c == 't' {
+                    if val.len() != 1 {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "sort: multi-character tab '$val'\n" }
+                    }
+                    opts.sep = .Some(val.byte(0))
+                } else {
+                    opts.output_file = .Some(val)
+                }
+                break
+            } else {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "sort: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let lines: Vec<str> = []
+    let src_name = "-"
+    if opts.files.is_empty() {
+        let (ls, _) = split_lines_raw(stdin)
+        for l in ls { lines.push(l.clone()) }
+    } else {
+        src_name = opts.files[0].clone()
+        for f in opts.files {
+            if f == "-" {
+                let (ls, _) = split_lines_raw(stdin)
+                for l in ls { lines.push(l.clone()) }
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                let data = match read_vfs_file(st, abs) {
+                    .Ok(d) => d
+                    .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sort: cannot read: $f: No such file or directory\n" }
+                }
+                let (ls, _) = split_lines_raw(data)
+                for l in ls { lines.push(l.clone()) }
+            }
+        }
+    }
+
+    if opts.check_only {
+        for idx in 1..lines.len() {
+            let cmp = sort_compare_keys(lines[idx - 1], lines[idx], opts)
+            let bad = if opts.unique {
+                cmp != Ordering.Less
+            } else {
+                cmp == Ordering.Greater
+            }
+            if bad {
+                let ln = idx + 1
+                return CmdResult {
+                    exit_code: 1
+                    stdout: ""
+                    stderr: "sort: $src_name:$ln: disorder: ${lines[idx]}\n"
+                }
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+
+    lines.sort_by { a, b => sort_compare_full(a, b, opts) }
+
+    let out = ""
+    let has_prev = false
+    let prev = ""
+    for l in lines {
+        if opts.unique && has_prev {
+            if sort_compare_keys(prev, l, opts) == Ordering.Equal {
+                continue
+            }
+        }
+        out.push(l)
+        out.push("\n")
+        prev = l.clone()
+        has_prev = true
+    }
+
+    if opts.output_file is .Some(of) {
+        let abs = st.vfs.resolve(st.cwd, of)
+        match write_vfs_file(mut st, abs, out) {
+            .Ok(_) => return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+            .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sort: open failed: $of\n" }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 2. uniq (-c, -d, -D, -u, -i, -f N, -s N)
+// ============================================================================
+
+priv fn uniq_skip_key(line: str, skip_fields: u64, skip_chars: u64) -> str {
+    let i: u64 = 0
+    let n = line.len()
+    for _ in 0..skip_fields {
+        while i < n && is_blank_byte(line.byte(i)) { i += 1 }
+        while i < n && !is_blank_byte(line.byte(i)) { i += 1 }
+    }
+    let rem = skip_chars
+    while rem > 0 && i < n {
+        i += 1
+        rem -= 1
+    }
+    slice_str(line, i, n)
+}
+
+priv fn uniq_lines_equal(a: str, b: str, ignore_case: bool, skip_fields: u64, skip_chars: u64) -> bool {
+    let ka = uniq_skip_key(a, skip_fields, skip_chars)
+    let kb = uniq_skip_key(b, skip_fields, skip_chars)
+    if ignore_case { str_eq_ci(ka, kb) } else { ka == kb }
+}
+
+priv fn builtin_uniq(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let show_count = false
+    let only_dup = false
+    let all_dup = false
+    let only_unique = false
+    let ignore_case = false
+    let skip_fields: u64 = 0
+    let skip_chars: u64 = 0
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'c' { show_count = true }
+            else if c == 'd' { only_dup = true }
+            else if c == 'D' { all_dup = true }
+            else if c == 'u' { only_unique = true }
+            else if c == 'i' { ignore_case = true }
+            else if c == 'f' || c == 's' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: option requires an argument\n" }
+                }
+                let .Some(num) = parse_u64_strict(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: invalid number '$val'\n" }
+                }
+                if c == 'f' { skip_fields = num } else { skip_chars = num }
+                break
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let data = if files.is_empty() || files[0] == "-" {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        match read_vfs_file(st, abs) {
+            .Ok(d) => d
+            .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: ${files[0]}: No such file or directory\n" }
+        }
+    }
+
+    let (lines, _) = split_lines_raw(data)
+    let out = ""
+    let idx: u64 = 0
+    while idx < lines.len() {
+        let g_start = idx
+        let first = lines[g_start]
+        idx += 1
+        while idx < lines.len() && uniq_lines_equal(first, lines[idx], ignore_case, skip_fields, skip_chars) {
+            idx += 1
+        }
+        let count = idx - g_start
+        if all_dup {
+            if count >= 2 {
+                for k in g_start..idx {
+                    out.push(lines[k])
+                    out.push("\n")
+                }
+            }
+            continue
+        }
+        let emit = if only_dup && only_unique {
+            false
+        } else if only_dup {
+            count >= 2
+        } else if only_unique {
+            count == 1
+        } else {
+            true
+        }
+        if emit {
+            if show_count {
+                let cstr = pad_left(std.text.show(count), 7, ' ')
+                out.push("$cstr ")
+            }
+            out.push(first)
+            out.push("\n")
+        }
+    }
+
+    if files.len() >= 2 && files[1] != "-" {
+        let abs = st.vfs.resolve(st.cwd, files[1])
+        match write_vfs_file(mut st, abs, out) {
+            .Ok(_) => return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+            .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: ${files[1]}: cannot write\n" }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 3. cut (-d, -f, -c, -b, -s, --output-delimiter, --complement)
+// ============================================================================
+
+priv struct CutRange {
+    lo: u64
+    hi: Option<u64>
+}
+
+priv fn parse_cut_list(spec: str) -> Result<Vec<CutRange>, str> {
+    let ranges: Vec<CutRange> = []
+    let parts = spec.split(",")
+    for p in parts {
+        if p.is_empty() {
+            return .Err("cut: invalid range '$spec'\n")
+        }
+        let dash: Option<u64> = .None
+        for i in 0..p.len() {
+            if p.byte(i) == '-' {
+                dash = .Some(i)
+                break
+            }
+        }
+        match dash {
+            .None => {
+                let .Some(n) = parse_u64_strict(p) else {
+                    return .Err("cut: invalid field/byte value '$p'\n")
+                }
+                if n == 0 {
+                    return .Err("cut: fields and positions are numbered from 1\n")
+                }
+                ranges.push(CutRange { lo: n, hi: .Some(n) })
+            }
+            .Some(di) => {
+                let lhs = slice_str(p, 0, di)
+                let rhs = slice_str(p, di + 1, p.len())
+                if lhs.is_empty() && rhs.is_empty() {
+                    return .Err("cut: invalid range with no endpoint: -\n")
+                }
+                let lo: u64 = if lhs.is_empty() {
+                    1
+                } else {
+                    let .Some(v) = parse_u64_strict(lhs) else {
+                        return .Err("cut: invalid range '$p'\n")
+                    }
+                    if v == 0 { return .Err("cut: fields and positions are numbered from 1\n") }
+                    v
+                }
+                let hi: Option<u64> = if rhs.is_empty() {
+                    .None
+                } else {
+                    let .Some(v) = parse_u64_strict(rhs) else {
+                        return .Err("cut: invalid range '$p'\n")
+                    }
+                    if v == 0 { return .Err("cut: fields and positions are numbered from 1\n") }
+                    if v < lo { return .Err("cut: invalid decreasing range '$p'\n") }
+                    .Some(v)
+                }
+                ranges.push(CutRange { lo, hi })
+            }
+        }
+    }
+    .Ok(ranges)
+}
+
+priv fn cut_index_selected(pos1: u64, ranges: Vec<CutRange>, complement: bool) -> bool {
+    let hit = false
+    for r in ranges {
+        if pos1 >= r.lo {
+            match r.hi {
+                .None => { hit = true; break }
+                .Some(h) => {
+                    if pos1 <= h { hit = true; break }
+                }
+            }
+        }
+    }
+    if complement { !hit } else { hit }
+}
+
+priv fn builtin_cut(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let mode: u8 = 0 // 'f', 'c', 'b'
+    let list_spec = ""
+    let delim: u8 = '\t'
+    let suppress_no_delim = false
+    let complement = false
+    let out_delim_opt: Option<str> = .None
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        if a == "--complement" { complement = true; i += 1; continue }
+        if a.starts_with("--output-delimiter=") {
+            out_delim_opt = .Some(slice_str(a, 19, a.len()))
+            i += 1
+            continue
+        }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 's' { suppress_no_delim = true }
+            else if c == 'f' || c == 'c' || c == 'b' || c == 'd' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "cut: option requires an argument\n" }
+                }
+                if c == 'd' {
+                    if val.len() != 1 {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "cut: the delimiter must be a single character\n" }
+                    }
+                    delim = val.byte(0)
+                } else {
+                    mode = c
+                    list_spec = val
+                }
+                break
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "cut: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if mode == 0 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cut: you must specify a list of bytes, characters, or fields\n" }
+    }
+    let ranges = match parse_cut_list(list_spec) {
+        .Ok(r) => r
+        .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+    }
+    let out_delim = match out_delim_opt {
+        .Some(s) => s
+        .None => {
+            if mode == 'f' {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(delim)
+                b.to_str() ?? "\t"
+            } else {
+                ""
+            }
+        }
+    }
+
+    let inputs: Vec<str> = []
+    if files.is_empty() {
+        inputs.push(stdin.clone())
+    } else {
+        for f in files {
+            if f == "-" {
+                inputs.push(stdin.clone())
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => inputs.push(d)
+                    .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "cut: $f: No such file or directory\n" }
+                }
+            }
+        }
+    }
+
+    let out = ""
+    for data in inputs {
+        let (lines, _) = split_lines_raw(data)
+        for line in lines {
+            if mode == 'f' {
+                let has_d = false
+                for idx in 0..line.len() {
+                    if line.byte(idx) == delim {
+                        has_d = true
+                        break
+                    }
+                }
+                if !has_d {
+                    if !suppress_no_delim {
+                        out.push(line)
+                        out.push("\n")
+                    }
+                    continue
+                }
+                let fields: Vec<str> = []
+                let start: u64 = 0
+                for idx in 0..line.len() {
+                    if line.byte(idx) == delim {
+                        fields.push(slice_str(line, start, idx))
+                        start = idx + 1
+                    }
+                }
+                fields.push(slice_str(line, start, line.len()))
+                let first_out = true
+                for fi in 0..fields.len() {
+                    if cut_index_selected(fi + 1, ranges, complement) {
+                        if !first_out { out.push(out_delim) }
+                        out.push(fields[fi])
+                        first_out = false
+                    }
+                }
+                out.push("\n")
+            } else if mode == 'b' {
+                let b = std.bytes.Bytes.new()
+                let prev_sel = false
+                let any_sel = false
+                for idx in 0..line.len() {
+                    let sel = cut_index_selected(idx + 1, ranges, complement)
+                    if sel {
+                        if any_sel && !prev_sel && !out_delim.is_empty() {
+                            b.push_str(out_delim)
+                        }
+                        b.push_byte(line.byte(idx))
+                        any_sel = true
+                    }
+                    prev_sel = sel
+                }
+                out.push(b.to_str() ?? "")
+                out.push("\n")
+            } else {
+                // 'c' UTF-8 characters
+                let b = std.bytes.Bytes.new()
+                let pos: u64 = 0
+                let cidx: u64 = 1
+                let prev_sel = false
+                let any_sel = false
+                while pos < line.len() {
+                    let step = std.text.scalar_len(line.byte(pos))
+                    let end = if pos + step <= line.len() { pos + step } else { line.len() }
+                    let sel = cut_index_selected(cidx, ranges, complement)
+                    if sel {
+                        if any_sel && !prev_sel && !out_delim.is_empty() {
+                            b.push_str(out_delim)
+                        }
+                        for k in pos..end {
+                            b.push_byte(line.byte(k))
+                        }
+                        any_sel = true
+                    }
+                    prev_sel = sel
+                    pos = end
+                    cidx += 1
+                }
+                out.push(b.to_str() ?? "")
+                out.push("\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 4. tr (-d, -s, -c/-C, -t, ranges, POSIX classes, escapes)
+// ============================================================================
+
+priv fn tr_expand_escape(s: str, mut pos: u64) -> (u8, u64) {
+    // pos points just after '\\'
+    if pos >= s.len() {
+        return ('\\', pos)
+    }
+    let ch = s.byte(pos)
+    if ch == 'n' { return ('\n', pos + 1) }
+    if ch == 't' { return ('\t', pos + 1) }
+    if ch == 'r' { return ('\r', pos + 1) }
+    if ch == '\\' { return ('\\', pos + 1) }
+    if ch == 'a' { return (7, pos + 1) }
+    if ch == 'b' { return (8, pos + 1) }
+    if ch == 'f' { return (12, pos + 1) }
+    if ch == 'v' { return (11, pos + 1) }
+    if ch >= '0' && ch <= '7' {
+        let val: u64 = 0
+        let cnt: u64 = 0
+        while pos < s.len() && cnt < 3 && s.byte(pos) >= '0' && s.byte(pos) <= '7' {
+            val = val * 8 + (s.byte(pos) - '0').to_u64()
+            pos += 1
+            cnt += 1
+        }
+        return ((val % 256).to_u8(), pos)
+    }
+    (ch, pos + 1)
+}
+
+priv fn tr_push_class(mut out: Vec<u8>, name: str) -> bool {
+    if name == "lower" {
+        for c in 97..=122 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "upper" {
+        for c in 65..=90 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "digit" {
+        for c in 48..=57 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "alpha" {
+        for c in 65..=90 { out.push(c.to_u8()) }
+        for c in 97..=122 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "alnum" {
+        for c in 48..=57 { out.push(c.to_u8()) }
+        for c in 65..=90 { out.push(c.to_u8()) }
+        for c in 97..=122 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "xdigit" {
+        for c in 48..=57 { out.push(c.to_u8()) }
+        for c in 65..=70 { out.push(c.to_u8()) }
+        for c in 97..=102 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "blank" {
+        out.push('\t')
+        out.push(' ')
+        return true
+    }
+    if name == "space" {
+        out.push('\t')
+        out.push('\n')
+        out.push(11)
+        out.push(12)
+        out.push('\r')
+        out.push(' ')
+        return true
+    }
+    if name == "cntrl" {
+        for c in 0..=31 { out.push(c.to_u8()) }
+        out.push(127)
+        return true
+    }
+    if name == "print" {
+        for c in 32..=126 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "graph" {
+        for c in 33..=126 { out.push(c.to_u8()) }
+        return true
+    }
+    if name == "punct" {
+        for c in 33..=47 { out.push(c.to_u8()) }
+        for c in 58..=64 { out.push(c.to_u8()) }
+        for c in 91..=96 { out.push(c.to_u8()) }
+        for c in 123..=126 { out.push(c.to_u8()) }
+        return true
+    }
+    false
+}
+
+priv fn tr_expand_set(spec: str) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    let n = spec.len()
+    while i < n {
+        // POSIX class `[:name:]`
+        if spec.byte(i) == '[' && i + 1 < n && spec.byte(i + 1) == ':' {
+            let scan = i + 2
+            let found = false
+            while scan + 1 < n {
+                if spec.byte(scan) == ':' && spec.byte(scan + 1) == ']' {
+                    found = true
+                    break
+                }
+                scan += 1
+            }
+            if found {
+                let cname = slice_str(spec, i + 2, scan)
+                if tr_push_class(mut out, cname) {
+                    i = scan + 2
+                    continue
+                }
+            }
+        }
+        // Decode one char
+        let ch: u8 = 0
+        if spec.byte(i) == '\\' {
+            let (ec, next_i) = tr_expand_escape(spec, mut (i + 1))
+            ch = ec
+            i = next_i
+        } else {
+            ch = spec.byte(i)
+            i += 1
+        }
+        // Check range `c1-c2`
+        if i + 1 < n && spec.byte(i) == '-' {
+            i += 1
+            let hi: u8 = 0
+            if spec.byte(i) == '\\' {
+                let (ec, next_i) = tr_expand_escape(spec, mut (i + 1))
+                hi = ec
+                i = next_i
+            } else {
+                hi = spec.byte(i)
+                i += 1
+            }
+            if hi < ch {
+                return .Err("tr: range-endpoints are in reverse collating sequence order\n")
+            }
+            let c = ch.to_u64()
+            while c <= hi.to_u64() {
+                out.push(c.to_u8())
+                c += 1
+            }
+        } else {
+            out.push(ch)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn builtin_tr(args: Vec<str>, stdin: str) -> CmdResult {
+    let delete = false
+    let squeeze = false
+    let complement = false
+    let truncate = false
+    let sets: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            sets.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        for j in 1..a.len() {
+            let c = a.byte(j)
+            if c == 'd' { delete = true }
+            else if c == 's' { squeeze = true }
+            else if c == 'c' || c == 'C' { complement = true }
+            else if c == 't' { truncate = true }
+            else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "tr: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+        }
+        i += 1
+    }
+
+    if sets.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand\n" }
+    }
+    let set1 = match tr_expand_set(sets[0]) {
+        .Ok(v) => v
+        .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+    }
+    if complement {
+        let in_s1 = Vec.filled<bool>(256, false)
+        for b in set1 { in_s1[b.to_u64()] = true }
+        let comp: Vec<u8> = []
+        for c in 0..256 {
+            if !in_s1[c] { comp.push(c.to_u8()) }
+        }
+        set1 = comp
+    }
+
+    let in_del = Vec.filled<bool>(256, false)
+    let in_sq = Vec.filled<bool>(256, false)
+    let trans = Vec.filled<u8>(256, 0)
+    for c in 0..256 { trans[c] = c.to_u8() }
+
+    if delete {
+        for b in set1 { in_del[b.to_u64()] = true }
+        if squeeze {
+            if sets.len() < 2 {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
+            }
+            let set2 = match tr_expand_set(sets[1]) {
+                .Ok(v) => v
+                .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+            }
+            for b in set2 { in_sq[b.to_u64()] = true }
+        }
+    } else if sets.len() == 1 {
+        if !squeeze {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
+        }
+        for b in set1 { in_sq[b.to_u64()] = true }
+    } else {
+        let set2 = match tr_expand_set(sets[1]) {
+            .Ok(v) => v
+            .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+        }
+        if !set2.is_empty() {
+            let limit = if truncate && set2.len() < set1.len() { set2.len() } else { set1.len() }
+            for k in 0..limit {
+                let dst = if k < set2.len() { set2[k] } else { set2[set2.len() - 1] }
+                trans[set1[k].to_u64()] = dst
+            }
+        }
+        if squeeze {
+            for b in set2 { in_sq[b.to_u64()] = true }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(stdin.len())
+    let has_last = false
+    let last_ch: u8 = 0
+    for idx in 0..stdin.len() {
+        let ch = stdin.byte(idx)
+        if delete && in_del[ch.to_u64()] {
+            continue
+        }
+        let mapped = if delete { ch } else { trans[ch.to_u64()] }
+        if squeeze && in_sq[mapped.to_u64()] && has_last && last_ch == mapped {
+            continue
+        }
+        out.push_byte(mapped)
+        last_ch = mapped
+        has_last = true
+    }
+    CmdResult { exit_code: 0, stdout: out.to_str() ?? "", stderr: "" }
+}
+
+// ============================================================================
+// 5. rev
+// ============================================================================
+
+priv fn reverse_utf8_line(line: str) -> str {
+    let spans: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    let n = line.len()
+    while pos < n {
+        let step = std.text.scalar_len(line.byte(pos))
+        let end = if pos + step <= n { pos + step } else { n }
+        spans.push((pos, end))
+        pos = end
+    }
+    let b = std.bytes.Bytes.with_capacity(n)
+    let k = spans.len()
+    while k > 0 {
+        k -= 1
+        let (s, e) = spans[k]
+        for j in s..e {
+            b.push_byte(line.byte(j))
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn builtin_rev(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let files: Vec<str> = []
+    for a in args {
+        if a == "--" { continue }
+        files.push(a.clone())
+    }
+    let inputs: Vec<str> = []
+    if files.is_empty() {
+        inputs.push(stdin.clone())
+    } else {
+        for f in files {
+            if f == "-" {
+                inputs.push(stdin.clone())
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => inputs.push(d)
+                    .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "rev: cannot open $f: No such file or directory\n" }
+                }
+            }
+        }
+    }
+    let out = ""
+    for data in inputs {
+        let (lines, ended_nl) = split_lines_raw(data)
+        for idx in 0..lines.len() {
+            out.push(reverse_utf8_line(lines[idx]))
+            if idx + 1 < lines.len() || ended_nl {
+                out.push("\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 6. paste (-d, -s)
+// ============================================================================
+
+priv fn parse_paste_delims(raw: str) -> Vec<Option<u8>> {
+    let out: Vec<Option<u8>> = []
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == '\\' && i + 1 < n {
+            let nxt = raw.byte(i + 1)
+            if nxt == 'n' { out.push(.Some('\n')) }
+            else if nxt == 't' { out.push(.Some('\t')) }
+            else if nxt == '\\' { out.push(.Some('\\')) }
+            else if nxt == '0' { out.push(.None) }
+            else { out.push(.Some(nxt)) }
+            i += 2
+        } else {
+            out.push(.Some(raw.byte(i)))
+            i += 1
+        }
+    }
+    if out.is_empty() {
+        out.push(.None)
+    }
+    out
+}
+
+priv fn push_paste_delim(mut out: str, d: Option<u8>) -> () {
+    if d is .Some(ch) {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(ch)
+        out.push(b.to_str() ?? "")
+    }
+}
+
+priv fn builtin_paste(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let serial = false
+    let delim_raw = "\t"
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 's' { serial = true }
+            else if c == 'd' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "paste: option requires an argument -- 'd'\n" }
+                }
+                delim_raw = val
+                break
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "paste: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let delims = parse_paste_delims(delim_raw)
+    if files.is_empty() {
+        files.push("-")
+    }
+    let (stdin_lines, _) = split_lines_raw(stdin)
+
+    if serial {
+        let out = ""
+        for f in files {
+            let lines: Vec<str> = []
+            if f == "-" {
+                for l in stdin_lines { lines.push(l.clone()) }
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => {
+                        let (ls, _) = split_lines_raw(d)
+                        for l in ls { lines.push(l.clone()) }
+                    }
+                    .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "paste: $f: No such file or directory\n" }
+                }
+            }
+            for idx in 0..lines.len() {
+                if idx > 0 {
+                    push_paste_delim(mut out, delims[(idx - 1) % delims.len()])
+                }
+                out.push(lines[idx])
+            }
+            out.push("\n")
+        }
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+
+    // Parallel mode: note multiple `-` operands pull sequentially from stdin!
+    let cols: Vec<Vec<str>> = []
+    let is_stdin_col: Vec<bool> = []
+    for f in files {
+        if f == "-" {
+            cols.push([])
+            is_stdin_col.push(true)
+        } else {
+            let abs = st.vfs.resolve(st.cwd, f)
+            match read_vfs_file(st, abs) {
+                .Ok(d) => {
+                    let (ls, _) = split_lines_raw(d)
+                    cols.push(ls)
+                    is_stdin_col.push(false)
+                }
+                .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "paste: $f: No such file or directory\n" }
+            }
+        }
+    }
+
+    let col_pos = Vec.filled<u64>(cols.len(), 0)
+    let stdin_pos: u64 = 0
+    let out = ""
+    while true {
+        let row_items: Vec<str> = []
+        let any_data = false
+        for ci in 0..cols.len() {
+            if is_stdin_col[ci] {
+                if stdin_pos < stdin_lines.len() {
+                    row_items.push(stdin_lines[stdin_pos].clone())
+                    stdin_pos += 1
+                    any_data = true
+                } else {
+                    row_items.push("")
+                }
+            } else if col_pos[ci] < cols[ci].len() {
+                row_items.push(cols[ci][col_pos[ci]].clone())
+                col_pos[ci] += 1
+                any_data = true
+            } else {
+                row_items.push("")
+            }
+        }
+        if !any_data {
+            break
+        }
+        for ci in 0..row_items.len() {
+            if ci > 0 {
+                push_paste_delim(mut out, delims[(ci - 1) % delims.len()])
+            }
+            out.push(row_items[ci])
+        }
+        out.push("\n")
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 7. nl (-b, -n, -w, -s, -v, -i)
+// ============================================================================
+
+priv fn builtin_nl(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let body_style = "t"
+    let num_fmt = "rn"
+    let width: u64 = 6
+    let sep = "\t"
+    let start_num: i64 = 1
+    let incr: i64 = 1
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        let c = a.byte(1)
+        if c == 'b' || c == 'n' || c == 'w' || c == 's' || c == 'v' || c == 'i' {
+            let val = if a.len() > 2 {
+                slice_str(a, 2, a.len())
+            } else if i + 1 < args.len() {
+                i += 1
+                args[i].clone()
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "nl: option requires an argument\n" }
+            }
+            if c == 'b' { body_style = val }
+            else if c == 'n' { num_fmt = val }
+            else if c == 's' { sep = val }
+            else if c == 'w' {
+                let .Some(w) = parse_u64_strict(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "nl: invalid line number field width: '$val'\n" }
+                }
+                width = w
+            } else if c == 'v' {
+                let .Some(v) = parse_i64_strict(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "nl: invalid starting line number: '$val'\n" }
+                }
+                start_num = v
+            } else {
+                let .Some(iv) = parse_i64_strict(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "nl: invalid line number increment: '$val'\n" }
+                }
+                incr = iv
+            }
+            i += 1
+            continue
+        }
+        return CmdResult { exit_code: 1, stdout: "", stderr: "nl: invalid option -- '$a'\n" }
+    }
+
+    let data = ""
+    if files.is_empty() {
+        data = stdin.clone()
+    } else {
+        for f in files {
+            if f == "-" {
+                data.push(stdin)
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => data.push(d)
+                    .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "nl: $f: No such file or directory\n" }
+                }
+            }
+        }
+    }
+
+    let (lines, _) = split_lines_raw(data)
+    let out = ""
+    let cur = start_num
+    let blank_prefix = pad_left("", width + sep.len(), ' ')
+    for line in lines {
+        let should_num = if body_style == "a" {
+            true
+        } else if body_style == "n" {
+            false
+        } else {
+            !line.is_empty()
+        }
+        if should_num {
+            let num_str = std.text.show(cur)
+            let formatted = if num_fmt == "ln" {
+                pad_right(num_str, width, ' ')
+            } else if num_fmt == "rz" {
+                if cur < 0 {
+                    let pos_part = slice_str(num_str, 1, num_str.len())
+                    let padded = pad_left(pos_part, if width > 1 { width - 1 } else { 0 }, '0')
+                    "-${padded}"
+                } else {
+                    pad_left(num_str, width, '0')
+                }
+            } else {
+                pad_left(num_str, width, ' ')
+            }
+            out.push(formatted)
+            out.push(sep)
+            out.push(line)
+            out.push("\n")
+            cur += incr
+        } else {
+            out.push(blank_prefix)
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 8. fold (-w, -s, -b)
+// ============================================================================
+
+priv fn fold_line(line: str, width: u64, spaces: bool) -> str {
+    if width == 0 || line.len() <= width {
+        return line.clone()
+    }
+    let out = ""
+    let start: u64 = 0
+    let n = line.len()
+    while start < n {
+        let rem = n - start
+        if rem <= width {
+            out.push(slice_str(line, start, n))
+            break
+        }
+        let end = start + width
+        if spaces {
+            let brk: Option<u64> = .None
+            let k = end
+            while k > start {
+                k -= 1
+                if is_blank_byte(line.byte(k)) {
+                    brk = .Some(k + 1)
+                    break
+                }
+            }
+            if brk is .Some(bpos) {
+                end = bpos
+            }
+        }
+        out.push(slice_str(line, start, end))
+        out.push("\n")
+        start = end
+    }
+    out
+}
+
+priv fn builtin_fold(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let width: u64 = 80
+    let spaces = false
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 's' { spaces = true }
+            else if c == 'b' { }
+            else if c == 'w' {
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "fold: option requires an argument -- 'w'\n" }
+                }
+                let .Some(w) = parse_u64_strict(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "fold: invalid number of columns: '$val'\n" }
+                }
+                width = w
+                break
+            } else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "fold: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    let inputs: Vec<str> = []
+    if files.is_empty() {
+        inputs.push(stdin.clone())
+    } else {
+        for f in files {
+            if f == "-" {
+                inputs.push(stdin.clone())
+            } else {
+                let abs = st.vfs.resolve(st.cwd, f)
+                match read_vfs_file(st, abs) {
+                    .Ok(d) => inputs.push(d)
+                    .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "fold: $f: No such file or directory\n" }
+                }
+            }
+        }
+    }
+
+    let out = ""
+    for data in inputs {
+        let (lines, ended_nl) = split_lines_raw(data)
+        for idx in 0..lines.len() {
+            out.push(fold_line(lines[idx], width, spaces))
+            if idx + 1 < lines.len() || ended_nl {
+                out.push("\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 9. comm (-1, -2, -3)
+// ============================================================================
+
+priv fn builtin_comm(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let hide1 = false
+    let hide2 = false
+    let hide3 = false
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        for j in 1..a.len() {
+            let c = a.byte(j)
+            if c == '1' { hide1 = true }
+            else if c == '2' { hide2 = true }
+            else if c == '3' { hide3 = true }
+            else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "comm: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+        }
+        i += 1
+    }
+
+    if files.len() != 2 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "comm: requires two file operands\n" }
+    }
+    let data1 = if files[0] == "-" {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        match read_vfs_file(st, abs) {
+            .Ok(d) => d
+            .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "comm: ${files[0]}: No such file or directory\n" }
+        }
+    }
+    let data2 = if files[1] == "-" {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[1])
+        match read_vfs_file(st, abs) {
+            .Ok(d) => d
+            .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "comm: ${files[1]}: No such file or directory\n" }
+        }
+    }
+
+    let (l1, _) = split_lines_raw(data1)
+    let (l2, _) = split_lines_raw(data2)
+    let col2_prefix = if hide1 { "" } else { "\t" }
+    let col3_prefix = if !hide1 && !hide2 { "\t\t" } else if !hide1 || !hide2 { "\t" } else { "" }
+
+    let out = ""
+    let i1: u64 = 0
+    let i2: u64 = 0
+    while i1 < l1.len() && i2 < l2.len() {
+        match str_cmp(l1[i1], l2[i2]) {
+            Ordering.Less => {
+                if !hide1 {
+                    out.push(l1[i1])
+                    out.push("\n")
+                }
+                i1 += 1
+            }
+            Ordering.Greater => {
+                if !hide2 {
+                    out.push(col2_prefix)
+                    out.push(l2[i2])
+                    out.push("\n")
+                }
+                i2 += 1
+            }
+            Ordering.Equal => {
+                if !hide3 {
+                    out.push(col3_prefix)
+                    out.push(l1[i1])
+                    out.push("\n")
+                }
+                i1 += 1
+                i2 += 1
+            }
+        }
+    }
+    while i1 < l1.len() {
+        if !hide1 {
+            out.push(l1[i1])
+            out.push("\n")
+        }
+        i1 += 1
+    }
+    while i2 < l2.len() {
+        if !hide2 {
+            out.push(col2_prefix)
+            out.push(l2[i2])
+            out.push("\n")
+        }
+        i2 += 1
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ============================================================================
+// 10. diff (-u, -U N, -q, -i, -b, -w; normal & unified diff; exit 0/1/2)
+// ============================================================================
+
+priv enum DiffOp {
+    Equal { idx1: u64, idx2: u64 }
+    Delete { idx1: u64 }
+    Insert { idx2: u64 }
+}
+
+priv fn diff_normalize_line(line: str, ignore_case: bool, ignore_space_change: bool, ignore_all_space: bool) -> str {
+    if !ignore_case && !ignore_space_change && !ignore_all_space {
+        return line.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(line.len())
+    let in_space = false
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if ignore_all_space && is_blank_byte(ch) {
+            continue
+        }
+        if ignore_space_change && is_blank_byte(ch) {
+            if !in_space {
+                b.push_byte(' ')
+                in_space = true
+            }
+            continue
+        }
+        in_space = false
+        b.push_byte(if ignore_case { ascii_lower_byte(ch) } else { ch })
+    }
+    let res = b.to_str() ?? ""
+    if ignore_space_change && res.ends_with(" ") {
+        return slice_str(res, 0, res.len() - 1)
+    }
+    res
+}
+
+priv fn compute_diff_ops(a: Vec<str>, b: Vec<str>) -> Vec<DiffOp> {
+    let n = a.len()
+    let m = b.len()
+
+    // Trim common prefix and suffix to keep DP table small and fast
+    let prefix: u64 = 0
+    while prefix < n && prefix < m && a[prefix] == b[prefix] {
+        prefix += 1
+    }
+    let suffix: u64 = 0
+    while suffix < (n - prefix) && suffix < (m - prefix) && a[n - 1 - suffix] == b[m - 1 - suffix] {
+        suffix += 1
+    }
+
+    let ops: Vec<DiffOp> = []
+    for k in 0..prefix {
+        ops.push(DiffOp.Equal { idx1: k, idx2: k })
+    }
+
+    let mid_n = n - prefix - suffix
+    let mid_m = m - prefix - suffix
+    if mid_n == 0 {
+        for j in 0..mid_m {
+            ops.push(DiffOp.Insert { idx2: prefix + j })
+        }
+    } else if mid_m == 0 {
+        for i in 0..mid_n {
+            ops.push(DiffOp.Delete { idx1: prefix + i })
+        }
+    } else {
+        // Standard LCS DP over middle slice
+        let cols = mid_m + 1
+        let dp = Vec.filled<u64>((mid_n + 1) * cols, 0)
+        let ri = mid_n
+        while ri > 0 {
+            ri -= 1
+            let rj = mid_m
+            while rj > 0 {
+                rj -= 1
+                if a[prefix + ri] == b[prefix + rj] {
+                    dp[ri * cols + rj] = dp[(ri + 1) * cols + (rj + 1)] + 1
+                } else {
+                    let down = dp[(ri + 1) * cols + rj]
+                    let right = dp[ri * cols + (rj + 1)]
+                    dp[ri * cols + rj] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < mid_n && j < mid_m {
+            if a[prefix + i] == b[prefix + j] {
+                ops.push(DiffOp.Equal { idx1: prefix + i, idx2: prefix + j })
+                i += 1
+                j += 1
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp.Delete { idx1: prefix + i })
+                i += 1
+            } else {
+                ops.push(DiffOp.Insert { idx2: prefix + j })
+                j += 1
+            }
+        }
+        while i < mid_n {
+            ops.push(DiffOp.Delete { idx1: prefix + i })
+            i += 1
+        }
+        while j < mid_m {
+            ops.push(DiffOp.Insert { idx2: prefix + j })
+            j += 1
+        }
+    }
+
+    for k in 0..suffix {
+        ops.push(DiffOp.Equal { idx1: n - suffix + k, idx2: m - suffix + k })
+    }
+    ops
+}
+
+priv fn fmt_unified_range(start1: u64, count: u64) -> str {
+    if count == 1 {
+        return std.text.show(start1)
+    }
+    let s = if count == 0 {
+        if start1 > 0 { start1 - 1 } else { 0 }
+    } else {
+        start1
+    }
+    "${s},${count}"
+}
+
+priv fn format_unified_diff(
+    name1: str,
+    name2: str,
+    l1: Vec<str>,
+    l2: Vec<str>,
+    ops: Vec<DiffOp>,
+    ctx: u64,
+) -> str {
+    // Find changed op indices
+    let change_idxs: Vec<u64> = []
+    for i in 0..ops.len() {
+        match ops[i] {
+            DiffOp.Equal { .. } => {}
+            _ => change_idxs.push(i)
+        }
+    }
+    if change_idxs.is_empty() {
+        return ""
+    }
+
+    // Group into hunks separated by > 2 * ctx equal lines
+    let hunks: Vec<(u64, u64)> = []
+    let h_start = if change_idxs[0] > ctx { change_idxs[0] - ctx } else { 0 }
+    let h_end = if change_idxs[0] + ctx + 1 < ops.len() { change_idxs[0] + ctx + 1 } else { ops.len() }
+    for ci in 1..change_idxs.len() {
+        let c = change_idxs[ci]
+        let next_start = if c > ctx { c - ctx } else { 0 }
+        let next_end = if c + ctx + 1 < ops.len() { c + ctx + 1 } else { ops.len() }
+        if next_start <= h_end {
+            h_end = next_end
+        } else {
+            hunks.push((h_start, h_end))
+            h_start = next_start
+            h_end = next_end
+        }
+    }
+    hunks.push((h_start, h_end))
+
+    let out = "--- $name1\n+++ $name2\n"
+    for (hs, he) in hunks {
+        // Compute 1-based starting line numbers before hs
+        let line1: u64 = 1
+        let line2: u64 = 1
+        for k in 0..hs {
+            match ops[k] {
+                DiffOp.Equal { .. } => { line1 += 1; line2 += 1 }
+                DiffOp.Delete { .. } => { line1 += 1 }
+                DiffOp.Insert { .. } => { line2 += 1 }
+            }
+        }
+        let cnt1: u64 = 0
+        let cnt2: u64 = 0
+        let body = ""
+        for k in hs..he {
+            match ops[k] {
+                DiffOp.Equal { idx1, .. } => {
+                    cnt1 += 1
+                    cnt2 += 1
+                    body.push(" ")
+                    body.push(l1[idx1])
+                    body.push("\n")
+                }
+                DiffOp.Delete { idx1 } => {
+                    cnt1 += 1
+                    body.push("-")
+                    body.push(l1[idx1])
+                    body.push("\n")
+                }
+                DiffOp.Insert { idx2 } => {
+                    cnt2 += 1
+                    body.push("+")
+                    body.push(l2[idx2])
+                    body.push("\n")
+                }
+            }
+        }
+        let r1 = fmt_unified_range(line1, cnt1)
+        let r2 = fmt_unified_range(line2, cnt2)
+        out.push("@@ -$r1 +$r2 @@\n")
+        out.push(body)
+    }
+    out
+}
+
+priv fn fmt_normal_range(start1: u64, count: u64) -> str {
+    if count <= 1 {
+        return std.text.show(start1)
+    }
+    let end1 = start1 + count - 1
+    "${start1},${end1}"
+}
+
+priv fn format_normal_diff(l1: Vec<str>, l2: Vec<str>, ops: Vec<DiffOp>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let pos1: u64 = 1
+    let pos2: u64 = 1
+    while i < ops.len() {
+        match ops[i] {
+            DiffOp.Equal { .. } => {
+                pos1 += 1
+                pos2 += 1
+                i += 1
+            }
+            _ => {
+                let d_start = pos1
+                let i_start = pos2
+                let dels: Vec<u64> = []
+                let ins: Vec<u64> = []
+                while i < ops.len() {
+                    match ops[i] {
+                        DiffOp.Delete { idx1 } => { dels.push(idx1); pos1 += 1; i += 1 }
+                        DiffOp.Insert { idx2 } => { ins.push(idx2); pos2 += 1; i += 1 }
+                        DiffOp.Equal { .. } => break
+                    }
+                }
+                if dels.is_empty() {
+                    let lhs = if d_start > 0 { d_start - 1 } else { 0 }
+                    let rhs = fmt_normal_range(i_start, ins.len())
+                    out.push("${lhs}a${rhs}\n")
+                    for idx2 in ins {
+                        out.push("> ")
+                        out.push(l2[idx2])
+                        out.push("\n")
+                    }
+                } else if ins.is_empty() {
+                    let lhs = fmt_normal_range(d_start, dels.len())
+                    let rhs = if i_start > 0 { i_start - 1 } else { 0 }
+                    out.push("${lhs}d${rhs}\n")
+                    for idx1 in dels {
+                        out.push("< ")
+                        out.push(l1[idx1])
+                        out.push("\n")
+                    }
+                } else {
+                    let lhs = fmt_normal_range(d_start, dels.len())
+                    let rhs = fmt_normal_range(i_start, ins.len())
+                    out.push("${lhs}c${rhs}\n")
+                    for idx1 in dels {
+                        out.push("< ")
+                        out.push(l1[idx1])
+                        out.push("\n")
+                    }
+                    out.push("---\n")
+                    for idx2 in ins {
+                        out.push("> ")
+                        out.push(l2[idx2])
+                        out.push("\n")
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn builtin_diff(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let unified = false
+    let ctx: u64 = 3
+    let brief = false
+    let ignore_case = false
+    let ignore_space_change = false
+    let ignore_all_space = false
+    let files: Vec<str> = []
+
+    let i: u64 = 0
+    let end_flags = false
+    while i < args.len() {
+        let a = args[i]
+        if end_flags || a.len() < 2 || a.byte(0) != '-' {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { end_flags = true; i += 1; continue }
+        if a == "--unified" { unified = true; i += 1; continue }
+        if a == "--brief" { brief = true; i += 1; continue }
+        if a == "--ignore-case" { ignore_case = true; i += 1; continue }
+        if a == "--ignore-space-change" { ignore_space_change = true; i += 1; continue }
+        if a == "--ignore-all-space" { ignore_all_space = true; i += 1; continue }
+        let j: u64 = 1
+        while j < a.len() {
+            let c = a.byte(j)
+            if c == 'u' { unified = true; ctx = 3 }
+            else if c == 'q' { brief = true }
+            else if c == 'i' { ignore_case = true }
+            else if c == 'b' { ignore_space_change = true }
+            else if c == 'w' { ignore_all_space = true }
+            else if c == 'U' {
+                unified = true
+                let val = if j + 1 < a.len() {
+                    slice_str(a, j + 1, a.len())
+                } else if i + 1 < args.len() {
+                    i += 1
+                    args[i].clone()
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "diff: option requires an argument -- 'U'\n" }
+                }
+                let .Some(n) = parse_u64_strict(val) else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "diff: invalid context length '$val'\n" }
+                }
+                ctx = n
+                break
+            } else {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "diff: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    if files.len() != 2 {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "diff: missing operand\n" }
+    }
+    let data1 = if files[0] == "-" {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[0])
+        match read_vfs_file(st, abs) {
+            .Ok(d) => d
+            .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "diff: ${files[0]}: No such file or directory\n" }
+        }
+    }
+    let data2 = if files[1] == "-" {
+        stdin.clone()
+    } else {
+        let abs = st.vfs.resolve(st.cwd, files[1])
+        match read_vfs_file(st, abs) {
+            .Ok(d) => d
+            .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "diff: ${files[1]}: No such file or directory\n" }
+        }
+    }
+
+    let (l1, _) = split_lines_raw(data1)
+    let (l2, _) = split_lines_raw(data2)
+    let n1: Vec<str> = []
+    for l in l1 {
+        n1.push(diff_normalize_line(l, ignore_case, ignore_space_change, ignore_all_space))
+    }
+    let n2: Vec<str> = []
+    for l in l2 {
+        n2.push(diff_normalize_line(l, ignore_case, ignore_space_change, ignore_all_space))
+    }
+
+    let ops = compute_diff_ops(n1, n2)
+    let differs = false
+    for op in ops {
+        match op {
+            DiffOp.Equal { .. } => {}
+            _ => { differs = true; break }
+        }
+    }
+    if !differs {
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    if brief {
+        return CmdResult { exit_code: 1, stdout: "Files ${files[0]} and ${files[1]} differ\n", stderr: "" }
+    }
+    let out = if unified {
+        format_unified_diff(files[0], files[1], l1, l2, ops, ctx)
+    } else {
+        format_normal_diff(l1, l2, ops)
+    }
+    CmdResult { exit_code: 1, stdout: out, stderr: "" }
+}
