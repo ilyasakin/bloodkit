@@ -1,0 +1,322 @@
+namespace bloodkit
+
+priv fn fs_test_files() -> Vec<FileEntry> {
+    [
+        FileEntry { path: "notes.txt", content: "alpha\nbeta\ngamma\ndelta\nepsilon\n" }
+        FileEntry { path: "src/a.txt", content: "hello world\nsecond line\n" }
+        FileEntry { path: "src/b.txt", content: "one two three\n" }
+        FileEntry { path: "src/sub/deep.txt", content: "deep\n" }
+        FileEntry { path: "src/empty.txt", content: "" }
+        FileEntry { path: "src/.hidden", content: "secret\n" }
+    ]
+}
+
+test "find: predicates, boolean ops, depth, size, empty" {
+    let r = run(RunRequest {
+        script: "find src -type f -name '*.txt'"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "src/a.txt\nsrc/b.txt\nsrc/empty.txt\nsrc/sub/deep.txt\n"
+
+    let r2 = run(RunRequest {
+        script: "find src -iname '*.TXT' -not -name 'empty*' -maxdepth 1"
+        files: fs_test_files()
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "src/a.txt\nsrc/b.txt\n"
+
+    let r3 = run(RunRequest {
+        script: "find src -mindepth 2 -path '*/sub/*'"
+        files: fs_test_files()
+    })
+    assert r3.exit_code == 0
+    assert r3.stdout == "src/sub/deep.txt\n"
+
+    let r4 = run(RunRequest {
+        script: "find src -empty; echo ---; find src -type f -size +15c"
+        files: fs_test_files()
+    })
+    assert r4.exit_code == 0
+    assert r4.stdout == "src/empty.txt\n---\nsrc/a.txt\n"
+
+    let r5 = run(RunRequest {
+        script: "find src -type f \\( -name 'a.*' -o -name 'b.*' \\) ! -name 'b.*'"
+        files: fs_test_files()
+    })
+    assert r5.exit_code == 0
+    assert r5.stdout == "src/a.txt\n"
+}
+
+test "find: -exec semicolon, -exec plus, -delete, -print0" {
+    let r = run(RunRequest {
+        script: "find src -maxdepth 1 -type f -name '*.txt' -exec basename {} \\;"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "a.txt\nb.txt\nempty.txt\n"
+
+    let r2 = run(RunRequest {
+        script: "find src -maxdepth 1 -type f -name '*.txt' -exec echo {} +"
+        files: fs_test_files()
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "src/a.txt src/b.txt src/empty.txt\n"
+
+    let r3 = run(RunRequest {
+        script: "find src -name 'empty.txt' -delete && find src -name 'empty.txt'"
+        files: fs_test_files()
+    })
+    assert r3.exit_code == 0
+    assert r3.stdout == ""
+
+    let r4 = run(RunRequest {
+        script: "find src -type f -name 'a.txt' -print0 | xargs -0 basename"
+        files: fs_test_files()
+    })
+    assert r4.exit_code == 0
+    assert r4.stdout == "a.txt\n"
+}
+
+test "basename, dirname, realpath, readlink" {
+    let r = run(RunRequest {
+        script: "basename /a/b/c.txt .txt; basename -a -s .txt /a/b/c.txt /x/y.txt; basename /"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "c\nc\ny\n/\n"
+
+    let r2 = run(RunRequest {
+        script: "dirname /a/b/c.txt /a / foo"
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout == "/a/b\n/\n/\n.\n"
+
+    let r3 = run(RunRequest {
+        script: "realpath src/../notes.txt; realpath -m /work/a/b; realpath --relative-to=/work/src notes.txt; readlink -f src/a.txt"
+        files: fs_test_files()
+    })
+    assert r3.exit_code == 0
+    assert r3.stdout == "/work/notes.txt\n/work/a/b\n../notes.txt\n/work/src/a.txt\n"
+
+    let r4 = run(RunRequest {
+        script: "realpath -e nonexistent.txt"
+        files: fs_test_files()
+    })
+    assert r4.exit_code == 1
+}
+
+test "stat, du, rmdir, tree" {
+    let r = run(RunRequest {
+        script: "stat -c '%n|%s|%F|%a|%A|%h|%u|%g' src/a.txt src/empty.txt src"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "src/a.txt|24|regular file|644|-rw-r--r--|1|0|0\nsrc/empty.txt|0|regular empty file|644|-rw-r--r--|1|0|0\nsrc|0|directory|755|drwxr-xr-x|1|0|0\n"
+
+    let r_human = run(RunRequest {
+        script: "stat src/a.txt"
+        files: fs_test_files()
+    })
+    assert r_human.exit_code == 0
+    assert r_human.stdout.contains("File: src/a.txt")
+    assert r_human.stdout.contains("regular file")
+
+    let r_du = run(RunRequest {
+        script: "du -bc src/a.txt src/b.txt"
+        files: fs_test_files()
+    })
+    assert r_du.exit_code == 0
+    assert r_du.stdout == "24\tsrc/a.txt\n14\tsrc/b.txt\n38\ttotal\n"
+
+    let r_rmdir = run(RunRequest {
+        script: "mkdir -p p1/p2/p3 && rmdir -p p1/p2/p3 && rmdir --ignore-fail-on-non-empty src && [ ! -e p1 ] && [ -d src ] && echo ok"
+        files: fs_test_files()
+    })
+    assert r_rmdir.exit_code == 0
+    assert r_rmdir.stdout == "ok\n"
+
+    let r_tree = run(RunRequest {
+        script: "tree src"
+        files: fs_test_files()
+    })
+    assert r_tree.exit_code == 0
+    assert r_tree.stdout.contains("├── a.txt\n")
+    assert r_tree.stdout.contains("└── sub\n")
+    assert r_tree.stdout.contains("1 directory, 4 files\n")
+}
+
+test "ls: flags -a, -A, -l, -R, -r, -S, -d, -F, -h" {
+    let r = run(RunRequest {
+        script: "ls -A src; echo ---; ls -r src; echo ---; ls -F src; echo ---; ls -d src"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == ".hidden\na.txt\nb.txt\nempty.txt\nsub\n---\nsub\nempty.txt\nb.txt\na.txt\n---\na.txt\nb.txt\nempty.txt\nsub/\n---\nsrc\n"
+
+    let r2 = run(RunRequest {
+        script: "ls -la src/a.txt; ls -R src"
+        files: fs_test_files()
+    })
+    assert r2.exit_code == 0
+    assert r2.stdout.contains("-rw-r--r-- 1 root root 24 Jan  1  1970 src/a.txt\n")
+    assert r2.stdout.contains("src/sub:\ndeep.txt\n")
+}
+
+test "cat, head, tail, wc GNU parity" {
+    let r_cat = run(RunRequest {
+        script: "cat -s -b -E -T"
+        stdin: "a\n\n\nb\t\n"
+    })
+    assert r_cat.exit_code == 0
+    assert r_cat.stdout == "     1\ta$$\n$$\n     2\tb^I$$\n"
+
+    let r_ht = run(RunRequest {
+        script: "head -n -2 notes.txt; echo ---; tail -n +4 notes.txt; echo ---; printf abcdef | head -c -2; echo ''; printf abcdef | tail -c +3; echo ''"
+        files: fs_test_files()
+    })
+    assert r_ht.exit_code == 0
+    assert r_ht.stdout == "alpha\nbeta\ngamma\n---\ndelta\nepsilon\n---\nabcd\ncdef\n"
+
+    let r_hdr = run(RunRequest {
+        script: "head -n 1 src/a.txt src/b.txt"
+        files: fs_test_files()
+    })
+    assert r_hdr.exit_code == 0
+    assert r_hdr.stdout == "==> src/a.txt <==\nhello world\n\n==> src/b.txt <==\none two three\n"
+
+    let r_wc = run(RunRequest {
+        script: "wc src/a.txt; wc -l src/a.txt; wc src/a.txt src/b.txt; wc -L src/a.txt"
+        files: fs_test_files()
+    })
+    assert r_wc.exit_code == 0
+    assert r_wc.stdout == " 2  4 24 src/a.txt\n2 src/a.txt\n 2  4 24 src/a.txt\n 1  3 14 src/b.txt\n 3  7 38 total\n11 src/a.txt\n"
+
+    let r_wc_in = run(RunRequest {
+        script: "wc"
+        stdin: "one two\nthree four five\n"
+    })
+    assert r_wc_in.exit_code == 0
+    assert r_wc_in.stdout == "      2       5      24\n"
+}
+
+test "cp, mv, rm, mkdir, touch, chmod" {
+    let r = run(RunRequest {
+        script: "cp -r src src2 && echo new > src2/a.txt && cp -n src/a.txt src2/a.txt && cat src2/a.txt && cat src2/sub/deep.txt"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "new\ndeep\n"
+
+    let r_mv = run(RunRequest {
+        script: "mv src moved && cat moved/sub/deep.txt && [ ! -e src ] && echo ok"
+        files: fs_test_files()
+    })
+    assert r_mv.exit_code == 0
+    assert r_mv.stdout == "deep\nok\n"
+
+    let r_rm = run(RunRequest {
+        script: "mkdir -v -m 755 emp && rm -dv emp && touch -c ghost.txt && [ ! -e ghost.txt ] && chmod +x notes.txt && echo ok"
+        files: fs_test_files()
+    })
+    assert r_rm.exit_code == 0
+    assert r_rm.stdout == "mkdir: created directory 'emp'\nremoved directory 'emp'\nok\n"
+
+    let r_chmod_err = run(RunRequest {
+        script: "chmod 644 missing.txt"
+    })
+    assert r_chmod_err.exit_code == 1
+}
+
+test "xargs, tee, seq" {
+    let r = run(RunRequest {
+        script: "printf 'a b c d\\n' | xargs -n 2 echo; printf 'x\\ny\\n' | xargs -I {} echo hi-{}; printf 'a:b:c' | xargs -d : echo; printf '' | xargs -r echo nope"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "a b\nc d\nhi-x\nhi-y\na b c\n"
+
+    let r_tee = run(RunRequest {
+        script: "printf 'one\\n' | tee t1.txt t2.txt && printf 'two\\n' | tee -a t1.txt && echo --- && cat t1.txt && cat t2.txt"
+    })
+    assert r_tee.exit_code == 0
+    assert r_tee.stdout == "one\ntwo\n---\none\ntwo\none\n"
+
+    let r_seq = run(RunRequest {
+        script: "seq 5 -2 1; echo ---; seq -w 1 10 | tail -n 3; echo ---; seq -s , 1 3; echo ---; seq 1 0.5 2.0; echo ---; seq -f 'v=%02.0f' 1 2"
+    })
+    assert r_seq.exit_code == 0
+    assert r_seq.stdout == "5\n3\n1\n---\n08\n09\n10\n---\n1,2,3\n---\n1.0\n1.5\n2.0\n---\nv=01\nv=02\n"
+}
+
+test "printf comprehensive formatting and -v" {
+    let r = run(RunRequest {
+        script: "printf '%05d %-5s %x %X %o %.2f %c %%\\n' 42 hi 255 255 8 3.14159 Z; printf '[%s]\\n' a b c; printf '%*.*s|\\x41|\\102\\n' 5 3 hello; printf '%b-%s\\n' 'ok\\cskip' nope; printf -v OUT 'val=%d' 99; echo \"$$OUT\""
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "00042 hi    ff FF 10 3.14 Z %\n[a]\n[b]\n[c]\n  hel|A|B\nokval=99\n"
+}
+
+test "expr arithmetic, logic, string, regex" {
+    let r = run(RunRequest {
+        script: "expr 2 + 3 \\* 4; expr 10 % 3; expr 'abcdef' : 'a\\(.*\\)f'; expr substr 'abcdef' 2 3; expr index 'abcdef' 'de'; expr length 'abcdef'; expr 0 '|' 7; expr 3 '&' 5; expr \\( 1 + 2 \\) \\* 3"
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "14\n1\nbcde\nbcd\n4\n6\n7\n3\n9\n"
+
+    let r_zero = run(RunRequest { script: "expr 5 / 0" })
+    assert r_zero.exit_code == 2
+}
+
+test "base64, mktemp determinism, env, printenv" {
+    let r_b64 = run(RunRequest {
+        script: "printf 'hello world\\n' | base64; printf 'hello world\\n' | base64 | base64 -d; printf 'hello world\\n' | base64 -w 4"
+    })
+    assert r_b64.exit_code == 0
+    assert r_b64.stdout == "aGVsbG8gd29ybGQK\nhello world\naGVs\nbG8g\nd29y\nbGQK\n"
+
+    let m1 = run(RunRequest { script: "mktemp; mktemp -d -p /work mydir.XXXXXX" })
+    let m2 = run(RunRequest { script: "mktemp; mktemp -d -p /work mydir.XXXXXX" })
+    assert m1.exit_code == 0
+    assert m1.stdout == m2.stdout
+    assert m1.stdout.contains("/tmp/tmp.")
+    assert m1.stdout.contains("/work/mydir.")
+
+    let r_env = run(RunRequest {
+        script: "export A=1 B=2; env -i C=3 printenv C; env -u A printenv A; echo rc=$$?; printenv B"
+    })
+    assert r_env.exit_code == 0
+    assert r_env.stdout == "3\nrc=1\n2\n"
+}
+
+test "yes, sleep, which, whoami, uname, tac, od, xxd, sha256sum, cksum" {
+    let r = run(RunRequest {
+        script: "yes hi | head -n 2; sleep 0 && whoami && uname && which ls find; tac notes.txt | head -n 2"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "hi\nhi\nsandbox\nLinux\n/usr/bin/ls\n/usr/bin/find\nepsilon\ndelta\n"
+
+    let r_bin = run(RunRequest {
+        script: "printf 'ABC' | od -A n -t x1; printf 'hi' | xxd -p; printf '6869' | xxd -r -p; echo ''; printf 'hello\\n' | sha256sum; printf 'hello\\n' | cksum"
+    })
+    assert r_bin.exit_code == 0
+    assert r_bin.stdout == " 41 42 43\n6869\nhi\n5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  -\n3015617425 6\n"
+
+    let r_chk = run(RunRequest {
+        script: "sha256sum notes.txt > sums.txt && sha256sum -c sums.txt"
+        files: fs_test_files()
+    })
+    assert r_chk.exit_code == 0
+    assert r_chk.stdout == "notes.txt: OK\n"
+}
+
+test "test / [ complete unary, binary, precedence, parens" {
+    let r = run(RunRequest {
+        script: "[ -s notes.txt -a ! -s src/empty.txt ] && echo ok1; [ \\( 1 -eq 2 -o 3 -lt 4 \\) -a 'abc' != 'def' ] && echo ok2; [ 'a' '<' 'b' -a -r notes.txt -a -w notes.txt -a -x notes.txt ] && echo ok3; test 5 -ge 5 -a 5 -le 5 && echo ok4"
+        files: fs_test_files()
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "ok1\nok2\nok3\nok4\n"
+
+    let r_bad = run(RunRequest { script: "[ -f notes.txt" })
+    assert r_bad.exit_code == 2
+}
