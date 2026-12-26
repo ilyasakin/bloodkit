@@ -311,7 +311,7 @@ test "yes, sleep, which, whoami, uname, tac, od, xxd, sha256sum, cksum" {
 
 test "test / [ complete unary, binary, precedence, parens" {
     let r = run(RunRequest {
-        script: "[ -s notes.txt -a ! -s src/empty.txt ] && echo ok1; [ \\( 1 -eq 2 -o 3 -lt 4 \\) -a 'abc' != 'def' ] && echo ok2; [ 'a' '<' 'b' -a -r notes.txt -a -w notes.txt -a -x notes.txt ] && echo ok3; test 5 -ge 5 -a 5 -le 5 && echo ok4"
+        script: "[ -s notes.txt -a ! -s src/empty.txt ] && echo ok1; [ \\( 1 -eq 2 -o 3 -lt 4 \\) -a 'abc' != 'def' ] && echo ok2; [ 'a' '<' 'b' -a -r notes.txt -a -w notes.txt -a -x src -a ! -x notes.txt ] && echo ok3; test 5 -ge 5 -a 5 -le 5 && echo ok4"
         files: fs_test_files()
     })
     assert r.exit_code == 0

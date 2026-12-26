@@ -5464,7 +5464,7 @@ priv fn is_known_builtin(s: str) -> bool {
 // Full POSIX / GNU `[` and `test` Evaluator
 // =========================================================================
 
-struct TestParser {
+priv struct ShellTestParser {
     args: Vec<str>
     pos: u64
 }
@@ -5481,7 +5481,7 @@ priv fn ShellState.builtin_test_eval(st: ShellState, args: Vec<str>, bracket: bo
     if expr.is_empty() {
         return EvalResult.code(1)
     }
-    let tp = TestParser { args: expr, pos: 0 }
+    let tp = ShellTestParser { args: expr, pos: 0 }
     match tp.parse_or(st) {
         .Ok(val) => {
             if tp.pos < tp.args.len() {
@@ -5493,7 +5493,7 @@ priv fn ShellState.builtin_test_eval(st: ShellState, args: Vec<str>, bracket: bo
     }
 }
 
-priv fn TestParser.parse_or(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+priv fn ShellTestParser.parse_or(mut tp: ShellTestParser, st: ShellState) -> Result<bool, str> {
     let lhs = tp.parse_and(st)?
     while tp.pos < tp.args.len() && tp.args[tp.pos] == "-o" {
         tp.pos += 1
@@ -5503,7 +5503,7 @@ priv fn TestParser.parse_or(mut tp: TestParser, st: ShellState) -> Result<bool, 
     .Ok(lhs)
 }
 
-priv fn TestParser.parse_and(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+priv fn ShellTestParser.parse_and(mut tp: ShellTestParser, st: ShellState) -> Result<bool, str> {
     let lhs = tp.parse_not(st)?
     while tp.pos < tp.args.len() && tp.args[tp.pos] == "-a" {
         tp.pos += 1
@@ -5513,7 +5513,7 @@ priv fn TestParser.parse_and(mut tp: TestParser, st: ShellState) -> Result<bool,
     .Ok(lhs)
 }
 
-priv fn TestParser.parse_not(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+priv fn ShellTestParser.parse_not(mut tp: ShellTestParser, st: ShellState) -> Result<bool, str> {
     if tp.pos < tp.args.len() && tp.args[tp.pos] == "!" {
         if tp.pos + 1 == tp.args.len() {
             tp.pos += 1
@@ -5526,7 +5526,7 @@ priv fn TestParser.parse_not(mut tp: TestParser, st: ShellState) -> Result<bool,
     tp.parse_primary(st)
 }
 
-priv fn TestParser.parse_primary(mut tp: TestParser, st: ShellState) -> Result<bool, str> {
+priv fn ShellTestParser.parse_primary(mut tp: ShellTestParser, st: ShellState) -> Result<bool, str> {
     if tp.pos >= tp.args.len() {
         return .Err("argument expected")
     }
