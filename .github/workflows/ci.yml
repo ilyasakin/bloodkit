@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: v0.0.23
+
+jobs:
+  verify:
+    name: Build, Test, Lint & Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install native & Wasm linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld gcc curl ca-certificates
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+        continue-on-error: false
+
+      - name: Add Blood to PATH
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Verify pure caps:[] invariants
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const f of ["core/package.blood", "wasm/package.blood"]) {
+              const txt = fs.readFileSync(f, "utf8");
+              if (!/caps\s*:\s*\[\s*\]/.test(txt)) {
+                console.error(`ERROR: ${f} must declare caps: []`);
+                process.exit(1);
+              }
+              console.log(`OK: ${f} declares caps: []`);
+            }
+          '
+
+      - name: Blood check, test, and lint
+        run: |
+          blood check
+          blood test
+          blood lint
+
+      - name: Build release Native, Wasm & C ABI
+        run: |
+          ./scripts/build.sh --release --emit-c
+
+      - name: Verify 0 Wasm host imports
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("dist/bloodkit.wasm"));
+            const imports = WebAssembly.Module.imports(mod);
+            if (imports.length !== 0) {
+              console.error("FAIL: unexpected Wasm imports:", imports);
+              process.exit(1);
+            }
+            console.log(`OK: dist/bloodkit.wasm verified with 0 host imports (${WebAssembly.Module.exports(mod).length} exports)`);
+          '
+
+      - name: Run GNU Bookworm differential parity (Native + Wasm)
+        run: |
+          node parity/run.mjs
+
+      - name: Run JS/TS SDK tests
+        run: |
+          if [ -f sdk/js/test/session.test.mjs ]; then
+            node --test sdk/js/test/session.test.mjs
+          else
+            echo "sdk/js/test/session.test.mjs not present yet — skipping"
+          fi
+
+      - name: Run C ABI smoke test
+        run: |
+          if [ -x sdk/c/test.sh ]; then
+            ./sdk/c/test.sh
+          elif [ -f sdk/c/test.sh ]; then
+            sh ./sdk/c/test.sh
+          else
+            echo "sdk/c/test.sh not present yet — skipping"
+          fi
+
+      - name: Check Playground JS syntax & zero external CDN dependencies
+        run: |
+          node --check web/bloodkit.js web/diff.js web/examples.js web/app.js web/crimson-fluid.js bench/run.mjs
+          node -e '
+            const fs = require("node:fs");
+            const files = ["web/index.html", "web/styles.css", "web/app.js", "web/bloodkit.js", "web/diff.js", "web/examples.js", "web/crimson-fluid.js"];
+            for (const f of files) {
+              const txt = fs.readFileSync(f, "utf8");
+              if (/https?:\/\/(cdn\.|unpkg\.com|fonts\.googleapis|cdnjs\.|esm\.sh|jsdelivr)/i.test(txt)) {
+                console.error(`FAIL: external CDN URL detected in ${f}`);
+                process.exit(1);
+              }
+            }
+            console.log("OK: zero external CDN dependencies in web/");
+          '
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodkit-linux-x64
+          path: |
+            dist/bloodkit
+            dist/bloodkit.wasm
+            dist/libbloodkit.so
+            dist/bloodkit.h
+          if-no-files-found: warn

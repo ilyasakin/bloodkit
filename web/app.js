@@ -1,4 +1,5 @@
 import { BloodkitWasm } from './bloodkit.js';
+import { mountCrimsonFluid } from './crimson-fluid.js';
 import { buildChangeSetDiffs, formatBytes } from './diff.js';
 import { EXAMPLES } from './examples.js';
 
@@ -51,6 +52,11 @@ const dom = {
   telTime: document.getElementById('tel-time'),
   telExit: document.getElementById('tel-exit'),
   telChanges: document.getElementById('tel-changes'),
+  topbar: document.querySelector('.topbar'),
+  heroFluidCanvas: document.getElementById('hero-fluid-canvas'),
+  fluidToggleBtn: document.getElementById('fluid-toggle-btn'),
+  fluidIconPause: document.getElementById('fluid-icon-pause'),
+  fluidIconPlay: document.getElementById('fluid-icon-play'),
   themeToggleBtn: document.getElementById('theme-toggle-btn'),
   themeIconSun: document.getElementById('theme-icon-sun'),
   themeIconMoon: document.getElementById('theme-icon-moon'),
@@ -236,6 +242,53 @@ function initTheme() {
     // ignore
   }
   applyTheme(saved);
+}
+
+let fluidCtrl = null;
+
+function syncFluidToggleUi() {
+  const paused = !fluidCtrl || fluidCtrl.isPaused();
+  if (dom.topbar) {
+    dom.topbar.classList.toggle('fluid-paused', paused);
+  }
+  if (dom.fluidToggleBtn) {
+    dom.fluidToggleBtn.setAttribute('aria-pressed', String(paused));
+    dom.fluidToggleBtn.title = paused
+      ? 'Resume ambient crimson backdrop'
+      : 'Pause ambient crimson backdrop';
+  }
+  if (dom.fluidIconPause && dom.fluidIconPlay) {
+    dom.fluidIconPause.classList.toggle('hidden', paused);
+    dom.fluidIconPlay.classList.toggle('hidden', !paused);
+  }
+}
+
+function initHeroFluid() {
+  if (!dom.heroFluidCanvas) return;
+  let savedPaused = null;
+  try {
+    const stored = localStorage.getItem('bloodkit-fluid-paused');
+    if (stored === '1') savedPaused = true;
+    else if (stored === '0') savedPaused = false;
+  } catch {
+    // ignore
+  }
+  const prefersReduced =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const startPaused = savedPaused !== null ? savedPaused : prefersReduced;
+
+  fluidCtrl = mountCrimsonFluid(dom.heroFluidCanvas, {
+    paused: startPaused,
+    respectReducedMotion: true,
+    speed: 0.42,
+    maxDpr: 1.25,
+  });
+
+  if (!fluidCtrl.supported && dom.fluidToggleBtn) {
+    dom.fluidToggleBtn.classList.add('hidden');
+  }
+  syncFluidToggleUi();
 }
 
 /* ==========================================================================
@@ -1208,6 +1261,23 @@ function bindEvents() {
     applyTheme(cur === 'light' ? 'dark' : 'light');
   });
 
+  if (dom.fluidToggleBtn) {
+    dom.fluidToggleBtn.addEventListener('click', () => {
+      if (!fluidCtrl || !fluidCtrl.supported) return;
+      if (fluidCtrl.isPaused()) {
+        fluidCtrl.resume();
+      } else {
+        fluidCtrl.pause();
+      }
+      try {
+        localStorage.setItem('bloodkit-fluid-paused', fluidCtrl.isPaused() ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      syncFluidToggleUi();
+    });
+  }
+
   dom.telChanges.addEventListener('click', () => setOutputTab('diff'));
 
   document.querySelectorAll('[data-input-tab]').forEach((btn) => {
@@ -1359,6 +1429,7 @@ function bindEvents() {
 
 async function init() {
   initTheme();
+  initHeroFluid();
   bindEvents();
   loadExample(EXAMPLES[0].id, false);
   renderOutputView();

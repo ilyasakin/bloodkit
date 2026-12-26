@@ -4,22 +4,23 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>bloodkit — Sandboxed Bash Wasm Playground</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3.5' fill='%23161d29'/%3E%3Cpath fill='%23ff5c6c' d='M8 1.6C8 1.6 3.5 6.8 3.5 10.1a4.5 4.5 0 0 0 9 0C12.5 6.8 8 1.6 8 1.6Z'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/png" href="./favicon.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <!-- Top Header & Sandbox Telemetry Bar -->
     <header class="topbar">
+      <canvas id="hero-fluid-canvas" class="topbar-fluid-canvas" aria-hidden="true"></canvas>
+      <div class="topbar-fluid-scrim" aria-hidden="true"></div>
+
       <div class="topbar-left">
-        <div class="brand" title="bloodkit — Pure Blood sandboxed Bash + in-memory VFS in WebAssembly">
+        <div class="brand" title="bloodkit v1.0.0 — Pure Blood sandboxed Bash + in-memory VFS in WebAssembly">
           <span class="brand-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-              <path d="M8 1.2C8 1.2 3 6.7 3 10.3a5 5 0 0 0 10 0C13 6.7 8 1.2 8 1.2Zm-1.5 9.8a1.5 1.5 0 0 1-1.5-1.5c0-.6.3-1.4.8-2.3.1.9.5 1.6 1.2 2 .4.2.5.7.3 1.1-.2.4-.5.7-.8.7Z"/>
-            </svg>
+            <img src="./favicon.png" alt="" width="26" height="26" />
           </span>
           <span class="brand-name">bloodkit</span>
-          <span class="version-pill">v0.5</span>
+          <span class="version-pill">v1.0.0</span>
         </div>
 
         <div class="mode-switch" role="tablist" aria-label="Execution Mode">
@@ -50,6 +51,15 @@
         <span id="tel-time" class="telemetry-pill" title="Last Wasm execution duration">— ms</span>
         <span id="tel-exit" class="telemetry-pill" title="Last command exit code">exit —</span>
         <button id="tel-changes" class="telemetry-pill clickable" type="button" title="View ChangeSet Diff">0 changed</button>
+        <button id="fluid-toggle-btn" class="icon-btn" type="button" title="Pause / Resume ambient crimson backdrop" aria-label="Toggle ambient backdrop motion" aria-pressed="false">
+          <svg id="fluid-icon-pause" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <rect x="3.5" y="3" width="3.2" height="10" rx="1"/>
+            <rect x="9.3" y="3" width="3.2" height="10" rx="1"/>
+          </svg>
+          <svg id="fluid-icon-play" class="hidden" width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M4.2 3.1v9.8L12.6 8 4.2 3.1Z"/>
+          </svg>
+        </button>
         <button id="theme-toggle-btn" class="icon-btn" type="button" title="Toggle Dark / Light Theme" aria-label="Toggle theme">
           <svg id="theme-icon-sun" class="hidden" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
             <circle cx="8" cy="8" r="3"/>
