@@ -482,3 +482,50 @@ test "session rpc protocol roundtrip" {
     let r_close = session_rpc_handle(mut s, "{\"op\":\"close\"}")
     assert r_close.should_close
 }
+
+test "session enforces limits policy virtual_epoch and binary base64 files" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [
+            FileEntry { path: "locked.txt", content: "keep\n" }
+            FileEntry { path: "bin.dat", content: "iVBORw0KGgo=", encoding: "base64" }
+        ]
+        limits: SandboxLimits { max_output_bytes: 80 }
+        policy: GuardPolicy {
+            read_only_paths: ["/work/locked.txt"]
+            deny_commands: ["rm"]
+            deny_hints: [DenyHint { command: "rm", hint: "use archive instead" }]
+        }
+        virtual_epoch: 1700000000
+    })
+
+    let r1 = s.exec(ExecRequest { script: "date -u +%s" })
+    assert r1.exit_code == 0
+    assert r1.stdout == "1700000000\n"
+    assert !r1.stdout_truncated
+
+    let r2 = s.exec(ExecRequest { script: "seq 1 40" })
+    assert r2.exit_code == 0
+    assert r2.stdout.len() == 80
+    assert r2.stdout_truncated
+
+    let r3 = s.exec(ExecRequest { script: "rm locked.txt" })
+    assert r3.exit_code == 126
+    assert r3.stderr.contains("use archive instead")
+
+    let r4 = s.exec(ExecRequest { script: "echo nope > locked.txt" })
+    assert r4.exit_code != 0
+
+    let snap = s.snapshot()
+    assert snap.files.len() == 2
+    let found_bin = for f in snap.files {
+        if f.path == "bin.dat" {
+            assert f.encoding == "base64"
+            assert f.content == "iVBORw0KGgo="
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_bin
+}

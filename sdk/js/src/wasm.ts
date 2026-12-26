@@ -49,6 +49,8 @@ interface WireSessionExecResponse {
   stderr?: string;
   changes?: RunResponse['changes'];
   cwd?: string;
+  stdout_truncated?: boolean;
+  stderr_truncated?: boolean;
 }
 
 interface WireSessionSnapshotResponse {
@@ -301,6 +303,8 @@ export class WasmBloodkitSession implements BloodkitSession {
         stderr: parsed.stderr ?? '',
         changes: parsed.changes ?? [],
         cwd: parsed.cwd ?? this.initialCwd,
+        stdout_truncated: Boolean(parsed.stdout_truncated),
+        stderr_truncated: Boolean(parsed.stderr_truncated),
       };
     } finally {
       this.e.blood_free(inPtr, inAllocLen);

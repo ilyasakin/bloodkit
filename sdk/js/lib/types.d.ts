@@ -4,6 +4,7 @@
 export interface FileEntry {
     path: string;
     content: string;
+    encoding?: 'utf8' | 'base64' | 'hex';
 }
 export interface EnvEntry {
     key: string;
@@ -15,17 +16,26 @@ export interface ChangeEntry {
     content: string;
 }
 export interface SandboxLimits {
-    maxSteps?: number;
-    maxOutputBytes?: number;
-    maxFiles?: number;
-    maxFileBytes?: number;
-    maxDepth?: number;
+    max_steps?: number;
+    max_output_bytes?: number;
+    max_vfs_bytes?: number;
+    max_file_size?: number;
+    max_file_count?: number;
+    max_call_depth?: number;
+    max_regex_steps?: number;
+    max_loop_iters?: number;
+}
+export interface DenyHint {
+    command: string;
+    hint: string;
 }
 export interface GuardPolicy {
-    readOnly?: boolean;
-    allowPaths?: string[];
-    denyPaths?: string[];
-    maxCommandLength?: number;
+    read_only_paths?: string[];
+    read_only_prefixes?: string[];
+    allow_commands?: string[];
+    deny_commands?: string[];
+    deny_hints?: DenyHint[];
+    default_deny_hint?: string;
 }
 export type FilesInput = FileEntry[] | Record<string, string>;
 export type EnvInput = EnvEntry[] | Record<string, string>;
@@ -37,12 +47,15 @@ export interface RunRequest {
     env?: EnvInput;
     limits?: SandboxLimits;
     policy?: GuardPolicy;
+    virtual_epoch?: number;
 }
 export interface RunResponse {
     exit_code: number;
     stdout: string;
     stderr: string;
     changes: ChangeEntry[];
+    stdout_truncated?: boolean;
+    stderr_truncated?: boolean;
 }
 export interface RunWithStatsResult {
     response: RunResponse;
@@ -56,6 +69,7 @@ export interface SessionConfig {
     env?: EnvInput;
     limits?: SandboxLimits;
     policy?: GuardPolicy;
+    virtual_epoch?: number;
 }
 export interface ExecOptions {
     stdin?: string;
@@ -96,6 +110,7 @@ export interface WireRunRequest {
     env: EnvEntry[];
     limits?: SandboxLimits;
     policy?: GuardPolicy;
+    virtual_epoch?: number;
 }
 export interface WireSessionConfig {
     cwd: string;
@@ -103,6 +118,7 @@ export interface WireSessionConfig {
     env: EnvEntry[];
     limits?: SandboxLimits;
     policy?: GuardPolicy;
+    virtual_epoch?: number;
 }
 export declare function normalizeFiles(files?: FilesInput): FileEntry[];
 export declare function normalizeEnv(env?: EnvInput): EnvEntry[];

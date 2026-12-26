@@ -165,6 +165,8 @@ export class NativeBloodkitSession {
             stderr: String(reply.stderr ?? ''),
             changes: reply.changes ?? [],
             cwd: String(reply.cwd ?? '/work'),
+            stdout_truncated: Boolean(reply.stdout_truncated),
+            stderr_truncated: Boolean(reply.stderr_truncated),
         };
     }
     async snapshot() {

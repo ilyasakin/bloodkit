@@ -5,7 +5,7 @@ export function normalizeFiles(files) {
     if (!files)
         return [];
     if (Array.isArray(files)) {
-        return files.map((f) => ({ path: f.path, content: f.content }));
+        return files.map((f) => f.encoding ? { path: f.path, content: f.content, encoding: f.encoding } : { path: f.path, content: f.content });
     }
     return Object.entries(files)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -33,6 +33,8 @@ export function toWireRunRequest(req) {
         wire.limits = req.limits;
     if (req.policy)
         wire.policy = req.policy;
+    if (req.virtual_epoch !== undefined)
+        wire.virtual_epoch = req.virtual_epoch;
     return wire;
 }
 export function toWireSessionConfig(cfg) {
@@ -45,5 +47,7 @@ export function toWireSessionConfig(cfg) {
         wire.limits = cfg.limits;
     if (cfg?.policy)
         wire.policy = cfg.policy;
+    if (cfg?.virtual_epoch !== undefined)
+        wire.virtual_epoch = cfg.virtual_epoch;
     return wire;
 }

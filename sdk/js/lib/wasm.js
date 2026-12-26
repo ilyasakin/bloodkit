@@ -223,6 +223,8 @@ export class WasmBloodkitSession {
                 stderr: parsed.stderr ?? '',
                 changes: parsed.changes ?? [],
                 cwd: parsed.cwd ?? this.initialCwd,
+                stdout_truncated: Boolean(parsed.stdout_truncated),
+                stderr_truncated: Boolean(parsed.stderr_truncated),
             };
         }
         finally {

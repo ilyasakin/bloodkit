@@ -239,6 +239,8 @@ export class NativeBloodkitSession implements BloodkitSession {
       stderr: String(reply.stderr ?? ''),
       changes: (reply.changes as SessionExecResult['changes']) ?? [],
       cwd: String(reply.cwd ?? '/work'),
+      stdout_truncated: Boolean(reply.stdout_truncated),
+      stderr_truncated: Boolean(reply.stderr_truncated),
     };
   }
 

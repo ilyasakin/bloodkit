@@ -18,7 +18,7 @@ Inspired by [`bashkit`](https://github.com/everruns/bashkit) and [`just-bash`](h
 ## Why bloodkit v1.0.0
 
 - **Compile-time sandbox proof (`caps: []`)**: Both `core/` and `wasm/` declare zero Blood capabilities — no filesystem, network, clock, process, or FFI syscalls can even compile. The resulting `dist/bloodkit.wasm` is verified on every build to have **`0` WebAssembly host imports**.
-- **Single codebase, four targets**: Native CLI (`dist/bloodkit`), zero-import Wasm (`dist/bloodkit.wasm`, `358 KiB` brotli), C ABI shared library (`dist/libbloodkit.{dylib,so}` + `dist/bloodkit.h`), and a zero-dependency JS/TS SDK (`sdk/js/`).
+- **Single codebase, four targets**: Native CLI (`dist/bloodkit`), zero-import Wasm (`dist/bloodkit.wasm`, `427.4 KiB` brotli), C ABI shared library (`dist/libbloodkit.{dylib,so}` + `dist/bloodkit.h`), and a zero-dependency JS/TS SDK (`sdk/js/`).
 - **100% GNU Bookworm differential parity**: Every shell construct, expansion, text filter, and VFS utility is differentially verified against real Debian bookworm GNU Bash + GNU coreutils, with strict byte-for-byte `Native === Wasm` determinism.
 - **Persistent sessions & ChangeSet diffs**: Execute multi-turn agent workflows with persistent `cwd`, environment, functions, arrays, and VFS state, inspecting exact per-command and cumulative file diffs.
 - **Interactive Wasm Playground**: Zero-CDN browser workbench (`web/`) with VFS explorer, live ChangeSet diff viewer, interactive REPL terminal, and JSON ABI inspector.
@@ -79,7 +79,7 @@ blood lint
 | Flag | Behavior |
 |---|---|
 | *(default)* / `--dev` | Fast incremental dev build of `dist/bloodkit` and `dist/bloodkit.wasm` |
-| `--release` | Builds with `blood build --release --opt z --lto full` (shrinks Wasm to `358 KiB` brotli) |
+| `--release` | Builds with `blood build --release --opt z --lto full` (shrinks Wasm to `427.4 KiB` brotli) |
 | `--emit-c` | Also emits `dist/libbloodkit.{dylib,so}` and generated `dist/bloodkit.h` |
 | `--wasm-only` | Builds only `dist/bloodkit.wasm` and copies to `web/bloodkit.wasm` (used by GitHub Pages) |
 | `--native-only` | Builds only `dist/bloodkit` |
@@ -93,7 +93,7 @@ Every build prints a raw / `gzip -9` / `brotli` size telemetry table and asserts
 Zero-dependency ESM package with full `.d.ts` types, supporting both **zero-import Wasm** (Browser & Node) and **Native CLI `--session-ndjson`** (Node):
 
 ```js
-import { createSession, runOnce } from './sdk/js/src/index.mjs';
+import { createSession, runOnce } from './sdk/js/lib/index.js';
 
 // One-shot sandboxed run
 const res = await runOnce({
@@ -157,36 +157,38 @@ _Measured on 2026-12-26 · Apple M3 Pro (11 cores, 36 GiB RAM) · macOS 27.2.1 (
 
 | Artifact | Raw | Gzip (-9) | Brotli (q11) | Host Imports |
 |---|---:|---:|---:|---:|
-| `dist/bloodkit` | 1.06 MiB | 629.2 KiB | 495.6 KiB | — |
-| `dist/bloodkit.wasm` | 1.23 MiB | 478.4 KiB | 358.1 KiB | **0** (6 exports) |
-| `dist/libbloodkit.dylib` | 1.06 MiB | 630.1 KiB | 495.6 KiB | — |
+| `dist/bloodkit` | 1.25 MiB | 747.6 KiB | 585.8 KiB | — |
+| `dist/bloodkit.wasm` | 1.51 MiB | 579.2 KiB | 427.4 KiB | **0** (12 exports) |
+| `dist/libbloodkit.dylib` | 1.25 MiB | 754.9 KiB | 591.3 KiB | — |
 
 ### Cold Start & Warm Single-Command Latency
 
 | Runtime | Cold Start Median | Cold Start p95 | Warm Median (100 runs) | Warm p95 |
 |---|---:|---:|---:|---:|
-| **bloodkit Wasm** (fresh sandbox instance) | **0.111 ms** | **0.831 ms** | **0.020 ms** | **0.087 ms** |
-| **bloodkit Wasm** (uncached compile + 1st run) | 14.6 ms | 16.5 ms | — | — |
-| **bloodkit Native** (`--json-stdio`) | 4.04 ms | 5.22 ms | 4.78 ms | 6.51 ms |
-| **bloodkit Native** (`-c`) | 3.97 ms | 4.84 ms | — | — |
-| System `bash -c` | 10.2 ms | 13.6 ms | 9.68 ms | 12.6 ms |
+| **bloodkit Wasm** (fresh sandbox instance) | **0.079 ms** | **0.615 ms** | **0.025 ms** | **0.090 ms** |
+| **bloodkit Wasm** (uncached compile + 1st run) | 13.7 ms | 21.1 ms | — | — |
+| **bloodkit Native** (`--session-ndjson`) | 2.37 ms | 3.17 ms | **0.020 ms** | **0.044 ms** |
+| **bloodkit Native** (`--json-stdio`) | 2.37 ms | 3.17 ms | 2.74 ms | 4.21 ms |
+| **bloodkit Native** (`-c`) | 2.68 ms | 3.82 ms | — | — |
+| System `bash -c` | 7.14 ms | 8.30 ms | 7.29 ms | 10.9 ms |
 
 ### 100-Command AI Agent Edit Loop (`find`, `grep`, `sed -i`, `awk`, `jq`, `sort|uniq`, `diff -u`)
 
 | Runtime | Total (100 cmds) | Throughput | Speedup vs System `bash` |
 |---|---:|---:|---:|
-| **bloodkit Wasm** (in-memory VFS) | **27.1 ms** | **3,696.3 ops/s** | **58.13×** |
-| **bloodkit Native** (`--json-stdio`, process/cmd) | 410.0 ms | 243.9 ops/s | 3.84× |
-| System `bash` (disk temp workspace) | 1,572.5 ms | 63.6 ops/s | 1.00× |
+| **bloodkit Wasm** (in-memory VFS) | **27.7 ms** | **3,611.2 ops/s** | **57.27×** |
+| **bloodkit Native** (`--session-ndjson`) | **10.9 ms** | **9,145.1 ops/s** | **145.09×** |
+| **bloodkit Native** (`--json-stdio`, process/cmd) | 344.5 ms | 290.3 ops/s | 4.60× |
+| System `bash` (disk temp workspace) | 1,585.9 ms | 63.1 ops/s | 1.00× |
 
 ### Peak Memory Footprint
 
 | Target | Metric | Value |
 |---|---|---:|
-| **bloodkit Native** (`--json-stdio`) | Peak RSS | **2.59 MiB** |
-| **bloodkit Native** (`-c`) | Peak RSS | **2.73 MiB** |
+| **bloodkit Native** (`--json-stdio`) | Peak RSS | **2.70 MiB** |
+| **bloodkit Native** (`-c`) | Peak RSS | **2.83 MiB** |
 | **bloodkit Wasm** (after 100-cmd loop) | Wasm Linear Memory | **1.38 MiB** (`1,441,792 B`) |
-| System `bash -c` | Peak RSS | 6.55 MiB |
+| System `bash -c` | Peak RSS | 6.58 MiB |
 
 ## GNU Bookworm Differential Parity
 
@@ -216,9 +218,12 @@ node parity/gen-readme-table.mjs            # Refresh the table below
 | `text` | `grep`, `sed`, `awk`, `jq`, `sort`, `uniq`, `cut`, `tr`, `rev`, `paste`, `nl`, `fold`, `comm`, `diff` | 49/49 (100.0%) | 49/49 (100.0%) |
 | `vfs` | `find`, `xargs`, `tee`, `seq`, `basename`/`dirname`/`realpath`, `stat`, `ls`, `cat`, `head`/`tail`, `wc`, `base64`, `printf`, `expr`, `tac` | 22/22 (100.0%) | 22/22 (100.0%) |
 | `agent-loops` | End-to-end AI coding-agent workflows (refactor, log analytics, JSON config, ETL, strict CI checks) | 15/15 (100.0%) | 15/15 (100.0%) |
-| **Total** | **All 6 differential parity suites** | **179/179 (100.0%)** | **179/179 (100.0%)** |
+| `coding-agent` | Real AI coding-agent edit loops: CRLF/BOM preservation, Turkish/UTF-8 text, `sed -i`, `grep`/`find`/`xargs`, `jq`/`awk`, `diff`/`patch` round-trips | 60/60 (100.0%) | 60/60 (100.0%) |
+| `v1-features` | v1.0 additions: virtual symlinks (`ln -s`/`readlink`/`realpath`), `patch`, `declare -A`, `getopts`, `date`, `sha256sum`, `mktemp` | 60/60 (100.0%) | 60/60 (100.0%) |
+| `deep-edge` | Deep GNU Bash & coreutils edge cases: quoting, heredocs, `awk`/`sed`/`jq` corner cases, `grep`/`sort`/`uniq`/`cut`/`tr`/`comm`/`paste`/`printf` | 72/72 (100.0%) | 72/72 (100.0%) |
+| **Total** | **All 9 differential parity suites** | **371/371 (100.0%)** | **371/371 (100.0%)** |
 
-_Oracle: Debian bookworm (`bloodkit-gnu-oracle:bookworm`) — Bash (5.2.15(1)-release), coreutils (9.1), grep (3.8), sed (4.9), gawk (5.2.1), jq-1.6, diffutils (3.8)._
+_Oracle: Debian bookworm (`bloodkit-gnu-oracle:bookworm`) — Bash (5.2.15(1)-release), coreutils (9.1), grep (3.8), sed (4.9), gawk (5.2.1), jq-1.6, diffutils (3.8), patch (2.7.6)._
 
 <!-- PARITY_TABLE_END -->
 
@@ -227,7 +232,7 @@ _Oracle: Debian bookworm (`bloodkit-gnu-oracle:bookworm`) — Bash (5.2.15(1)-re
 `parity/fuzz.mjs` generates deterministic, multi-family Bash scripts (arithmetic, parameter expansions, control flow, text pipelines, `awk`, `jq`, and VFS mutations) from a seeded PRNG (`--seed <N> --count <N>`) and checks 3-way differential parity against `bloodkit-gnu-oracle:bookworm`, Native `dist/bloodkit`, and Wasm `dist/bloodkit.wasm`.
 
 ```sh
-node parity/fuzz.mjs --seed 42 --count 50
+node parity/fuzz.mjs --seed 1 --count 2000 --jobs 4
 ```
 
 ## Interactive Browser Wasm Playground

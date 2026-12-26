@@ -5,6 +5,7 @@
 export interface FileEntry {
   path: string;
   content: string;
+  encoding?: 'utf8' | 'base64' | 'hex';
 }
 
 export interface EnvEntry {
@@ -19,18 +20,28 @@ export interface ChangeEntry {
 }
 
 export interface SandboxLimits {
-  maxSteps?: number;
-  maxOutputBytes?: number;
-  maxFiles?: number;
-  maxFileBytes?: number;
-  maxDepth?: number;
+  max_steps?: number;
+  max_output_bytes?: number;
+  max_vfs_bytes?: number;
+  max_file_size?: number;
+  max_file_count?: number;
+  max_call_depth?: number;
+  max_regex_steps?: number;
+  max_loop_iters?: number;
+}
+
+export interface DenyHint {
+  command: string;
+  hint: string;
 }
 
 export interface GuardPolicy {
-  readOnly?: boolean;
-  allowPaths?: string[];
-  denyPaths?: string[];
-  maxCommandLength?: number;
+  read_only_paths?: string[];
+  read_only_prefixes?: string[];
+  allow_commands?: string[];
+  deny_commands?: string[];
+  deny_hints?: DenyHint[];
+  default_deny_hint?: string;
 }
 
 export type FilesInput = FileEntry[] | Record<string, string>;
@@ -44,6 +55,7 @@ export interface RunRequest {
   env?: EnvInput;
   limits?: SandboxLimits;
   policy?: GuardPolicy;
+  virtual_epoch?: number;
 }
 
 export interface RunResponse {
@@ -51,6 +63,8 @@ export interface RunResponse {
   stdout: string;
   stderr: string;
   changes: ChangeEntry[];
+  stdout_truncated?: boolean;
+  stderr_truncated?: boolean;
 }
 
 export interface RunWithStatsResult {
@@ -66,6 +80,7 @@ export interface SessionConfig {
   env?: EnvInput;
   limits?: SandboxLimits;
   policy?: GuardPolicy;
+  virtual_epoch?: number;
 }
 
 export interface ExecOptions {
@@ -110,6 +125,7 @@ export interface WireRunRequest {
   env: EnvEntry[];
   limits?: SandboxLimits;
   policy?: GuardPolicy;
+  virtual_epoch?: number;
 }
 
 export interface WireSessionConfig {
@@ -118,12 +134,15 @@ export interface WireSessionConfig {
   env: EnvEntry[];
   limits?: SandboxLimits;
   policy?: GuardPolicy;
+  virtual_epoch?: number;
 }
 
 export function normalizeFiles(files?: FilesInput): FileEntry[] {
   if (!files) return [];
   if (Array.isArray(files)) {
-    return files.map((f) => ({ path: f.path, content: f.content }));
+    return files.map((f) =>
+      f.encoding ? { path: f.path, content: f.content, encoding: f.encoding } : { path: f.path, content: f.content },
+    );
   }
   return Object.entries(files)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -150,6 +169,7 @@ export function toWireRunRequest(req: RunRequest): WireRunRequest {
   };
   if (req.limits) wire.limits = req.limits;
   if (req.policy) wire.policy = req.policy;
+  if (req.virtual_epoch !== undefined) wire.virtual_epoch = req.virtual_epoch;
   return wire;
 }
 
@@ -161,5 +181,6 @@ export function toWireSessionConfig(cfg?: SessionConfig): WireSessionConfig {
   };
   if (cfg?.limits) wire.limits = cfg.limits;
   if (cfg?.policy) wire.policy = cfg.policy;
+  if (cfg?.virtual_epoch !== undefined) wire.virtual_epoch = cfg.virtual_epoch;
   return wire;
 }
