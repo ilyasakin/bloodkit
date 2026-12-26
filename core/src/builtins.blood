@@ -1,6 +1,8 @@
 namespace bloodkit
 
 pub fn dispatch_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> CmdResult {
+    // HOOK: fs-utils
+    if dispatch_fs_builtin(mut st, name, args, stdin) is .Some(res) { return res }
     match name {
         "echo" => builtin_echo(args)
         "printf" => builtin_printf(args)

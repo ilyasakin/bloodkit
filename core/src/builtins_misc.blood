@@ -1,0 +1,2987 @@
+namespace bloodkit
+
+pub fn dispatch_misc_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<CmdResult> {
+    match name {
+        "xargs" => .Some(misc_xargs(mut st, args, stdin))
+        "tee" => .Some(misc_tee(mut st, args, stdin))
+        "seq" => .Some(misc_seq(args))
+        "printf" => .Some(misc_printf(mut st, args))
+        "expr" => .Some(misc_expr(args))
+        "base64" => .Some(misc_base64(st, args, stdin))
+        "mktemp" => .Some(misc_mktemp(mut st, args))
+        "env" => .Some(misc_env(mut st, args, stdin))
+        "printenv" => .Some(misc_printenv(st, args))
+        "yes" => .Some(misc_yes(args))
+        "sleep" => .Some(misc_sleep(args))
+        "which" => .Some(misc_which(args))
+        "whoami" => .Some(CmdResult { exit_code: 0, stdout: "sandbox\n", stderr: "" })
+        "uname" => .Some(misc_uname(args))
+        "tac" => .Some(misc_tac(st, args, stdin))
+        "od" => .Some(misc_od(st, args, stdin))
+        "xxd" => .Some(misc_xxd(st, args, stdin))
+        "sha256sum" => .Some(misc_sha256sum(st, args, stdin))
+        "cksum" => .Some(misc_cksum(st, args, stdin))
+        "test" => .Some(misc_test(st, args, false))
+        "[" => .Some(misc_test(st, args, true))
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared numeric & parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn misc_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let val = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn misc_parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let val = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn misc_parse_f64(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let val = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn misc_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+priv fn misc_oct_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '7' { return .Some(c - '0') }
+    .None
+}
+
+priv fn misc_read_input_file(st: ShellState, cmd: str, f: str, stdin: str) -> Result<str, str> {
+    if f == "-" {
+        return .Ok(stdin.clone())
+    }
+    let abs = st.vfs.resolve(st.cwd, f)
+    let data = try {
+        st.vfs.read_file(abs)?
+    } catch {
+        VfsError.IsDir { .. } => return .Err("$cmd: $f: Is a directory\n")
+        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            return .Err("$cmd: $f: No such file or directory\n")
+        }
+    }
+    .Ok(data)
+}
+
+priv fn misc_push_octal_u64(mut out: str, val: u64, min_width: u64) {
+    let digits: Vec<u8> = []
+    let v = val
+    if v == 0 {
+        digits.push('0')
+    } else {
+        let zero_b: u8 = '0'
+        while v > 0 {
+            digits.push((zero_b.to_u64() + (v % 8)).to_u8())
+            v = v / 8
+        }
+    }
+    let pad = if digits.len() < min_width { min_width - digits.len() } else { 0 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    let b = std.bytes.Bytes.new()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        b.push_byte(digits[i])
+    }
+    out.push(b.to_str() ?? "")
+}
+
+priv fn misc_parse_delim_spec(raw: str) -> Option<u8> {
+    if raw.is_empty() { return .None }
+    if raw.len() == 1 { return .Some(raw.byte(0)) }
+    if raw.byte(0) == '\\' && raw.len() >= 2 {
+        let c = raw.byte(1)
+        if c == 'n' { return .Some('\n') }
+        if c == 't' { return .Some('\t') }
+        if c == 'r' { return .Some('\r') }
+        if c == '0' { return .Some(0) }
+        if c == '\\' { return .Some('\\') }
+        if c == 'x' && raw.len() >= 4 {
+            if misc_hex_val(raw.byte(2)) is .Some(hi) {
+                if misc_hex_val(raw.byte(3)) is .Some(lo) {
+                    return .Some(hi * 16 + lo)
+                }
+            }
+        }
+        return .Some(c)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 1. xargs
+// ---------------------------------------------------------------------------
+
+priv fn misc_xargs(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let max_args: Option<u64> = .None
+    let max_lines: Option<u64> = .None
+    let repl_str: Option<str> = .None
+    let delim: Option<u8> = .None
+    let null_sep = false
+    let no_run_empty = false
+    let trace = false
+    let cmd_parts: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            i += 1
+            while i < args.len() {
+                cmd_parts.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if !a.starts_with("-") || a == "-" {
+            while i < args.len() {
+                cmd_parts.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a == "-0" || a == "--null" {
+            null_sep = true
+            delim = .Some(0)
+            i += 1
+            continue
+        }
+        if a == "-r" || a == "--no-run-if-empty" {
+            no_run_empty = true
+            i += 1
+            continue
+        }
+        if a == "-t" || a == "--verbose" {
+            trace = true
+            i += 1
+            continue
+        }
+        if (a == "-n" || a == "--max-args") && i + 1 < args.len() {
+            let .Some(n) = misc_parse_u64(args[i + 1]) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid number for -n option\n" }
+            }
+            if n == 0 {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: value 0 for -n option should be >= 1\n" }
+            }
+            max_args = .Some(n)
+            i += 2
+            continue
+        }
+        if a.starts_with("-n") && a.len() > 2 {
+            let .Some(n) = misc_parse_u64(slice_str(a, 2, a.len())) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid number for -n option\n" }
+            }
+            max_args = .Some(if n == 0 { 1 } else { n })
+            i += 1
+            continue
+        }
+        if (a == "-L" || a == "--max-lines") && i + 1 < args.len() {
+            let .Some(n) = misc_parse_u64(args[i + 1]) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid number for -L option\n" }
+            }
+            max_lines = .Some(if n == 0 { 1 } else { n })
+            i += 2
+            continue
+        }
+        if a.starts_with("-L") && a.len() > 2 {
+            let .Some(n) = misc_parse_u64(slice_str(a, 2, a.len())) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid number for -L option\n" }
+            }
+            max_lines = .Some(if n == 0 { 1 } else { n })
+            i += 1
+            continue
+        }
+        if a == "-I" && i + 1 < args.len() {
+            repl_str = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("-I") && a.len() > 2 {
+            repl_str = .Some(slice_str(a, 2, a.len()))
+            i += 1
+            continue
+        }
+        if (a == "-d" || a == "--delimiter") && i + 1 < args.len() {
+            let .Some(db) = misc_parse_delim_spec(args[i + 1]) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid delimiter\n" }
+            }
+            delim = .Some(db)
+            i += 2
+            continue
+        }
+        if a.starts_with("-d") && a.len() > 2 {
+            let .Some(db) = misc_parse_delim_spec(slice_str(a, 2, a.len())) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid delimiter\n" }
+            }
+            delim = .Some(db)
+            i += 1
+            continue
+        }
+        if (a == "-s" || a == "-P") && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        // Combined short flags like -0r, -rt
+        let consumed_all = for j in 1..a.len() {
+            let c = a.byte(j)
+            if c == '0' { null_sep = true; delim = .Some(0) }
+            else if c == 'r' { no_run_empty = true }
+            else if c == 't' { trace = true }
+            else { break false }
+        } else {
+            true
+        }
+        if consumed_all {
+            i += 1
+            continue
+        }
+        return CmdResult { exit_code: 1, stdout: "", stderr: "xargs: invalid option '$a'\n" }
+    }
+
+    let cmd_name = if cmd_parts.is_empty() { "echo" } else { cmd_parts[0].clone() }
+    let base_args: Vec<str> = []
+    for k in 1..cmd_parts.len() {
+        base_args.push(cmd_parts[k].clone())
+    }
+
+    let out = ""
+    let err = ""
+    let exit_code: i32 = 0
+
+    // Replace mode (-I REPLSTR)
+    if repl_str is .Some(repl) {
+        let items = if delim is .Some(db) {
+            misc_xargs_split_delim(stdin, db, null_sep)
+        } else {
+            misc_xargs_split_lines_for_replace(stdin)
+        }
+        for item in items {
+            let run_args: Vec<str> = []
+            for ba in base_args {
+                run_args.push(ba.replace(repl, item))
+            }
+            let run_cmd = cmd_name.replace(repl, item)
+            if trace {
+                err.push(misc_xargs_trace_line(run_cmd, run_args))
+            }
+            let res = dispatch_builtin(mut st, run_cmd, run_args, "")
+            out.push(res.stdout)
+            err.push(res.stderr)
+            if res.exit_code == 127 { exit_code = 127 }
+            else if res.exit_code != 0 && exit_code == 0 { exit_code = 123 }
+        }
+        return CmdResult { exit_code, stdout: out, stderr: err }
+    }
+
+    // Line-grouped mode (-L N) without explicit delimiter
+    if max_lines is .Some(ml) && delim.is_none() {
+        let groups = misc_xargs_group_by_lines(stdin, ml)
+        if groups.is_empty() {
+            if !no_run_empty {
+                if trace { err.push(misc_xargs_trace_line(cmd_name, base_args)) }
+                let res = dispatch_builtin(mut st, cmd_name, base_args, "")
+                out.push(res.stdout)
+                err.push(res.stderr)
+                exit_code = res.exit_code
+            }
+            return CmdResult { exit_code, stdout: out, stderr: err }
+        }
+        for grp in groups {
+            let run_args: Vec<str> = []
+            for ba in base_args { run_args.push(ba.clone()) }
+            for item in grp { run_args.push(item.clone()) }
+            if trace { err.push(misc_xargs_trace_line(cmd_name, run_args)) }
+            let res = dispatch_builtin(mut st, cmd_name, run_args, "")
+            out.push(res.stdout)
+            err.push(res.stderr)
+            if res.exit_code == 127 { exit_code = 127 }
+            else if res.exit_code != 0 && exit_code == 0 { exit_code = 123 }
+        }
+        return CmdResult { exit_code, stdout: out, stderr: err }
+    }
+
+    // Standard item tokenization
+    let items = if delim is .Some(db) {
+        misc_xargs_split_delim(stdin, db, null_sep)
+    } else {
+        misc_xargs_tokenize_default(stdin)
+    }
+
+    if items.is_empty() {
+        if !no_run_empty {
+            if trace { err.push(misc_xargs_trace_line(cmd_name, base_args)) }
+            let res = dispatch_builtin(mut st, cmd_name, base_args, "")
+            out.push(res.stdout)
+            err.push(res.stderr)
+            exit_code = res.exit_code
+        }
+        return CmdResult { exit_code, stdout: out, stderr: err }
+    }
+
+    let chunk_size = match max_args {
+        .Some(n) => n
+        .None => items.len()
+    }
+    let idx: u64 = 0
+    while idx < items.len() {
+        let end = if idx + chunk_size < items.len() { idx + chunk_size } else { items.len() }
+        let run_args: Vec<str> = []
+        for ba in base_args { run_args.push(ba.clone()) }
+        for k in idx..end {
+            run_args.push(items[k].clone())
+        }
+        if trace { err.push(misc_xargs_trace_line(cmd_name, run_args)) }
+        let res = dispatch_builtin(mut st, cmd_name, run_args, "")
+        out.push(res.stdout)
+        err.push(res.stderr)
+        if res.exit_code == 127 { exit_code = 127 }
+        else if res.exit_code != 0 && exit_code == 0 { exit_code = 123 }
+        idx = end
+    }
+    CmdResult { exit_code, stdout: out, stderr: err }
+}
+
+priv fn misc_xargs_trace_line(cmd: str, args: Vec<str>) -> str {
+    let line = cmd.clone()
+    for a in args {
+        line.push(" ")
+        line.push(a)
+    }
+    line.push("\n")
+    line
+}
+
+priv fn misc_xargs_split_delim(input: str, delim: u8, skip_trailing_empty: bool) -> Vec<str> {
+    let items: Vec<str> = []
+    if input.is_empty() { return items }
+    let start: u64 = 0
+    let n = input.len()
+    for i in 0..n {
+        if input.byte(i) == delim {
+            items.push(slice_str(input, start, i))
+            start = i + 1
+        }
+    }
+    if start < n {
+        items.push(slice_str(input, start, n))
+    } else if !skip_trailing_empty && start == n && n > 0 && input.byte(n - 1) == delim {
+        // GNU xargs -d ignores trailing delimiter (no empty final item)
+    }
+    items
+}
+
+priv fn misc_xargs_split_lines_for_replace(input: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let lines = input.split("\n")
+    for ln in lines {
+        let trimmed = ln.trim_start()
+        if !trimmed.is_empty() {
+            items.push(trimmed)
+        }
+    }
+    items
+}
+
+priv fn misc_xargs_tokenize_default(input: str) -> Vec<str> {
+    let items: Vec<str> = []
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (input.byte(i) == ' ' || input.byte(i) == '\t' || input.byte(i) == '\n' || input.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= n { break }
+        let b = std.bytes.Bytes.new()
+        while i < n {
+            let c = input.byte(i)
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                break
+            }
+            if c == '\'' {
+                i += 1
+                while i < n && input.byte(i) != '\'' {
+                    b.push_byte(input.byte(i))
+                    i += 1
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            if c == '"' {
+                i += 1
+                while i < n && input.byte(i) != '"' {
+                    b.push_byte(input.byte(i))
+                    i += 1
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            if c == '\\' && i + 1 < n {
+                b.push_byte(input.byte(i + 1))
+                i += 2
+                continue
+            }
+            b.push_byte(c)
+            i += 1
+        }
+        items.push(b.to_str() ?? "")
+    }
+    items
+}
+
+priv fn misc_xargs_group_by_lines(input: str, max_lines: u64) -> Vec<Vec<str>> {
+    let groups: Vec<Vec<str>> = []
+    let cur: Vec<str> = []
+    let line_cnt: u64 = 0
+    let lines = input.split("\n")
+    for ln in lines {
+        let toks = misc_xargs_tokenize_default(ln)
+        if toks.is_empty() { continue }
+        for t in toks { cur.push(t.clone()) }
+        line_cnt += 1
+        if line_cnt >= max_lines {
+            groups.push(cur)
+            cur = []
+            line_cnt = 0
+        }
+    }
+    if !cur.is_empty() {
+        groups.push(cur)
+    }
+    groups
+}
+
+// ---------------------------------------------------------------------------
+// 2. tee
+// ---------------------------------------------------------------------------
+
+priv fn misc_tee(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let append = false
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--append" { append = true; continue }
+            if a == "--ignore-interrupts" { continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'a' { append = true }
+                else if c == 'i' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "tee: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        files.push(a.clone())
+    }
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        let abs = st.vfs.resolve(st.cwd, f)
+        if append {
+            let _ = try {
+                st.vfs.append_file(abs, stdin)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("tee: $f: Is a directory\n")
+                    code = 1
+                }
+                VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("tee: $f: No such file or directory\n")
+                    code = 1
+                }
+            }
+        } else {
+            let _ = try {
+                st.vfs.write_file(abs, stdin)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("tee: $f: Is a directory\n")
+                    code = 1
+                }
+                VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("tee: $f: No such file or directory\n")
+                    code = 1
+                }
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: stdin.clone(), stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 3. seq
+// ---------------------------------------------------------------------------
+
+priv fn misc_is_number_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let idx: u64 = 0
+    if s.byte(0) == '-' || s.byte(0) == '+' {
+        idx = 1
+    }
+    if idx >= s.len() { return false }
+    let c = s.byte(idx)
+    (c >= '0' && c <= '9') || c == '.'
+}
+
+priv fn misc_decimal_places(s: str) -> u64 {
+    let dot = try {
+        s.find(".")?
+    } catch {
+        NotFound {} => return 0
+    }
+    let cnt: u64 = 0
+    for i in (dot + 1)..s.len() {
+        let c = s.byte(i)
+        if c >= '0' && c <= '9' {
+            cnt += 1
+        } else {
+            break
+        }
+    }
+    cnt
+}
+
+priv fn misc_seq(args: Vec<str>) -> CmdResult {
+    let sep = "\n"
+    let equal_width = false
+    let fmt: Option<str> = .None
+    let nums: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' && !misc_is_number_token(a) {
+            if a == "-w" || a == "--equal-width" {
+                equal_width = true
+                i += 1
+                continue
+            }
+            if (a == "-s" || a == "--separator") && i + 1 < args.len() {
+                sep = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if a.starts_with("-s") && a.len() > 2 {
+                sep = slice_str(a, 2, a.len())
+                i += 1
+                continue
+            }
+            if a.starts_with("--separator=") {
+                sep = slice_str(a, 12, a.len())
+                i += 1
+                continue
+            }
+            if (a == "-f" || a == "--format") && i + 1 < args.len() {
+                fmt = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("-f") && a.len() > 2 {
+                fmt = .Some(slice_str(a, 2, a.len()))
+                i += 1
+                continue
+            }
+            if a.starts_with("--format=") {
+                fmt = .Some(slice_str(a, 9, a.len()))
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid option -- '$a'\n" }
+        }
+        nums.push(a.clone())
+        i += 1
+    }
+    if nums.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: missing operand\n" }
+    }
+    if nums.len() > 3 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: extra operand '${nums[3]}'\n" }
+    }
+    let first_s = if nums.len() == 1 { "1" } else { nums[0].clone() }
+    let incr_s = if nums.len() == 3 { nums[1].clone() } else { "1" }
+    let last_s = if nums.len() == 1 { nums[0].clone() } else if nums.len() == 2 { nums[1].clone() } else { nums[2].clone() }
+
+    let is_int = !first_s.contains(".") && !incr_s.contains(".") && !last_s.contains(".") && !first_s.contains("e") && !incr_s.contains("e") && !last_s.contains("e") && !first_s.contains("E") && !incr_s.contains("E") && !last_s.contains("E")
+
+    if is_int && fmt.is_none() {
+        let .Some(first) = misc_parse_i64(first_s) else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$first_s'\n" }
+        }
+        let .Some(incr) = misc_parse_i64(incr_s) else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$incr_s'\n" }
+        }
+        let .Some(last) = misc_parse_i64(last_s) else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$last_s'\n" }
+        }
+        if incr == 0 {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid Zero increment value: '0'\n" }
+        }
+        let items: Vec<str> = []
+        let w: u64 = 0
+        if equal_width {
+            let s1 = std.text.show(first)
+            let s2 = std.text.show(last)
+            w = if s1.len() > s2.len() { s1.len() } else { s2.len() }
+        }
+        let cur = first
+        let guard: u64 = 0
+        while guard < 100000 {
+            if incr > 0 && cur > last { break }
+            if incr < 0 && cur < last { break }
+            let raw = std.text.show(cur)
+            if equal_width && raw.len() < w {
+                items.push(misc_zero_pad_signed(raw, w))
+            } else {
+                items.push(raw)
+            }
+            cur += incr
+            guard += 1
+        }
+        if items.is_empty() {
+            return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+        }
+        let out = std.text.join(items, sep)
+        out.push("\n")
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+
+    // Floating-point / formatted path
+    let .Some(first) = misc_parse_f64(first_s) else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$first_s'\n" }
+    }
+    let .Some(incr) = misc_parse_f64(incr_s) else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$incr_s'\n" }
+    }
+    let .Some(last) = misc_parse_f64(last_s) else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid floating point argument: '$last_s'\n" }
+    }
+    if incr == 0.0 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "seq: invalid Zero increment value: '0'\n" }
+    }
+    let d1 = misc_decimal_places(first_s)
+    let d2 = misc_decimal_places(incr_s)
+    let prec = if d1 > d2 { d1 } else { d2 }
+    let abs_incr = if incr < 0.0 { -incr } else { incr }
+    let eps = abs_incr * 1e-9
+
+    let raw_vals: Vec<f64> = []
+    let step: u64 = 0
+    while step < 100000 {
+        let v = first + step.to_f64() * incr
+        if incr > 0.0 && v > last + eps { break }
+        if incr < 0.0 && v < last - eps { break }
+        raw_vals.push(v)
+        step += 1
+    }
+    if raw_vals.is_empty() {
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    let formatted: Vec<str> = []
+    let max_w: u64 = 0
+    for v in raw_vals {
+        let s = match fmt {
+            .Some(fstr) => misc_seq_format_f64(fstr, v)
+            .None => std.text.fmt_f64_fixed_ties_even(v, prec)
+        }
+        if s.len() > max_w { max_w = s.len() }
+        formatted.push(s)
+    }
+    if equal_width && fmt.is_none() {
+        let padded: Vec<str> = []
+        for s in formatted {
+            padded.push(misc_zero_pad_signed(s, max_w))
+        }
+        let out = std.text.join(padded, sep)
+        out.push("\n")
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+    let out = std.text.join(formatted, sep)
+    out.push("\n")
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn misc_zero_pad_signed(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let pad = width - s.len()
+    let out = ""
+    if s.starts_with("-") {
+        out.push("-")
+        for _ in 0..pad { out.push("0") }
+        out.push(slice_str(s, 1, s.len()))
+    } else {
+        for _ in 0..pad { out.push("0") }
+        out.push(s)
+    }
+    out
+}
+
+priv fn misc_seq_format_f64(fmt: str, val: f64) -> str {
+    let val_str = std.text.fmt_f64_fixed_ties_even(val, 6)
+    let args: Vec<str> = [fmt.clone(), val_str]
+    let (out, _, _) = misc_printf_run(fmt, args, 1)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upgraded printf
+// ---------------------------------------------------------------------------
+
+priv fn misc_printf(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let target_var: Option<str> = .None
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args[idx]
+        if a == "--" {
+            idx += 1
+            break
+        }
+        if a == "-v" && idx + 1 < args.len() {
+            target_var = .Some(args[idx + 1].clone())
+            idx += 2
+            continue
+        }
+        break
+    }
+    if idx >= args.len() {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "printf: usage: printf [-v var] format [arguments]\n" }
+    }
+    let fmt = args[idx].clone()
+    let (out, err, code) = misc_printf_run(fmt, args, idx + 1)
+    if target_var is .Some(vname) {
+        st.vars.insert(vname, out)
+        return CmdResult { exit_code: code, stdout: "", stderr: err }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn misc_printf_run(fmt: str, args: Vec<str>, start_arg: u64) -> (str, str, i32) {
+    let b = std.bytes.Bytes.new()
+    let err = ""
+    let code: i32 = 0
+    let arg_idx = start_arg
+    let stop_all = false
+    let iter_guard: u64 = 0
+
+    while !stop_all && iter_guard < 10000 {
+        iter_guard += 1
+        let before_arg_idx = arg_idx
+        let i: u64 = 0
+        let n = fmt.len()
+        while i < n && !stop_all {
+            let c = fmt.byte(i)
+            if c == '\\' && i + 1 < n {
+                let (next_i, hit_c) = misc_printf_escape(fmt, i, false, mut b)
+                i = next_i
+                if hit_c { stop_all = true }
+                continue
+            }
+            if c == '%' {
+                if i + 1 < n && fmt.byte(i + 1) == '%' {
+                    b.push_byte('%')
+                    i += 2
+                    continue
+                }
+                let (next_i, hit_c) = misc_printf_spec(fmt, i, args, mut arg_idx, mut b, mut err, mut code)
+                i = next_i
+                if hit_c { stop_all = true }
+                continue
+            }
+            b.push_byte(c)
+            i += 1
+        }
+        if arg_idx >= args.len() || arg_idx == before_arg_idx {
+            break
+        }
+    }
+    (b.to_str() ?? "", err, code)
+}
+
+priv fn misc_printf_escape(s: str, pos: u64, is_b_spec: bool, mut b: std.bytes.Bytes) -> (u64, bool) {
+    let n = s.len()
+    if pos + 1 >= n {
+        b.push_byte('\\')
+        return (pos + 1, false)
+    }
+    let nxt = s.byte(pos + 1)
+    if nxt == 'n' { b.push_byte('\n'); return (pos + 2, false) }
+    if nxt == 't' { b.push_byte('\t'); return (pos + 2, false) }
+    if nxt == 'r' { b.push_byte('\r'); return (pos + 2, false) }
+    if nxt == '\\' { b.push_byte('\\'); return (pos + 2, false) }
+    if nxt == '"' { b.push_byte('"'); return (pos + 2, false) }
+    if nxt == '\'' { b.push_byte('\''); return (pos + 2, false) }
+    if nxt == 'a' { b.push_byte(7); return (pos + 2, false) }
+    if nxt == 'b' { b.push_byte(8); return (pos + 2, false) }
+    if nxt == 'f' { b.push_byte(12); return (pos + 2, false) }
+    if nxt == 'v' { b.push_byte(11); return (pos + 2, false) }
+    if nxt == 'e' || nxt == 'E' { b.push_byte(27); return (pos + 2, false) }
+    if nxt == 'c' && is_b_spec { return (pos + 2, true) }
+    if nxt == 'x' {
+        let j = pos + 2
+        let val: u64 = 0
+        let digits: u64 = 0
+        while j < n && digits < 2 {
+            if misc_hex_val(s.byte(j)) is .Some(d) {
+                val = val * 16 + d.to_u64()
+                j += 1
+                digits += 1
+            } else {
+                break
+            }
+        }
+        if digits > 0 {
+            b.push_byte((val % 256).to_u8())
+            return (j, false)
+        }
+        b.push_byte('\\')
+        b.push_byte('x')
+        return (pos + 2, false)
+    }
+    if nxt >= '0' && nxt <= '7' {
+        let j = pos + 1
+        let max_d: u64 = 3
+        if is_b_spec && nxt == '0' {
+            j += 1
+        }
+        let val: u64 = 0
+        let digits: u64 = 0
+        while j < n && digits < max_d {
+            if misc_oct_val(s.byte(j)) is .Some(d) {
+                val = val * 8 + d.to_u64()
+                j += 1
+                digits += 1
+            } else {
+                break
+            }
+        }
+        b.push_byte((val % 256).to_u8())
+        return (j, false)
+    }
+    b.push_byte('\\')
+    b.push_byte(nxt)
+    (pos + 2, false)
+}
+
+priv fn misc_printf_parse_int(raw: str, mut err: str, mut code: i32) -> i64 {
+    if raw.is_empty() { return 0 }
+    if (raw.byte(0) == '\'' || raw.byte(0) == '"') && raw.len() >= 2 {
+        return raw.byte(1).to_i64()
+    }
+    let trimmed = raw.trim_start()
+    if trimmed.is_empty() { return 0 }
+    let neg = false
+    let idx: u64 = 0
+    if trimmed.byte(0) == '-' { neg = true; idx = 1 }
+    else if trimmed.byte(0) == '+' { idx = 1 }
+    let body = slice_str(trimmed, idx, trimmed.len())
+    let parsed: Option<u64> = if body.starts_with("0x") || body.starts_with("0X") {
+        let hex_part = slice_str(body, 2, body.len())
+        try {
+            .Some(std.num.parse_u64_radix(hex_part, 16)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    } else if body.len() > 1 && body.byte(0) == '0' {
+        try {
+            .Some(std.num.parse_u64_radix(body, 8)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    } else {
+        misc_parse_u64(body)
+    }
+    match parsed {
+        .Some(v) => if neg { -(v.to_i64()) } else { v.to_i64() }
+        .None => {
+            err.push("printf: $raw: invalid number\n")
+            code = 1
+            0
+        }
+    }
+}
+
+priv fn misc_printf_next_arg(args: Vec<str>, mut arg_idx: u64) -> str {
+    if arg_idx < args.len() {
+        let s = args[arg_idx].clone()
+        arg_idx += 1
+        s
+    } else {
+        ""
+    }
+}
+
+priv fn misc_printf_spec(
+    fmt: str,
+    start: u64,
+    args: Vec<str>,
+    mut arg_idx: u64,
+    mut b: std.bytes.Bytes,
+    mut err: str,
+    mut code: i32
+) -> (u64, bool) {
+    let n = fmt.len()
+    let i = start + 1
+    let left_align = false
+    let plus_sign = false
+    let space_sign = false
+    let zero_pad = false
+    let alt_form = false
+
+    while i < n {
+        let c = fmt.byte(i)
+        if c == '-' { left_align = true; i += 1 }
+        else if c == '+' { plus_sign = true; i += 1 }
+        else if c == ' ' { space_sign = true; i += 1 }
+        else if c == '0' { zero_pad = true; i += 1 }
+        else if c == '#' { alt_form = true; i += 1 }
+        else { break }
+    }
+
+    let width: u64 = 0
+    if i < n && fmt.byte(i) == '*' {
+        let w_raw = misc_printf_next_arg(args, mut arg_idx)
+        let wv = misc_printf_parse_int(w_raw, mut err, mut code)
+        if wv < 0 {
+            left_align = true
+            width = (-wv).to_u64()
+        } else {
+            width = wv.to_u64()
+        }
+        i += 1
+    } else {
+        let ws = i
+        while i < n && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' { i += 1 }
+        if i > ws {
+            width = misc_parse_u64(slice_str(fmt, ws, i)) ?? 0
+        }
+    }
+
+    let prec: Option<u64> = .None
+    if i < n && fmt.byte(i) == '.' {
+        i += 1
+        if i < n && fmt.byte(i) == '*' {
+            let p_raw = misc_printf_next_arg(args, mut arg_idx)
+            let pv = misc_printf_parse_int(p_raw, mut err, mut code)
+            if pv >= 0 { prec = .Some(pv.to_u64()) }
+            i += 1
+        } else {
+            let ps = i
+            while i < n && fmt.byte(i) >= '0' && fmt.byte(i) <= '9' { i += 1 }
+            prec = .Some(if i > ps { misc_parse_u64(slice_str(fmt, ps, i)) ?? 0 } else { 0 })
+        }
+    }
+
+    // Optional length modifiers (l, ll, h, hh, z, j, t)
+    while i < n && (fmt.byte(i) == 'l' || fmt.byte(i) == 'h' || fmt.byte(i) == 'z' || fmt.byte(i) == 'j' || fmt.byte(i) == 't') {
+        i += 1
+    }
+
+    if i >= n {
+        b.push_str(slice_str(fmt, start, n))
+        return (n, false)
+    }
+
+    let spec = fmt.byte(i)
+    let next_i = i + 1
+
+    if spec == 's' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let body = match prec {
+            .Some(p) => if p < raw.len() { slice_str(raw, 0, p) } else { raw }
+            .None => raw
+        }
+        misc_printf_emit_padded(mut b, "", body, width, left_align, false)
+        return (next_i, false)
+    }
+    if spec == 'b' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let eb = std.bytes.Bytes.new()
+        let j: u64 = 0
+        let hit_c = false
+        while j < raw.len() {
+            if raw.byte(j) == '\\' {
+                let (nj, hc) = misc_printf_escape(raw, j, true, mut eb)
+                j = nj
+                if hc { hit_c = true; break }
+            } else {
+                eb.push_byte(raw.byte(j))
+                j += 1
+            }
+        }
+        let expanded = eb.to_str() ?? ""
+        let body = match prec {
+            .Some(p) => if p < expanded.len() { slice_str(expanded, 0, p) } else { expanded }
+            .None => expanded
+        }
+        misc_printf_emit_padded(mut b, "", body, width, left_align, false)
+        return (next_i, hit_c)
+    }
+    if spec == 'q' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let quoted = misc_shell_quote(raw)
+        misc_printf_emit_padded(mut b, "", quoted, width, left_align, false)
+        return (next_i, false)
+    }
+    if spec == 'c' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let ch = if raw.is_empty() { "" } else { slice_str(raw, 0, 1) }
+        misc_printf_emit_padded(mut b, "", ch, width, left_align, false)
+        return (next_i, false)
+    }
+    if spec == 'd' || spec == 'i' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let val = misc_printf_parse_int(raw, mut err, mut code)
+        let prefix = if val < 0 {
+            "-"
+        } else if plus_sign {
+            "+"
+        } else if space_sign {
+            " "
+        } else {
+            ""
+        }
+        let mag: u64 = if val < 0 { (-val).to_u64() } else { val.to_u64() }
+        let digits = if mag == 0 && prec is .Some(0) { "" } else { std.text.show(mag) }
+        if prec is .Some(p) {
+            if digits.len() < p {
+                let zeros = ""
+                for _ in 0..(p - digits.len()) { zeros.push("0") }
+                zeros.push(digits)
+                digits = zeros
+            }
+        }
+        let use_zero = zero_pad && !left_align && prec.is_none()
+        misc_printf_emit_padded(mut b, prefix, digits, width, left_align, use_zero)
+        return (next_i, false)
+    }
+    if spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let signed = misc_printf_parse_int(raw, mut err, mut code)
+        let mag = signed.to_u64()
+        let digits = if mag == 0 && prec is .Some(0) {
+            ""
+        } else if spec == 'u' {
+            std.text.show(mag)
+        } else if spec == 'x' {
+            misc_u64_hex(mag, false)
+        } else if spec == 'X' {
+            misc_u64_hex(mag, true)
+        } else {
+            let oct = ""
+            misc_push_octal_u64(mut oct, mag, 1)
+            oct
+        }
+        let prefix = if alt_form && mag != 0 {
+            if spec == 'x' { "0x" }
+            else if spec == 'X' { "0X" }
+            else if spec == 'o' && !digits.starts_with("0") { "0" }
+            else { "" }
+        } else {
+            ""
+        }
+        if prec is .Some(p) {
+            if digits.len() < p {
+                let zeros = ""
+                for _ in 0..(p - digits.len()) { zeros.push("0") }
+                zeros.push(digits)
+                digits = zeros
+            }
+        }
+        let use_zero = zero_pad && !left_align && prec.is_none()
+        misc_printf_emit_padded(mut b, prefix, digits, width, left_align, use_zero)
+        return (next_i, false)
+    }
+    if spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E' || spec == 'g' || spec == 'G' {
+        let raw = misc_printf_next_arg(args, mut arg_idx)
+        let val: f64 = if raw.is_empty() {
+            0.0
+        } else {
+            match misc_parse_f64(raw.trim()) {
+                .Some(v) => v
+                .None => {
+                    err.push("printf: $raw: invalid number\n")
+                    code = 1
+                    0.0
+                }
+            }
+        }
+        let is_neg = val < 0.0
+        let abs_v = if is_neg { -val } else { val }
+        let prefix = if is_neg { "-" } else if plus_sign { "+" } else if space_sign { " " } else { "" }
+        let p = prec ?? 6
+        let body = if spec == 'f' || spec == 'F' {
+            std.text.fmt_f64_fixed_ties_even(abs_v, p)
+        } else if spec == 'e' || spec == 'E' {
+            let s = std.text.fmt_f64_sci(abs_v, p)
+            if spec == 'E' { s.replace("e", "E") } else { s }
+        } else {
+            let s = ""
+            std.text.push_f64_shortest(mut s, abs_v)
+            if spec == 'G' { s.replace("e", "E") } else { s }
+        }
+        let use_zero = zero_pad && !left_align
+        misc_printf_emit_padded(mut b, prefix, body, width, left_align, use_zero)
+        return (next_i, false)
+    }
+
+    b.push_str(slice_str(fmt, start, next_i))
+    (next_i, false)
+}
+
+priv fn misc_printf_emit_padded(
+    mut b: std.bytes.Bytes,
+    prefix: str,
+    body: str,
+    width: u64,
+    left_align: bool,
+    zero_pad: bool
+) {
+    let total = prefix.len() + body.len()
+    let pad = if total < width { width - total } else { 0 }
+    if left_align {
+        b.push_str(prefix)
+        b.push_str(body)
+        for _ in 0..pad { b.push_byte(' ') }
+    } else if zero_pad {
+        b.push_str(prefix)
+        for _ in 0..pad { b.push_byte('0') }
+        b.push_str(body)
+    } else {
+        for _ in 0..pad { b.push_byte(' ') }
+        b.push_str(prefix)
+        b.push_str(body)
+    }
+}
+
+priv fn misc_u64_hex(val: u64, upper: bool) -> str {
+    let hex_chars = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    if val == 0 { return "0" }
+    let digits: Vec<u8> = []
+    let v = val
+    while v > 0 {
+        digits.push(hex_chars.byte(v % 16))
+        v = v / 16
+    }
+    let b = std.bytes.Bytes.new()
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        b.push_byte(digits[i])
+    }
+    b.to_str() ?? "0"
+}
+
+priv fn misc_shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '@'
+        if !ok {
+            break false
+        }
+    } else {
+        true
+    }
+    if safe { return s.clone() }
+    let out = "'"
+    for i in 0..s.len() {
+        if s.byte(i) == '\'' {
+            out.push("'\\''")
+        } else {
+            out.push(slice_str(s, i, i + 1))
+        }
+    }
+    out.push("'")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. expr
+// ---------------------------------------------------------------------------
+
+priv struct ExprParser {
+    tokens: Vec<str>
+    pos: u64
+    err: Option<str>
+}
+
+priv fn ExprParser.peek(p: ExprParser) -> Option<str> {
+    p.tokens.get_cloned(p.pos)
+}
+
+priv fn ExprParser.next(mut p: ExprParser) -> Option<str> {
+    let tok = p.tokens.get_cloned(p.pos)
+    if tok.is_some() { p.pos += 1 }
+    tok
+}
+
+priv fn misc_expr_is_truthy(val: str) -> bool {
+    if val.is_empty() || val == "0" { return false }
+    if misc_parse_i64(val) is .Some(n) {
+        return n != 0
+    }
+    true
+}
+
+priv fn ExprParser.parse_or(mut p: ExprParser) -> str {
+    let lhs = p.parse_and()
+    while p.err.is_none() {
+        let .Some(tok) = p.peek() else { break }
+        if tok == "|" {
+            let _ = p.next()
+            let rhs = p.parse_and()
+            if !misc_expr_is_truthy(lhs) {
+                lhs = if misc_expr_is_truthy(rhs) { rhs } else { "0" }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_and(mut p: ExprParser) -> str {
+    let lhs = p.parse_cmp()
+    while p.err.is_none() {
+        let .Some(tok) = p.peek() else { break }
+        if tok == "&" {
+            let _ = p.next()
+            let rhs = p.parse_cmp()
+            if !misc_expr_is_truthy(lhs) || !misc_expr_is_truthy(rhs) {
+                lhs = "0"
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_cmp(mut p: ExprParser) -> str {
+    let lhs = p.parse_add()
+    while p.err.is_none() {
+        let .Some(op) = p.peek() else { break }
+        if op == "=" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" {
+            let _ = p.next()
+            let rhs = p.parse_add()
+            let cmp = match (misc_parse_i64(lhs), misc_parse_i64(rhs)) {
+                (.Some(a), .Some(b)) => {
+                    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+                }
+                _ => std.text.cmp(lhs, rhs)
+            }
+            let res = if op == "=" { cmp is Ordering.Equal }
+                else if op == "!=" { !(cmp is Ordering.Equal) }
+                else if op == "<" { cmp is Ordering.Less }
+                else if op == "<=" { (cmp is Ordering.Less) || (cmp is Ordering.Equal) }
+                else if op == ">" { cmp is Ordering.Greater }
+                else { (cmp is Ordering.Greater) || (cmp is Ordering.Equal) }
+            lhs = if res { "1" } else { "0" }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_add(mut p: ExprParser) -> str {
+    let lhs = p.parse_mul()
+    while p.err.is_none() {
+        let .Some(op) = p.peek() else { break }
+        if op == "+" || op == "-" {
+            let _ = p.next()
+            let rhs = p.parse_mul()
+            let .Some(a) = misc_parse_i64(lhs) else {
+                p.err = .Some("expr: non-integer argument\n")
+                return ""
+            }
+            let .Some(b) = misc_parse_i64(rhs) else {
+                p.err = .Some("expr: non-integer argument\n")
+                return ""
+            }
+            let v = if op == "+" { a + b } else { a - b }
+            lhs = std.text.show(v)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_mul(mut p: ExprParser) -> str {
+    let lhs = p.parse_match()
+    while p.err.is_none() {
+        let .Some(op) = p.peek() else { break }
+        if op == "*" || op == "/" || op == "%" {
+            let _ = p.next()
+            let rhs = p.parse_match()
+            let .Some(a) = misc_parse_i64(lhs) else {
+                p.err = .Some("expr: non-integer argument\n")
+                return ""
+            }
+            let .Some(b) = misc_parse_i64(rhs) else {
+                p.err = .Some("expr: non-integer argument\n")
+                return ""
+            }
+            if (op == "/" || op == "%") && b == 0 {
+                p.err = .Some("expr: division by zero\n")
+                return ""
+            }
+            let v = if op == "*" { a * b } else if op == "/" { a / b } else { a % b }
+            lhs = std.text.show(v)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_match(mut p: ExprParser) -> str {
+    let lhs = p.parse_primary()
+    while p.err.is_none() {
+        let .Some(op) = p.peek() else { break }
+        if op == ":" {
+            let _ = p.next()
+            let rhs = p.parse_primary()
+            lhs = misc_expr_regex_match(lhs, rhs)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn ExprParser.parse_primary(mut p: ExprParser) -> str {
+    let .Some(tok) = p.next() else {
+        p.err = .Some("expr: syntax error: missing argument\n")
+        return ""
+    }
+    if tok == "(" {
+        let val = p.parse_or()
+        let .Some(close) = p.next() else {
+            p.err = .Some("expr: syntax error: expecting ')'\n")
+            return ""
+        }
+        if close != ")" {
+            p.err = .Some("expr: syntax error: expecting ')' instead of '$close'\n")
+            return ""
+        }
+        return val
+    }
+    if tok == "+" {
+        let .Some(lit) = p.next() else {
+            p.err = .Some("expr: syntax error: missing argument after '+'\n")
+            return ""
+        }
+        return lit
+    }
+    if tok == "length" {
+        let s = p.parse_primary()
+        return std.text.show(std.text.char_count(s))
+    }
+    if tok == "substr" {
+        let s = p.parse_primary()
+        let pos_s = p.parse_primary()
+        let len_s = p.parse_primary()
+        if p.err.is_some() { return "" }
+        let .Some(pos) = misc_parse_i64(pos_s) else { return "" }
+        let .Some(len) = misc_parse_i64(len_s) else { return "" }
+        if pos < 1 || len <= 0 { return "" }
+        let start = (pos - 1).to_u64()
+        if start >= s.len() { return "" }
+        let end = start + len.to_u64()
+        return slice_str(s, start, if end > s.len() { s.len() } else { end })
+    }
+    if tok == "index" {
+        let s = p.parse_primary()
+        let chars = p.parse_primary()
+        if p.err.is_some() { return "" }
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            for j in 0..chars.len() {
+                if chars.byte(j) == c {
+                    return std.text.show(i + 1)
+                }
+            }
+        }
+        return "0"
+    }
+    if tok == "match" {
+        let s = p.parse_primary()
+        let pat = p.parse_primary()
+        if p.err.is_some() { return "" }
+        return misc_expr_regex_match(s, pat)
+    }
+    tok
+}
+
+// Anchored BRE regex matcher for `expr STR : PAT` supporting ., *, \+, \?, [...], \( ... \)
+priv enum BreAtom {
+    Lit { ch: u8 }
+    Any
+    Class { negate: bool, spec: str }
+    GroupStart
+    GroupEnd
+    AnchorEnd
+}
+
+priv struct BreTok {
+    atom: BreAtom
+    quant: u8 // 0=exact, '*'=0+, '+'=1+, '?'=0..1
+}
+
+priv fn misc_bre_tokenize(pat: str) -> (Vec<BreTok>, bool) {
+    let toks: Vec<BreTok> = []
+    let has_group = false
+    let n = pat.len()
+    let i: u64 = 0
+    if i < n && pat.byte(i) == '^' {
+        i += 1
+    }
+    while i < n {
+        let c = pat.byte(i)
+        if c == '\\' && i + 1 < n {
+            let nxt = pat.byte(i + 1)
+            if nxt == '(' {
+                has_group = true
+                toks.push(BreTok { atom: BreAtom.GroupStart, quant: 0 })
+                i += 2
+                continue
+            }
+            if nxt == ')' {
+                toks.push(BreTok { atom: BreAtom.GroupEnd, quant: 0 })
+                i += 2
+                continue
+            }
+            let atom = BreAtom.Lit { ch: nxt }
+            i += 2
+            let (q, ni) = misc_bre_read_quant(pat, i)
+            i = ni
+            toks.push(BreTok { atom, quant: q })
+            continue
+        }
+        if c == '$' && i + 1 == n {
+            toks.push(BreTok { atom: BreAtom.AnchorEnd, quant: 0 })
+            i += 1
+            continue
+        }
+        if c == '.' {
+            i += 1
+            let (q, ni) = misc_bre_read_quant(pat, i)
+            i = ni
+            toks.push(BreTok { atom: BreAtom.Any, quant: q })
+            continue
+        }
+        if c == '[' {
+            let j = i + 1
+            let neg = false
+            if j < n && pat.byte(j) == '^' { neg = true; j += 1 }
+            let start = j
+            if j < n && pat.byte(j) == ']' { j += 1 }
+            while j < n && pat.byte(j) != ']' { j += 1 }
+            if j < n && pat.byte(j) == ']' {
+                let spec = slice_str(pat, start, j)
+                i = j + 1
+                let (q, ni) = misc_bre_read_quant(pat, i)
+                i = ni
+                toks.push(BreTok { atom: BreAtom.Class { negate: neg, spec }, quant: q })
+                continue
+            }
+        }
+        let atom = BreAtom.Lit { ch: c }
+        i += 1
+        let (q, ni) = misc_bre_read_quant(pat, i)
+        i = ni
+        toks.push(BreTok { atom, quant: q })
+    }
+    (toks, has_group)
+}
+
+priv fn misc_bre_read_quant(pat: str, pos: u64) -> (u8, u64) {
+    if pos < pat.len() && pat.byte(pos) == '*' {
+        return ('*', pos + 1)
+    }
+    if pos + 1 < pat.len() && pat.byte(pos) == '\\' {
+        let nxt = pat.byte(pos + 1)
+        if nxt == '+' { return ('+', pos + 2) }
+        if nxt == '?' { return ('?', pos + 2) }
+    }
+    (0, pos)
+}
+
+priv fn misc_bre_atom_matches(atom: BreAtom, ch: u8) -> bool {
+    match atom {
+        BreAtom.Lit { ch: c } => ch == c
+        BreAtom.Any => true
+        BreAtom.Class { negate, spec } => {
+            let matched = false
+            let i: u64 = 0
+            let n = spec.len()
+            while i < n {
+                if i + 2 < n && spec.byte(i + 1) == '-' {
+                    if ch >= spec.byte(i) && ch <= spec.byte(i + 2) { matched = true }
+                    i += 3
+                } else {
+                    if ch == spec.byte(i) { matched = true }
+                    i += 1
+                }
+            }
+            if negate { !matched } else { matched }
+        }
+        BreAtom.GroupStart | BreAtom.GroupEnd | BreAtom.AnchorEnd => false
+    }
+}
+
+priv fn misc_bre_match(
+    toks: Vec<BreTok>,
+    ti: u64,
+    text: str,
+    si: u64,
+    g_start: Option<u64>,
+    g_end: Option<u64>
+) -> Option<(u64, Option<u64>, Option<u64>)> {
+    if ti >= toks.len() {
+        return .Some((si, g_start, g_end))
+    }
+    let tok = toks[ti]
+    match tok.atom {
+        BreAtom.GroupStart => {
+            let ns: Option<u64> = if g_start.is_none() { .Some(si) } else { g_start }
+            return misc_bre_match(toks, ti + 1, text, si, ns, g_end)
+        }
+        BreAtom.GroupEnd => {
+            let ne: Option<u64> = if g_end.is_none() { .Some(si) } else { g_end }
+            return misc_bre_match(toks, ti + 1, text, si, g_start, ne)
+        }
+        BreAtom.AnchorEnd => {
+            if si == text.len() {
+                return misc_bre_match(toks, ti + 1, text, si, g_start, g_end)
+            }
+            return .None
+        }
+        _ => {}
+    }
+    if tok.quant == '*' || tok.quant == '+' {
+        let min_rep: u64 = if tok.quant == '+' { 1 } else { 0 }
+        let max_k: u64 = 0
+        while si + max_k < text.len() && misc_bre_atom_matches(tok.atom, text.byte(si + max_k)) {
+            max_k += 1
+        }
+        if max_k < min_rep {
+            return .None
+        }
+        let k = max_k
+        while true {
+            if misc_bre_match(toks, ti + 1, text, si + k, g_start, g_end) is .Some(res) {
+                return .Some(res)
+            }
+            if k == min_rep { break }
+            k -= 1
+        }
+        return .None
+    }
+    if tok.quant == '?' {
+        if si < text.len() && misc_bre_atom_matches(tok.atom, text.byte(si)) {
+            if misc_bre_match(toks, ti + 1, text, si + 1, g_start, g_end) is .Some(res) {
+                return .Some(res)
+            }
+        }
+        return misc_bre_match(toks, ti + 1, text, si, g_start, g_end)
+    }
+    if si < text.len() && misc_bre_atom_matches(tok.atom, text.byte(si)) {
+        return misc_bre_match(toks, ti + 1, text, si + 1, g_start, g_end)
+    }
+    .None
+}
+
+priv fn misc_expr_regex_match(text: str, pat: str) -> str {
+    let (toks, has_group) = misc_bre_tokenize(pat)
+    match misc_bre_match(toks, 0, text, 0, .None, .None) {
+        .Some((end_pos, gs, ge)) => {
+            if has_group {
+                match (gs, ge) {
+                    (.Some(a), .Some(b)) => slice_str(text, a, b)
+                    _ => ""
+                }
+            } else {
+                std.text.show(end_pos)
+            }
+        }
+        .None => {
+            if has_group { "" } else { "0" }
+        }
+    }
+}
+
+priv fn misc_expr(args: Vec<str>) -> CmdResult {
+    if args.is_empty() {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "expr: missing operand\n" }
+    }
+    let toks: Vec<str> = []
+    let start: u64 = if args[0] == "--" { 1 } else { 0 }
+    for i in start..args.len() {
+        toks.push(args[i].clone())
+    }
+    if toks.is_empty() {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "expr: missing operand\n" }
+    }
+    let parser = ExprParser { tokens: toks, pos: 0, err: .None }
+    let val = parser.parse_or()
+    if parser.err is .Some(msg) {
+        return CmdResult { exit_code: 2, stdout: "", stderr: msg }
+    }
+    if parser.pos < parser.tokens.len() {
+        let extra = parser.tokens[parser.pos]
+        return CmdResult { exit_code: 2, stdout: "", stderr: "expr: syntax error: unexpected argument '$extra'\n" }
+    }
+    let code: i32 = if misc_expr_is_truthy(val) { 0 } else { 1 }
+    CmdResult { exit_code: code, stdout: "$val\n", stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 6. base64
+// ---------------------------------------------------------------------------
+
+priv fn misc_base64(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let decode = false
+    let ignore_garbage = false
+    let wrap: u64 = 76
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--decode" { decode = true; i += 1; continue }
+            if a == "--ignore-garbage" { ignore_garbage = true; i += 1; continue }
+            if a == "--wrap" && i + 1 < args.len() {
+                let .Some(w) = misc_parse_u64(args[i + 1]) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid wrap size: '${args[i + 1]}'\n" }
+                }
+                wrap = w
+                i += 2
+                continue
+            }
+            if a.starts_with("--wrap=") {
+                let val = slice_str(a, 7, a.len())
+                let .Some(w) = misc_parse_u64(val) else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid wrap size: '$val'\n" }
+                }
+                wrap = w
+                i += 1
+                continue
+            }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'd' || c == 'D' { decode = true; j += 1 }
+                else if c == 'i' { ignore_garbage = true; j += 1 }
+                else if c == 'w' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "base64: option requires an argument -- 'w'\n" }
+                    }
+                    let .Some(w) = misc_parse_u64(val) else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid wrap size: '$val'\n" }
+                    }
+                    wrap = w
+                    j = a.len()
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.len() > 1 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "base64: extra operand '${files[1]}'\n" }
+    }
+    let data = if files.is_empty() {
+        stdin.clone()
+    } else {
+        match misc_read_input_file(st, "base64", files[0], stdin) {
+            .Ok(d) => d
+            .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+        }
+    }
+
+    if decode {
+        let cleaned = std.bytes.Bytes.new()
+        for k in 0..data.len() {
+            let c = data.byte(k)
+            if c == '\n' || c == '\r' { continue }
+            let is_b64 = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+            if is_b64 {
+                cleaned.push_byte(c)
+            } else if !ignore_garbage {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid input\n" }
+            }
+        }
+        let decoded = try {
+            std.enc.base64_decode_vec(cleaned.view_of(), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "base64: invalid input\n" }
+            }
+        }
+        let text = std.text.from_utf8_lossy(decoded.view_of())
+        return CmdResult { exit_code: 0, stdout: text, stderr: "" }
+    }
+
+    let raw_bytes = std.bytes.of_str(data)
+    let encoded = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
+    if encoded.is_empty() {
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    if wrap == 0 {
+        return CmdResult { exit_code: 0, stdout: encoded, stderr: "" }
+    }
+    let out = ""
+    let pos: u64 = 0
+    while pos < encoded.len() {
+        let end = if pos + wrap < encoded.len() { pos + wrap } else { encoded.len() }
+        out.push(slice_str(encoded, pos, end))
+        out.push("\n")
+        pos = end
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 7. mktemp (100% deterministic for Native === Wasm!)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn misc_det_next(state: u64) -> u64 {
+    let x = state ^ (state >> 12)
+    let y = x ^ (x << 25)
+    let z = y ^ (y >> 27)
+    z * 2685821657736338717
+}
+
+@overflow(wrap)
+priv fn misc_str_seed(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211
+    }
+    h
+}
+
+priv fn misc_mktemp(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let make_dir = false
+    let dry_run = false
+    let quiet = false
+    let tmpdir_opt: Option<str> = .None
+    let suffix = ""
+    let template_opt: Option<str> = .None
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--directory" { make_dir = true; i += 1; continue }
+            if a == "--dry-run" { dry_run = true; i += 1; continue }
+            if a == "--quiet" { quiet = true; i += 1; continue }
+            if a.starts_with("--suffix=") { suffix = slice_str(a, 9, a.len()); i += 1; continue }
+            if a.starts_with("--tmpdir=") { tmpdir_opt = .Some(slice_str(a, 9, a.len())); i += 1; continue }
+            if a == "--tmpdir" {
+                tmpdir_opt = .Some(st.vars.lookup("TMPDIR") ?? "/tmp")
+                i += 1
+                continue
+            }
+            if a == "-p" && i + 1 < args.len() {
+                tmpdir_opt = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("-p") && a.len() > 2 {
+                tmpdir_opt = .Some(slice_str(a, 2, a.len()))
+                i += 1
+                continue
+            }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'd' { make_dir = true }
+                else if c == 'u' { dry_run = true }
+                else if c == 'q' { quiet = true }
+                else if c == 't' { tmpdir_opt = .Some(st.vars.lookup("TMPDIR") ?? "/tmp") }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "mktemp: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        template_opt = .Some(a.clone())
+        i += 1
+    }
+
+    let use_default = template_opt.is_none()
+    let raw_tpl = match template_opt {
+        .Some(t) => t
+        .None => "tmp.XXXXXXXXXX"
+    }
+    let dir_prefix: Option<str> = match tmpdir_opt {
+        .Some(d) => .Some(d.clone())
+        .None => if use_default { .Some(st.vars.lookup("TMPDIR") ?? "/tmp") } else { .None }
+    }
+    let full_tpl = match dir_prefix {
+        .Some(d) => if d.ends_with("/") { "${d}${raw_tpl}${suffix}" } else { "${d}/${raw_tpl}${suffix}" }
+        .None => "${raw_tpl}${suffix}"
+    }
+
+    // Find trailing run of X's (before suffix)
+    let tpl_body_end = full_tpl.len() - suffix.len()
+    let x_end = tpl_body_end
+    let x_start = x_end
+    while x_start > 0 && full_tpl.byte(x_start - 1) == 'X' {
+        x_start -= 1
+    }
+    let x_count = x_end - x_start
+    if x_count < 3 {
+        let msg = if quiet { "" } else { "mktemp: too few X's in template '$raw_tpl'\n" }
+        return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+    }
+
+    // Ensure default /tmp exists in VFS
+    if use_default && tmpdir_opt.is_none() {
+        let def_dir = st.vfs.resolve(st.cwd, st.vars.lookup("TMPDIR") ?? "/tmp")
+        if !st.vfs.exists(def_dir) {
+            let ensured = try {
+                st.vfs.mkdir(def_dir, true)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+            }
+            if !ensured {
+                let msg = if quiet { "" } else { "mktemp: failed to create directory '$def_dir'\n" }
+                return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            }
+        }
+    }
+
+    let alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let prefix = slice_str(full_tpl, 0, x_start)
+    let tail = slice_str(full_tpl, x_end, full_tpl.len())
+
+    // Deterministic seed from VFS counts + steps + template
+    let seed = (st.steps + 1) ^ (st.vfs.files.len() * 1315423911) ^ (st.vfs.dirs.len() * 2654435761) ^ misc_str_seed(full_tpl)
+    if seed == 0 { seed = 88172645463325252 }
+
+    let attempt: u64 = 0
+    while attempt < 1000 {
+        let rand_part = std.bytes.Bytes.with_capacity(x_count)
+        for _ in 0..x_count {
+            seed = misc_det_next(seed)
+            let ch = alphabet.byte(seed % alphabet.len())
+            rand_part.push_byte(ch)
+        }
+        let candidate = "${prefix}${rand_part.to_str() ?? ""}${tail}"
+        let abs = st.vfs.resolve(st.cwd, candidate)
+        if !st.vfs.exists(abs) {
+            if !dry_run {
+                if make_dir {
+                    let ok = try {
+                        st.vfs.mkdir(abs, false)?
+                        true
+                    } catch {
+                        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+                    }
+                    if !ok {
+                        let msg = if quiet { "" } else { "mktemp: failed to create directory via template '$full_tpl': No such file or directory\n" }
+                        return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+                    }
+                } else {
+                    let ok = try {
+                        st.vfs.write_file(abs, "")?
+                        true
+                    } catch {
+                        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+                    }
+                    if !ok {
+                        let msg = if quiet { "" } else { "mktemp: failed to create file via template '$full_tpl': No such file or directory\n" }
+                        return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+                    }
+                }
+            }
+            return CmdResult { exit_code: 0, stdout: "$candidate\n", stderr: "" }
+        }
+        attempt += 1
+    }
+    let msg = if quiet { "" } else { "mktemp: too many templates failed\n" }
+    CmdResult { exit_code: 1, stdout: "", stderr: msg }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Upgraded env & printenv
+// ---------------------------------------------------------------------------
+
+priv fn misc_env(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let ignore_env = false
+    let nul_sep = false
+    let unsets: Vec<str> = []
+    let assigns: Vec<(str, str)> = []
+    let cmd_start: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-" || a == "-i" || a == "--ignore-environment" {
+            ignore_env = true
+            i += 1
+            continue
+        }
+        if a == "-0" || a == "--null" {
+            nul_sep = true
+            i += 1
+            continue
+        }
+        if (a == "-u" || a == "--unset") && i + 1 < args.len() {
+            unsets.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--unset=") {
+            unsets.push(slice_str(a, 8, a.len()))
+            i += 1
+            continue
+        }
+        if a == "--" {
+            i += 1
+            if i < args.len() { cmd_start = .Some(i) }
+            break
+        }
+        if parse_assignment(a) is .Some((k, v)) {
+            assigns.push((k, v))
+            i += 1
+            continue
+        }
+        cmd_start = .Some(i)
+        break
+    }
+
+    // Build effective exported map
+    let eff = Map.new<str, str>()
+    if !ignore_env {
+        for k in st.exported.items_view() {
+            if st.vars.lookup(k) is .Some(v) {
+                eff.insert(k.clone(), v)
+            }
+        }
+    }
+    for u in unsets {
+        let _ = eff.remove(u)
+    }
+    for (k, v) in assigns {
+        eff.insert(k.clone(), v.clone())
+    }
+
+    if cmd_start is .Some(cs) {
+        let saved_vars = st.vars.clone()
+        let saved_exp = st.exported.clone()
+        if ignore_env {
+            st.vars = Map.new<str, str>()
+            st.exported = Set.new<str>()
+        }
+        for u in unsets {
+            let _ = st.vars.remove(u)
+            let _ = st.exported.remove(u)
+        }
+        for (k, v) in assigns {
+            st.vars.insert(k.clone(), v.clone())
+            let _ = st.exported.insert(k.clone())
+        }
+        let cname = args[cs].clone()
+        let cargs: Vec<str> = []
+        for j in (cs + 1)..args.len() {
+            cargs.push(args[j].clone())
+        }
+        let res = dispatch_builtin(mut st, cname, cargs, stdin)
+        st.vars = saved_vars
+        st.exported = saved_exp
+        return res
+    }
+
+    let keys: Vec<str> = []
+    for k in eff.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let sep = if nul_sep {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let out = ""
+    for k in keys {
+        if eff.lookup(k) is .Some(v) {
+            out.push("$k=$v")
+            out.push(sep)
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn misc_printenv(st: ShellState, args: Vec<str>) -> CmdResult {
+    let nul_sep = false
+    let vars: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" { end_opts = true; continue }
+        if !end_opts && (a == "-0" || a == "--null") { nul_sep = true; continue }
+        vars.push(a.clone())
+    }
+    let sep = if nul_sep {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let out = ""
+    if vars.is_empty() {
+        let keys: Vec<str> = []
+        for k in st.exported.items_view() {
+            if st.vars.contains(k) { keys.push(k.clone()) }
+        }
+        keys.sort()
+        for k in keys {
+            if st.vars.lookup(k) is .Some(v) {
+                out.push("$k=$v")
+                out.push(sep)
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+    let code: i32 = 0
+    for name in vars {
+        if st.exported.contains(name) {
+            if st.vars.lookup(name) is .Some(v) {
+                out.push(v)
+                out.push(sep)
+                continue
+            }
+        }
+        code = 1
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 9. yes, sleep, which, uname, tac
+// ---------------------------------------------------------------------------
+
+priv fn misc_yes(args: Vec<str>) -> CmdResult {
+    let line = if args.is_empty() {
+        "y\n"
+    } else {
+        "${std.text.join(args, " ")}\n"
+    }
+    // Safely bounded for synchronous in-memory pipelines (1000 lines, deterministic)
+    let out = std.text.with_capacity(line.len() * 1000)
+    for _ in 0..1000 {
+        out.push(line)
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn misc_sleep(args: Vec<str>) -> CmdResult {
+    if args.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "sleep: missing operand\n" }
+    }
+    for a in args {
+        if a == "inf" || a == "infinity" { continue }
+        let end = a.len()
+        if end == 0 {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "sleep: invalid time interval '$a'\n" }
+        }
+        let last = a.byte(end - 1)
+        if last == 's' || last == 'm' || last == 'h' || last == 'd' {
+            end -= 1
+        }
+        let num_s = slice_str(a, 0, end)
+        let .Some(val) = misc_parse_f64(num_s) else {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "sleep: invalid time interval '$a'\n" }
+        }
+        if val < 0.0 {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "sleep: invalid time interval '$a'\n" }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: "", stderr: "" }
+}
+
+priv fn misc_is_known_cmd(name: str) -> bool {
+    match name {
+        "echo" | "printf" | "cat" | "pwd" | "cd" | "ls" | "mkdir" | "touch" | "rm" | "cp" | "mv"
+        | "head" | "tail" | "wc" | "true" | ":" | "false" | "export" | "unset" | "env" | "test"
+        | "[" | "exit" | "find" | "basename" | "dirname" | "realpath" | "readlink" | "stat" | "du"
+        | "rmdir" | "tree" | "chmod" | "xargs" | "tee" | "seq" | "expr" | "base64" | "mktemp"
+        | "printenv" | "yes" | "sleep" | "which" | "whoami" | "uname" | "tac" | "od" | "xxd"
+        | "sha256sum" | "cksum" | "grep" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "sort"
+        | "uniq" | "cut" | "tr" | "rev" | "paste" | "diff" | "comm" | "join" | "nl" | "fold"
+        | "fmt" | "expand" | "unexpand" | "column" | "strings" => true
+        _ => false
+    }
+}
+
+priv fn misc_which(args: Vec<str>) -> CmdResult {
+    let silent = false
+    let names: Vec<str> = []
+    for a in args {
+        if a == "-a" { continue }
+        if a == "-s" { silent = true; continue }
+        names.push(a.clone())
+    }
+    if names.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "" }
+    }
+    let out = ""
+    let code: i32 = 0
+    for n in names {
+        if misc_is_known_cmd(n) {
+            if !silent {
+                out.push("/usr/bin/$n\n")
+            }
+        } else {
+            code = 1
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: "" }
+}
+
+priv fn misc_uname(args: Vec<str>) -> CmdResult {
+    let want_s = false
+    let want_n = false
+    let want_r = false
+    let want_v = false
+    let want_m = false
+    let want_p = false
+    let want_i = false
+    let want_o = false
+    for a in args {
+        if a == "--all" {
+            want_s = true; want_n = true; want_r = true; want_v = true; want_m = true; want_o = true
+            continue
+        }
+        if a == "--kernel-name" { want_s = true; continue }
+        if a == "--nodename" { want_n = true; continue }
+        if a == "--kernel-release" { want_r = true; continue }
+        if a == "--kernel-version" { want_v = true; continue }
+        if a == "--machine" { want_m = true; continue }
+        if a == "--processor" { want_p = true; continue }
+        if a == "--hardware-platform" { want_i = true; continue }
+        if a == "--operating-system" { want_o = true; continue }
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'a' { want_s = true; want_n = true; want_r = true; want_v = true; want_m = true; want_o = true }
+                else if c == 's' { want_s = true }
+                else if c == 'n' { want_n = true }
+                else if c == 'r' { want_r = true }
+                else if c == 'v' { want_v = true }
+                else if c == 'm' { want_m = true }
+                else if c == 'p' { want_p = true }
+                else if c == 'i' { want_i = true }
+                else if c == 'o' { want_o = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "uname: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        return CmdResult { exit_code: 1, stdout: "", stderr: "uname: extra operand '$a'\n" }
+    }
+    if !want_s && !want_n && !want_r && !want_v && !want_m && !want_p && !want_i && !want_o {
+        want_s = true
+    }
+    let parts: Vec<str> = []
+    if want_s { parts.push("Linux") }
+    if want_n { parts.push("sandbox") }
+    if want_r { parts.push("6.1.0-bloodkit") }
+    if want_v { parts.push("#1 SMP bloodkit") }
+    if want_m { parts.push("x86_64") }
+    if want_p { parts.push("unknown") }
+    if want_i { parts.push("unknown") }
+    if want_o { parts.push("GNU/Linux") }
+    CmdResult { exit_code: 0, stdout: "${std.text.join(parts, " ")}\n", stderr: "" }
+}
+
+priv fn misc_tac(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let sep = "\n"
+    let before = false
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && (a == "-b" || a == "--before") { before = true; i += 1; continue }
+        if !end_opts && (a == "-s" || a == "--separator") && i + 1 < args.len() {
+            sep = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("--separator=") {
+            sep = slice_str(a, 12, a.len())
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() {
+        files.push("-")
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        let data = match misc_read_input_file(st, "tac", f, stdin) {
+            .Ok(d) => d
+            .Err(msg) => { err.push(msg); code = 1; continue }
+        }
+        if data.is_empty() { continue }
+        if sep.is_empty() {
+            out.push(data)
+            continue
+        }
+        let records: Vec<str> = []
+        let start: u64 = 0
+        let pos: u64 = 0
+        while pos < data.len() {
+            let found: Option<u64> = try {
+                .Some(data.find_from(sep, pos)?)
+            } catch {
+                NotFound {} => .None
+            }
+            match found {
+                .Some(idx) => {
+                    if before {
+                        if idx > start {
+                            records.push(slice_str(data, start, idx))
+                        }
+                        start = idx
+                        pos = idx + sep.len()
+                    } else {
+                        let rec_end = idx + sep.len()
+                        records.push(slice_str(data, start, rec_end))
+                        start = rec_end
+                        pos = rec_end
+                    }
+                }
+                .None => {
+                    records.push(slice_str(data, start, data.len()))
+                    break
+                }
+            }
+        }
+        let k = records.len()
+        while k > 0 {
+            k -= 1
+            out.push(records[k])
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 10. od & xxd
+// ---------------------------------------------------------------------------
+
+priv fn misc_od(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let addr_radix: u8 = 'o'
+    let fmt_type = "o2"
+    let skip: u64 = 0
+    let limit: Option<u64> = .None
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a == "-A" && i + 1 < args.len() {
+            let r = args[i + 1]
+            if !r.is_empty() { addr_radix = r.byte(0) }
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("-A") && a.len() == 3 {
+            addr_radix = a.byte(2)
+            i += 1
+            continue
+        }
+        if !end_opts && a == "-t" && i + 1 < args.len() {
+            fmt_type = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("-t") && a.len() > 2 {
+            fmt_type = slice_str(a, 2, a.len())
+            i += 1
+            continue
+        }
+        if !end_opts && a == "-j" && i + 1 < args.len() {
+            skip = misc_parse_u64(args[i + 1]) ?? 0
+            i += 2
+            continue
+        }
+        if !end_opts && a == "-N" && i + 1 < args.len() {
+            limit = misc_parse_u64(args[i + 1])
+            i += 2
+            continue
+        }
+        if !end_opts && a == "-x" { fmt_type = "x2"; i += 1; continue }
+        if !end_opts && a == "-c" { fmt_type = "c"; i += 1; continue }
+        if !end_opts && a == "-b" { fmt_type = "o1"; i += 1; continue }
+        if !end_opts && a == "-d" { fmt_type = "u2"; i += 1; continue }
+        if !end_opts && a == "-v" { i += 1; continue }
+        files.push(a.clone())
+        i += 1
+    }
+    let data = ""
+    let err = ""
+    let code: i32 = 0
+    if files.is_empty() {
+        data = stdin.clone()
+    } else {
+        for f in files {
+            match misc_read_input_file(st, "od", f, stdin) {
+                .Ok(d) => data.push(d)
+                .Err(msg) => { err.push(msg); code = 1 }
+            }
+        }
+    }
+    let start = if skip < data.len() { skip } else { data.len() }
+    let end = match limit {
+        .Some(l) => if start + l < data.len() { start + l } else { data.len() }
+        .None => data.len()
+    }
+    let slice = slice_str(data, start, end)
+    let out = ""
+    let offset: u64 = 0
+    while offset < slice.len() {
+        misc_od_push_addr(mut out, start + offset, addr_radix)
+        let row_end = if offset + 16 < slice.len() { offset + 16 } else { slice.len() }
+        if fmt_type == "x1" {
+            for k in offset..row_end {
+                out.push(" ")
+                out.push(std.text.fmt_hex_u64(slice.byte(k).to_u64(), 2))
+            }
+        } else if fmt_type == "o1" {
+            for k in offset..row_end {
+                out.push(" ")
+                misc_push_octal_u64(mut out, slice.byte(k).to_u64(), 3)
+            }
+        } else if fmt_type == "u1" || fmt_type == "d1" {
+            for k in offset..row_end {
+                let s = std.text.show(slice.byte(k).to_u64())
+                out.push(" ")
+                if s.len() < 3 { for _ in 0..(3 - s.len()) { out.push(" ") } }
+                out.push(s)
+            }
+        } else if fmt_type == "c" {
+            for k in offset..row_end {
+                let b = slice.byte(k)
+                out.push(" ")
+                if b == '\n' { out.push(" \\n") }
+                else if b == '\t' { out.push(" \\t") }
+                else if b == '\r' { out.push(" \\r") }
+                else if b == 0 { out.push(" \\0") }
+                else if b >= 32 && b < 127 {
+                    out.push("  ")
+                    out.push(slice_str(slice, k, k + 1))
+                } else {
+                    misc_push_octal_u64(mut out, b.to_u64(), 3)
+                }
+            }
+        } else if fmt_type == "x2" {
+            let k = offset
+            while k < row_end {
+                let lo = slice.byte(k).to_u64()
+                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let word = lo + hi * 256
+                out.push(" ")
+                out.push(std.text.fmt_hex_u64(word, 4))
+                k += 2
+            }
+        } else if fmt_type == "u2" {
+            let k = offset
+            while k < row_end {
+                let lo = slice.byte(k).to_u64()
+                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let word = lo + hi * 256
+                let s = std.text.show(word)
+                out.push(" ")
+                if s.len() < 5 { for _ in 0..(5 - s.len()) { out.push(" ") } }
+                out.push(s)
+                k += 2
+            }
+        } else if fmt_type == "x4" {
+            let k = offset
+            while k < row_end {
+                let b0 = slice.byte(k).to_u64()
+                let b1: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let b2: u64 = if k + 2 < row_end { slice.byte(k + 2).to_u64() } else { 0 }
+                let b3: u64 = if k + 3 < row_end { slice.byte(k + 3).to_u64() } else { 0 }
+                let word = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+                out.push(" ")
+                out.push(std.text.fmt_hex_u64(word, 8))
+                k += 4
+            }
+        } else {
+            // Default o2 (2-byte octal words)
+            let k = offset
+            while k < row_end {
+                let lo = slice.byte(k).to_u64()
+                let hi: u64 = if k + 1 < row_end { slice.byte(k + 1).to_u64() } else { 0 }
+                let word = lo + hi * 256
+                out.push(" ")
+                misc_push_octal_u64(mut out, word, 6)
+                k += 2
+            }
+        }
+        out.push("\n")
+        offset = row_end
+    }
+    if addr_radix != 'n' {
+        misc_od_push_addr(mut out, start + slice.len(), addr_radix)
+        out.push("\n")
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn misc_od_push_addr(mut out: str, offset: u64, radix: u8) {
+    if radix == 'n' { return }
+    if radix == 'x' {
+        out.push(std.text.fmt_hex_u64(offset, 6))
+    } else if radix == 'd' {
+        let s = std.text.show(offset)
+        if s.len() < 7 { for _ in 0..(7 - s.len()) { out.push("0") } }
+        out.push(s)
+    } else {
+        misc_push_octal_u64(mut out, offset, 7)
+    }
+}
+
+priv fn misc_xxd(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let plain = false
+    let revert = false
+    let upper = false
+    let cols: Option<u64> = .None
+    let group: u64 = 2
+    let limit: Option<u64> = .None
+    let seek: u64 = 0
+    let files: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-p" || a == "-ps" || a == "-postscript" || a == "-plain" { plain = true; i += 1; continue }
+        if a == "-r" || a == "-revert" { revert = true; i += 1; continue }
+        if a == "-u" { upper = true; i += 1; continue }
+        if a == "-c" && i + 1 < args.len() { cols = misc_parse_u64(args[i + 1]); i += 2; continue }
+        if a == "-g" && i + 1 < args.len() { group = misc_parse_u64(args[i + 1]) ?? 2; i += 2; continue }
+        if a == "-l" && i + 1 < args.len() { limit = misc_parse_u64(args[i + 1]); i += 2; continue }
+        if a == "-s" && i + 1 < args.len() { seek = misc_parse_u64(args[i + 1]) ?? 0; i += 2; continue }
+        files.push(a.clone())
+        i += 1
+    }
+    let data = if files.is_empty() {
+        stdin.clone()
+    } else {
+        match misc_read_input_file(st, "xxd", files[0], stdin) {
+            .Ok(d) => d
+            .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+        }
+    }
+    if revert {
+        let out_b = std.bytes.Bytes.new()
+        let hi: Option<u8> = .None
+        for k in 0..data.len() {
+            if misc_hex_val(data.byte(k)) is .Some(v) {
+                match hi {
+                    .Some(h) => {
+                        out_b.push_byte(h * 16 + v)
+                        hi = .None
+                    }
+                    .None => hi = .Some(v)
+                }
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: std.text.from_utf8_lossy(out_b.view_of()), stderr: "" }
+    }
+    let start = if seek < data.len() { seek } else { data.len() }
+    let end = match limit {
+        .Some(l) => if start + l < data.len() { start + l } else { data.len() }
+        .None => data.len()
+    }
+    let slice = slice_str(data, start, end)
+    let out = ""
+    if plain {
+        let c = cols ?? 30
+        let pos: u64 = 0
+        while pos < slice.len() {
+            let row_end = if c == 0 { slice.len() } else if pos + c < slice.len() { pos + c } else { slice.len() }
+            for k in pos..row_end {
+                let hx = if upper { std.text.fmt_hex_u64_upper(slice.byte(k).to_u64(), 2) } else { std.text.fmt_hex_u64(slice.byte(k).to_u64(), 2) }
+                out.push(hx)
+            }
+            out.push("\n")
+            pos = row_end
+        }
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+    let c = cols ?? 16
+    let row_cols = if c == 0 { 16 } else { c }
+    let pos: u64 = 0
+    while pos < slice.len() {
+        out.push(std.text.fmt_hex_u64(start + pos, 8))
+        out.push(": ")
+        let row_end = if pos + row_cols < slice.len() { pos + row_cols } else { slice.len() }
+        for j in 0..row_cols {
+            if pos + j < row_end {
+                let hx = if upper { std.text.fmt_hex_u64_upper(slice.byte(pos + j).to_u64(), 2) } else { std.text.fmt_hex_u64(slice.byte(pos + j).to_u64(), 2) }
+                out.push(hx)
+            } else {
+                out.push("  ")
+            }
+            if group > 0 && ((j + 1) % group == 0) {
+                out.push(" ")
+            }
+        }
+        out.push(" ")
+        for k in pos..row_end {
+            let b = slice.byte(k)
+            if b >= 32 && b < 127 {
+                out.push(slice_str(slice, k, k + 1))
+            } else {
+                out.push(".")
+            }
+        }
+        out.push("\n")
+        pos = row_end
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 11. sha256sum & cksum (pure Blood, caps: [])
+// ---------------------------------------------------------------------------
+
+priv fn misc_sha256_hex(data: str) -> str {
+    let raw = std.bytes.of_str(data)
+    let digest = std.crypto.sha256(raw.view_of())
+    let out = ""
+    for i in 0..32 {
+        out.push(std.text.fmt_hex_u64(digest[i].to_u64(), 2))
+    }
+    out
+}
+
+priv fn misc_sha256sum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let check_mode = false
+    let binary_mode = false
+    let quiet = false
+    let status_only = false
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" { end_opts = true; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--check" { check_mode = true; continue }
+            if a == "--binary" { binary_mode = true; continue }
+            if a == "--text" { binary_mode = false; continue }
+            if a == "--quiet" { quiet = true; continue }
+            if a == "--status" { status_only = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'c' { check_mode = true }
+                else if c == 'b' { binary_mode = true }
+                else if c == 't' { binary_mode = false }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "sha256sum: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        files.push(a.clone())
+    }
+    if files.is_empty() {
+        files.push("-")
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    if check_mode {
+        let failed: u64 = 0
+        for f in files {
+            let list_data = match misc_read_input_file(st, "sha256sum", f, stdin) {
+                .Ok(d) => d
+                .Err(msg) => { err.push(msg); code = 1; continue }
+            }
+            let lines = list_data.lines()
+            for ln in lines {
+                if ln.trim().is_empty() { continue }
+                if ln.len() < 67 { continue }
+                let expected = slice_str(ln, 0, 64)
+                let target = slice_str(ln, 66, ln.len())
+                match misc_read_input_file(st, "sha256sum", target, "") {
+                    .Ok(fdata) => {
+                        let actual = misc_sha256_hex(fdata)
+                        if actual == expected {
+                            if !quiet && !status_only { out.push("$target: OK\n") }
+                        } else {
+                            if !status_only { out.push("$target: FAILED\n") }
+                            failed += 1
+                            code = 1
+                        }
+                    }
+                    .Err(msg) => {
+                        if !status_only {
+                            err.push(msg)
+                            out.push("$target: FAILED open or read\n")
+                        }
+                        failed += 1
+                        code = 1
+                    }
+                }
+            }
+        }
+        if failed > 0 && !status_only {
+            let w = if failed == 1 { "1 computed checksum did NOT match" } else { "$failed computed checksums did NOT match" }
+            err.push("sha256sum: WARNING: $w\n")
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: err }
+    }
+
+    let mode_ch = if binary_mode { "*" } else { " " }
+    for f in files {
+        match misc_read_input_file(st, "sha256sum", f, stdin) {
+            .Ok(data) => {
+                let hex = misc_sha256_hex(data)
+                out.push("$hex $mode_ch$f\n")
+            }
+            .Err(msg) => {
+                err.push(msg)
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+@overflow(wrap)
+priv fn misc_posix_crc32(data: str) -> u32 {
+    let crc: u32 = 0
+    for i in 0..data.len() {
+        let b = data.byte(i).to_u32()
+        crc = crc ^ (b << 24)
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    let len = data.len()
+    while len > 0 {
+        let b = (len & 0xff).to_u32()
+        crc = crc ^ (b << 24)
+        for _ in 0..8 {
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc = crc << 1
+            }
+        }
+        len = len >> 8
+    }
+    crc ^ 0xffff_ffff
+}
+
+priv fn misc_cksum(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" { end_opts = true; continue }
+        files.push(a.clone())
+    }
+    if files.is_empty() {
+        let crc = misc_posix_crc32(stdin)
+        return CmdResult { exit_code: 0, stdout: "$crc ${stdin.len()}\n", stderr: "" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        match misc_read_input_file(st, "cksum", f, stdin) {
+            .Ok(data) => {
+                let crc = misc_posix_crc32(data)
+                out.push("$crc ${data.len()} $f\n")
+            }
+            .Err(msg) => {
+                err.push(msg)
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Upgraded test / [ (full precedence parser)
+// ---------------------------------------------------------------------------
+
+priv struct TestParser {
+    tokens: Vec<str>
+    pos: u64
+    err: Option<str>
+}
+
+priv fn TestParser.remaining(p: TestParser) -> u64 {
+    if p.pos <= p.tokens.len() { p.tokens.len() - p.pos } else { 0 }
+}
+
+priv fn TestParser.peek_at(p: TestParser, offset: u64) -> Option<str> {
+    p.tokens.get_cloned(p.pos + offset)
+}
+
+priv fn TestParser.next(mut p: TestParser) -> Option<str> {
+    let tok = p.tokens.get_cloned(p.pos)
+    if tok.is_some() { p.pos += 1 }
+    tok
+}
+
+priv fn misc_test_is_binary_op(op: str) -> bool {
+    op == "=" || op == "==" || op == "!=" || op == "<" || op == ">"
+        || op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" || op == "-ge"
+        || op == "-ef" || op == "-nt" || op == "-ot"
+}
+
+priv fn misc_test_is_unary_op(op: str) -> bool {
+    op == "-e" || op == "-f" || op == "-d" || op == "-s" || op == "-r" || op == "-w" || op == "-x"
+        || op == "-z" || op == "-n" || op == "-L" || op == "-h" || op == "-b" || op == "-c"
+        || op == "-p" || op == "-S" || op == "-u" || op == "-g" || op == "-k" || op == "-O"
+        || op == "-G" || op == "-t" || op == "-a"
+}
+
+priv fn misc_test_eval_unary(st: ShellState, op: str, val: str) -> bool {
+    if op == "-z" { return val.is_empty() }
+    if op == "-n" { return !val.is_empty() }
+    let abs = st.vfs.resolve(st.cwd, val)
+    if op == "-e" || op == "-a" { return st.vfs.exists(abs) }
+    if op == "-f" { return st.vfs.is_file(abs) }
+    if op == "-d" { return st.vfs.is_dir(abs) }
+    if op == "-s" {
+        if st.vfs.is_dir(abs) { return true }
+        if st.vfs.files.lookup(abs) is .Some(c) { return !c.is_empty() }
+        return false
+    }
+    if op == "-r" || op == "-w" || op == "-x" || op == "-O" || op == "-G" {
+        return st.vfs.exists(abs)
+    }
+    false
+}
+
+priv fn misc_test_eval_binary(st: ShellState, lhs: str, op: str, rhs: str, mut err: Option<str>) -> bool {
+    if op == "=" || op == "==" { return lhs == rhs }
+    if op == "!=" { return lhs != rhs }
+    if op == "<" { return std.text.cmp(lhs, rhs) is Ordering.Less }
+    if op == ">" { return std.text.cmp(lhs, rhs) is Ordering.Greater }
+    if op == "-ef" {
+        let a = st.vfs.resolve(st.cwd, lhs)
+        let b = st.vfs.resolve(st.cwd, rhs)
+        return st.vfs.exists(a) && a == b
+    }
+    if op == "-nt" || op == "-ot" {
+        return false
+    }
+    let .Some(a) = misc_parse_i64(lhs.trim()) else {
+        err = .Some("test: integer expression expected: '$lhs'\n")
+        return false
+    }
+    let .Some(b) = misc_parse_i64(rhs.trim()) else {
+        err = .Some("test: integer expression expected: '$rhs'\n")
+        return false
+    }
+    if op == "-eq" { return a == b }
+    if op == "-ne" { return a != b }
+    if op == "-lt" { return a < b }
+    if op == "-le" { return a <= b }
+    if op == "-gt" { return a > b }
+    if op == "-ge" { return a >= b }
+    false
+}
+
+priv fn TestParser.parse_or(mut p: TestParser, st: ShellState) -> bool {
+    let lhs = p.parse_and(st)
+    while p.err.is_none() {
+        if p.peek_at(0) is .Some(tok) {
+            if tok == "-o" {
+                let _ = p.next()
+                let rhs = p.parse_and(st)
+                lhs = lhs || rhs
+                continue
+            }
+        }
+        break
+    }
+    lhs
+}
+
+priv fn TestParser.parse_and(mut p: TestParser, st: ShellState) -> bool {
+    let lhs = p.parse_not(st)
+    while p.err.is_none() {
+        if p.peek_at(0) is .Some(tok) {
+            if tok == "-a" {
+                let _ = p.next()
+                let rhs = p.parse_not(st)
+                lhs = lhs && rhs
+                continue
+            }
+        }
+        break
+    }
+    lhs
+}
+
+priv fn TestParser.parse_not(mut p: TestParser, st: ShellState) -> bool {
+    if p.peek_at(0) is .Some(tok) {
+        if tok == "!" && p.remaining() > 1 {
+            // Check if "! OP rhs" where OP is binary (e.g. [ "!" = "!" ])
+            let is_bin = match p.peek_at(1) {
+                .Some(op) => p.remaining() >= 3 && misc_test_is_binary_op(op)
+                .None => false
+            }
+            if !is_bin {
+                let _ = p.next()
+                return !p.parse_not(st)
+            }
+        }
+    }
+    p.parse_primary(st)
+}
+
+priv fn TestParser.parse_primary(mut p: TestParser, st: ShellState) -> bool {
+    let rem = p.remaining()
+    if rem == 0 {
+        return false
+    }
+    // Check binary expression first when second token is binary op (handles `( = (` etc.)
+    if rem >= 3 {
+        if p.peek_at(1) is .Some(op) {
+            if misc_test_is_binary_op(op) {
+                let lhs = p.next() ?? ""
+                let bop = p.next() ?? ""
+                let rhs = p.next() ?? ""
+                return misc_test_eval_binary(st, lhs, bop, rhs, mut p.err)
+            }
+        }
+    }
+    let first = p.peek_at(0) ?? ""
+    if first == "(" && rem >= 2 {
+        let _ = p.next()
+        let val = p.parse_or(st)
+        let .Some(close) = p.next() else {
+            p.err = .Some("test: missing ')'\n")
+            return false
+        }
+        if close != ")" {
+            p.err = .Some("test: expected ')'\n")
+            return false
+        }
+        return val
+    }
+    if rem >= 2 && misc_test_is_unary_op(first) {
+        let op = p.next() ?? ""
+        let val = p.next() ?? ""
+        return misc_test_eval_unary(st, op, val)
+    }
+    let val = p.next() ?? ""
+    !val.is_empty()
+}
+
+priv fn misc_test(st: ShellState, args: Vec<str>, bracket: bool) -> CmdResult {
+    let expr: Vec<str> = []
+    for a in args {
+        expr.push(a.clone())
+    }
+    if bracket {
+        if expr.is_empty() || expr[expr.len() - 1] != "]" {
+            return CmdResult { exit_code: 2, stdout: "", stderr: "[: missing ']'\n" }
+        }
+        let trimmed: Vec<str> = []
+        for i in 0..(expr.len() - 1) {
+            trimmed.push(expr[i].clone())
+        }
+        expr = trimmed
+    }
+    if expr.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "" }
+    }
+    let parser = TestParser { tokens: expr, pos: 0, err: .None }
+    let ok = parser.parse_or(st)
+    if parser.err is .Some(msg) {
+        return CmdResult { exit_code: 2, stdout: "", stderr: msg }
+    }
+    if parser.pos < parser.tokens.len() {
+        let extra = parser.tokens[parser.pos]
+        return CmdResult { exit_code: 2, stdout: "", stderr: "test: extra argument '$extra'\n" }
+    }
+    CmdResult { exit_code: if ok { 0 } else { 1 }, stdout: "", stderr: "" }
+}

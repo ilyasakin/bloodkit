@@ -1,0 +1,3348 @@
+namespace bloodkit
+
+pub fn dispatch_fs_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<CmdResult> {
+    match name {
+        "find" => .Some(fs_find(mut st, args))
+        "basename" => .Some(fs_basename(args))
+        "dirname" => .Some(fs_dirname(args))
+        "realpath" => .Some(fs_realpath(st, args))
+        "readlink" => .Some(fs_readlink(st, args))
+        "stat" => .Some(fs_stat(st, args))
+        "du" => .Some(fs_du(st, args))
+        "rmdir" => .Some(fs_rmdir(mut st, args))
+        "tree" => .Some(fs_tree(st, args))
+        "ls" => .Some(fs_ls(st, args))
+        "cat" => .Some(fs_cat(st, args, stdin))
+        "head" => .Some(fs_head(st, args, stdin))
+        "tail" => .Some(fs_tail(st, args, stdin))
+        "wc" => .Some(fs_wc(st, args, stdin))
+        "cp" => .Some(fs_cp(mut st, args))
+        "mv" => .Some(fs_mv(mut st, args))
+        "rm" => .Some(fs_rm(mut st, args))
+        "mkdir" => .Some(fs_mkdir(mut st, args))
+        "touch" => .Some(fs_touch(mut st, args))
+        "chmod" => .Some(fs_chmod(st, args))
+        _ => dispatch_misc_builtin(mut st, name, args, stdin)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared VFS & formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn fs_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+priv fn fs_glob_match(pat: str, text: str, case_insensitive: bool) -> bool {
+    fs_glob_match_at(pat, 0, text, 0, case_insensitive)
+}
+
+priv fn fs_glob_match_at(pat: str, pi: u64, text: str, ti: u64, ci: bool) -> bool {
+    let pn = pat.len()
+    let tn = text.len()
+    let p = pi
+    let t = ti
+    while p < pn {
+        let pc = pat.byte(p)
+        if pc == '*' {
+            while p < pn && pat.byte(p) == '*' {
+                p += 1
+            }
+            if p == pn {
+                return true
+            }
+            let k = t
+            while k <= tn {
+                if fs_glob_match_at(pat, p, text, k, ci) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        if t >= tn {
+            return false
+        }
+        let tc = text.byte(t)
+        if pc == '?' {
+            p += 1
+            t += 1
+            continue
+        }
+        if pc == '\\' && p + 1 < pn {
+            let lit = pat.byte(p + 1)
+            let a = if ci { fs_ascii_lower(lit) } else { lit }
+            let b = if ci { fs_ascii_lower(tc) } else { tc }
+            if a != b {
+                return false
+            }
+            p += 2
+            t += 1
+            continue
+        }
+        if pc == '[' {
+            let (matched, next_p) = fs_match_char_class(pat, p, tc, ci)
+            if next_p > p {
+                if !matched {
+                    return false
+                }
+                p = next_p
+                t += 1
+                continue
+            }
+        }
+        let a = if ci { fs_ascii_lower(pc) } else { pc }
+        let b = if ci { fs_ascii_lower(tc) } else { tc }
+        if a != b {
+            return false
+        }
+        p += 1
+        t += 1
+    }
+    t == tn
+}
+
+priv fn fs_match_char_class(pat: str, start: u64, ch: u8, ci: bool) -> (bool, u64) {
+    let n = pat.len()
+    let i = start + 1
+    if i >= n {
+        return (false, start)
+    }
+    let negate = false
+    if pat.byte(i) == '!' || pat.byte(i) == '^' {
+        negate = true
+        i += 1
+    }
+    let target = if ci { fs_ascii_lower(ch) } else { ch }
+    let matched = false
+    let first = true
+    while i < n {
+        let c = pat.byte(i)
+        if c == ']' && !first {
+            let ok = if negate { !matched } else { matched }
+            return (ok, i + 1)
+        }
+        first = false
+        if i + 2 < n && pat.byte(i + 1) == '-' && pat.byte(i + 2) != ']' {
+            let lo = if ci { fs_ascii_lower(c) } else { c }
+            let hi = if ci { fs_ascii_lower(pat.byte(i + 2)) } else { pat.byte(i + 2) }
+            if target >= lo && target <= hi {
+                matched = true
+            }
+            i += 3
+        } else {
+            let cc = if ci { fs_ascii_lower(c) } else { c }
+            if target == cc {
+                matched = true
+            }
+            i += 1
+        }
+    }
+    (false, start)
+}
+
+priv fn fs_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn fs_parse_i64(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val = try {
+        std.num.parse_i64(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    .Some(val)
+}
+
+priv fn fs_human_size(bytes: u64) -> str {
+    if bytes < 1024 {
+        return std.text.show(bytes)
+    }
+    let units: Vec<str> = ["K", "M", "G", "T", "P"]
+    let scaled = bytes.to_f64() / 1024.0
+    let idx: u64 = 0
+    while scaled >= 1024.0 && idx + 1 < units.len() {
+        scaled = scaled / 1024.0
+        idx += 1
+    }
+    let suffix = units[idx]
+    if scaled < 10.0 {
+        let tenths = (scaled * 10.0 + 0.999999).to_u64()
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "${whole}.${frac}${suffix}"
+    } else {
+        let whole = (scaled + 0.999999).to_u64()
+        "${whole}${suffix}"
+    }
+}
+
+priv fn fs_pad_left(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone()
+    }
+    let out = ""
+    for _ in 0..(width - s.len()) {
+        out.push(" ")
+    }
+    out.push(s)
+    out
+}
+
+priv fn fs_split_lines_keep_nl(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            lines.push(slice_str(text, start, i + 1))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        lines.push(slice_str(text, start, n))
+    }
+    lines
+}
+
+priv fn fs_is_dir_empty(vfs: Vfs, abs_path: str) -> bool {
+    let entries = try {
+        vfs.list_dir(abs_path, true)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => return false
+    }
+    entries.is_empty()
+}
+
+priv fn fs_file_size(vfs: Vfs, abs_path: str) -> u64 {
+    if vfs.is_dir(abs_path) {
+        return 0
+    }
+    let content = vfs.files.lookup(abs_path) ?? ""
+    content.len()
+}
+
+@overflow(wrap)
+priv fn fs_deterministic_inode(abs_path: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..abs_path.len() {
+        h = (h ^ abs_path.byte(i).to_u64()) * 1099511628211
+    }
+    (h % 999999) + 1
+}
+
+priv fn fs_join_display_path(parent: str, child: str) -> str {
+    if parent == "/" {
+        "/${child}"
+    } else if parent.ends_with("/") {
+        "${parent}${child}"
+    } else {
+        "${parent}/${child}"
+    }
+}
+
+priv fn fs_display_basename(p: str) -> str {
+    let n = p.len()
+    while n > 1 && p.byte(n - 1) == '/' {
+        n -= 1
+    }
+    if n == 1 && p.byte(0) == '/' {
+        return "/"
+    }
+    let end = n
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == '/' {
+            return slice_str(p, i + 1, end)
+        }
+    }
+    slice_str(p, 0, end)
+}
+
+// ---------------------------------------------------------------------------
+// 1. find
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum FindCmp {
+    Less
+    Equal
+    Greater
+}
+
+priv enum FindExpr {
+    True
+    False
+    Name { pat: str, ci: bool }
+    Path { pat: str, ci: bool }
+    Type { want_file: bool, want_dir: bool }
+    Empty
+    Size { cmp: FindCmp, value: u64, unit_bytes: u64 }
+    Not { inner: Box<FindExpr> }
+    And { lhs: Box<FindExpr>, rhs: Box<FindExpr> }
+    Or { lhs: Box<FindExpr>, rhs: Box<FindExpr> }
+    Print { nul: bool }
+    Delete
+    Exec { cmd: str, argv: Vec<str>, batch_id: Option<u64> }
+}
+
+priv struct FindConfig {
+    min_depth: u64
+    max_depth: Option<u64>
+    depth_first: bool
+    has_action: bool
+    batch_cmds: Vec<(str, Vec<str>)>
+}
+
+priv struct FindParser {
+    tokens: Vec<str>
+    pos: u64
+    cfg: FindConfig
+    error: Option<str>
+}
+
+priv fn FindParser.peek(p: FindParser) -> Option<str> {
+    p.tokens.get_cloned(p.pos)
+}
+
+priv fn FindParser.next(mut p: FindParser) -> Option<str> {
+    let tok = p.tokens.get_cloned(p.pos)
+    if tok.is_some() {
+        p.pos += 1
+    }
+    tok
+}
+
+priv fn FindParser.parse_or(mut p: FindParser) -> FindExpr {
+    let lhs = p.parse_and()
+    while p.error.is_none() {
+        let .Some(tok) = p.peek() else { break }
+        if tok == "-o" || tok == "-or" {
+            let _ = p.next()
+            let rhs = p.parse_and()
+            lhs = FindExpr.Or { lhs: Box.new(lhs), rhs: Box.new(rhs) }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn FindParser.parse_and(mut p: FindParser) -> FindExpr {
+    let lhs = p.parse_not()
+    while p.error.is_none() {
+        let .Some(tok) = p.peek() else { break }
+        if tok == "-o" || tok == "-or" || tok == ")" {
+            break
+        }
+        if tok == "-a" || tok == "-and" {
+            let _ = p.next()
+        }
+        let rhs = p.parse_not()
+        lhs = FindExpr.And { lhs: Box.new(lhs), rhs: Box.new(rhs) }
+    }
+    lhs
+}
+
+priv fn FindParser.parse_not(mut p: FindParser) -> FindExpr {
+    let .Some(tok) = p.peek() else {
+        p.error = .Some("find: unexpected end of expression\n")
+        return FindExpr.False
+    }
+    if tok == "!" || tok == "-not" {
+        let _ = p.next()
+        let inner = p.parse_not()
+        return FindExpr.Not { inner: Box.new(inner) }
+    }
+    p.parse_primary()
+}
+
+priv fn FindParser.parse_primary(mut p: FindParser) -> FindExpr {
+    let .Some(tok) = p.next() else {
+        p.error = .Some("find: missing expression\n")
+        return FindExpr.False
+    }
+    if tok == "(" {
+        let inner = p.parse_or()
+        let .Some(close) = p.next() else {
+            p.error = .Some("find: invalid expression; missing closing ')'\n")
+            return FindExpr.False
+        }
+        if close != ")" {
+            p.error = .Some("find: invalid expression; expected ')'\n")
+            return FindExpr.False
+        }
+        return inner
+    }
+    if tok == "-true" { return FindExpr.True }
+    if tok == "-false" { return FindExpr.False }
+    if tok == "-empty" { return FindExpr.Empty }
+    if tok == "-print" {
+        p.cfg.has_action = true
+        return FindExpr.Print { nul: false }
+    }
+    if tok == "-print0" {
+        p.cfg.has_action = true
+        return FindExpr.Print { nul: true }
+    }
+    if tok == "-delete" {
+        p.cfg.has_action = true
+        p.cfg.depth_first = true
+        return FindExpr.Delete
+    }
+    if tok == "-depth" {
+        p.cfg.depth_first = true
+        return FindExpr.True
+    }
+    if tok == "-maxdepth" {
+        let .Some(arg) = p.next() else {
+            p.error = .Some("find: missing argument to `-maxdepth'\n")
+            return FindExpr.False
+        }
+        let .Some(n) = fs_parse_u64(arg) else {
+            p.error = .Some("find: Expected a positive decimal integer argument to -maxdepth, but got $arg\n")
+            return FindExpr.False
+        }
+        p.cfg.max_depth = .Some(n)
+        return FindExpr.True
+    }
+    if tok == "-mindepth" {
+        let .Some(arg) = p.next() else {
+            p.error = .Some("find: missing argument to `-mindepth'\n")
+            return FindExpr.False
+        }
+        let .Some(n) = fs_parse_u64(arg) else {
+            p.error = .Some("find: Expected a positive decimal integer argument to -mindepth, but got $arg\n")
+            return FindExpr.False
+        }
+        p.cfg.min_depth = n
+        return FindExpr.True
+    }
+    if tok == "-name" || tok == "-iname" {
+        let .Some(pat) = p.next() else {
+            p.error = .Some("find: missing argument to `$tok'\n")
+            return FindExpr.False
+        }
+        return FindExpr.Name { pat, ci: tok == "-iname" }
+    }
+    if tok == "-path" || tok == "-wholename" || tok == "-ipath" || tok == "-iwholename" {
+        let .Some(pat) = p.next() else {
+            p.error = .Some("find: missing argument to `$tok'\n")
+            return FindExpr.False
+        }
+        return FindExpr.Path { pat, ci: tok == "-ipath" || tok == "-iwholename" }
+    }
+    if tok == "-type" {
+        let .Some(spec) = p.next() else {
+            p.error = .Some("find: missing argument to `-type'\n")
+            return FindExpr.False
+        }
+        let wf = false
+        let wd = false
+        let parts = spec.split(",")
+        for part in parts {
+            if part == "f" {
+                wf = true
+            } else if part == "d" {
+                wd = true
+            } else if part == "l" || part == "b" || part == "c" || part == "p" || part == "s" {
+                // valid POSIX type, none exist in VFS
+            } else {
+                p.error = .Some("find: Unknown argument to -type: $part\n")
+                return FindExpr.False
+            }
+        }
+        return FindExpr.Type { want_file: wf, want_dir: wd }
+    }
+    if tok == "-size" {
+        let .Some(spec) = p.next() else {
+            p.error = .Some("find: missing argument to `-size'\n")
+            return FindExpr.False
+        }
+        let .Some(parsed) = fs_parse_find_size(spec) else {
+            p.error = .Some("find: Invalid argument `$spec' to `-size'\n")
+            return FindExpr.False
+        }
+        return parsed
+    }
+    if tok == "-exec" {
+        p.cfg.has_action = true
+        let cmd_args: Vec<str> = []
+        let terminated = false
+        let is_plus = false
+        while p.peek() is .Some(a) {
+            let _ = p.next()
+            if a == ";" {
+                terminated = true
+                break
+            }
+            if a == "+" && !cmd_args.is_empty() && cmd_args[cmd_args.len() - 1] == "{}" {
+                terminated = true
+                is_plus = true
+                break
+            }
+            cmd_args.push(a)
+        }
+        if !terminated || cmd_args.is_empty() {
+            p.error = .Some("find: missing argument to `-exec'\n")
+            return FindExpr.False
+        }
+        let cmd = cmd_args[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..cmd_args.len() {
+            rest.push(cmd_args[i].clone())
+        }
+        if is_plus {
+            let bid = p.cfg.batch_cmds.len()
+            p.cfg.batch_cmds.push((cmd.clone(), rest.clone()))
+            return FindExpr.Exec { cmd, argv: rest, batch_id: .Some(bid) }
+        }
+        return FindExpr.Exec { cmd, argv: rest, batch_id: .None }
+    }
+    p.error = .Some("find: unknown predicate `$tok'\n")
+    FindExpr.False
+}
+
+priv fn fs_parse_find_size(spec: str) -> Option<FindExpr> {
+    if spec.is_empty() {
+        return .None
+    }
+    let idx: u64 = 0
+    let cmp = FindCmp.Equal
+    if spec.byte(0) == '+' {
+        cmp = FindCmp.Greater
+        idx = 1
+    } else if spec.byte(0) == '-' {
+        cmp = FindCmp.Less
+        idx = 1
+    }
+    if idx >= spec.len() {
+        return .None
+    }
+    let last = spec.byte(spec.len() - 1)
+    let unit_bytes: u64 = 512
+    let num_end = spec.len()
+    if last == 'c' {
+        unit_bytes = 1
+        num_end -= 1
+    } else if last == 'w' {
+        unit_bytes = 2
+        num_end -= 1
+    } else if last == 'b' {
+        unit_bytes = 512
+        num_end -= 1
+    } else if last == 'k' {
+        unit_bytes = 1024
+        num_end -= 1
+    } else if last == 'M' {
+        unit_bytes = 1048576
+        num_end -= 1
+    } else if last == 'G' {
+        unit_bytes = 1073741824
+        num_end -= 1
+    }
+    let num_str = slice_str(spec, idx, num_end)
+    let .Some(value) = fs_parse_u64(num_str) else { return .None }
+    .Some(FindExpr.Size { cmp, value, unit_bytes })
+}
+
+priv struct FindRuntime {
+    stdout: str
+    stderr: str
+    exit_code: i32
+    batches: Vec<Vec<str>>
+}
+
+priv fn fs_find(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let paths: Vec<str> = []
+    let expr_start: u64 = 0
+    while expr_start < args.len() {
+        let a = args[expr_start]
+        if a.starts_with("-") || a == "!" || a == "(" || a == ")" {
+            break
+        }
+        paths.push(a.clone())
+        expr_start += 1
+    }
+    if paths.is_empty() {
+        paths.push(".")
+    }
+    let expr_tokens: Vec<str> = []
+    for i in expr_start..args.len() {
+        expr_tokens.push(args[i].clone())
+    }
+    let parser = FindParser {
+        tokens: expr_tokens
+        pos: 0
+        cfg: FindConfig {
+            min_depth: 0
+            max_depth: .None
+            depth_first: false
+            has_action: false
+            batch_cmds: []
+        }
+        error: .None
+    }
+    let expr = if parser.tokens.is_empty() {
+        FindExpr.Print { nul: false }
+    } else {
+        let parsed = parser.parse_or()
+        if parser.error is .Some(msg) {
+            return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+        }
+        if parser.pos < parser.tokens.len() {
+            let extra = parser.tokens[parser.pos]
+            return CmdResult { exit_code: 1, stdout: "", stderr: "find: paths must precede expression: `$extra'\n" }
+        }
+        if !parser.cfg.has_action {
+            FindExpr.And { lhs: Box.new(parsed), rhs: Box.new(FindExpr.Print { nul: false }) }
+        } else {
+            parsed
+        }
+    }
+
+    let batches: Vec<Vec<str>> = []
+    for _ in 0..parser.cfg.batch_cmds.len() {
+        batches.push([])
+    }
+    let rt = FindRuntime {
+        stdout: ""
+        stderr: ""
+        exit_code: 0
+        batches
+    }
+
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        if !st.vfs.exists(abs) {
+            rt.stderr.push("find: '$p': No such file or directory\n")
+            rt.exit_code = 1
+            continue
+        }
+        fs_find_walk(mut st, mut rt, parser.cfg, expr, p, abs, 0)
+    }
+
+    // Execute batched -exec ... {} + commands
+    for bi in 0..parser.cfg.batch_cmds.len() {
+        let collected = rt.batches[bi]
+        if collected.is_empty() {
+            continue
+        }
+        let (cmd, template) = parser.cfg.batch_cmds[bi]
+        let final_args: Vec<str> = []
+        for ta in template {
+            if ta == "{}" {
+                for item in collected {
+                    final_args.push(item.clone())
+                }
+            } else {
+                final_args.push(ta.clone())
+            }
+        }
+        let res = dispatch_builtin(mut st, cmd, final_args, "")
+        rt.stdout.push(res.stdout)
+        rt.stderr.push(res.stderr)
+        if res.exit_code != 0 {
+            rt.exit_code = 1
+        }
+    }
+
+    CmdResult { exit_code: rt.exit_code, stdout: rt.stdout, stderr: rt.stderr }
+}
+
+priv fn fs_find_walk(
+    mut st: ShellState,
+    mut rt: FindRuntime,
+    cfg: FindConfig,
+    expr: FindExpr,
+    disp_path: str,
+    abs_path: str,
+    depth: u64
+) {
+    let at_max = match cfg.max_depth {
+        .Some(m) => depth >= m
+        .None => false
+    }
+    let can_eval = depth >= cfg.min_depth && match cfg.max_depth {
+        .Some(m) => depth <= m
+        .None => true
+    }
+
+    if !cfg.depth_first && can_eval {
+        let _ = fs_find_eval(mut st, mut rt, expr, disp_path, abs_path)
+    }
+
+    if st.vfs.is_dir(abs_path) && !at_max {
+        let entries = try {
+            st.vfs.list_dir(abs_path, true)?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => []
+        }
+        for entry in entries {
+            let child_disp = fs_join_display_path(disp_path, entry)
+            let child_abs = if abs_path == "/" { "/${entry}" } else { "${abs_path}/${entry}" }
+            fs_find_walk(mut st, mut rt, cfg, expr, child_disp, child_abs, depth + 1)
+        }
+    }
+
+    if cfg.depth_first && can_eval {
+        let _ = fs_find_eval(mut st, mut rt, expr, disp_path, abs_path)
+    }
+}
+
+priv fn fs_find_eval(
+    mut st: ShellState,
+    mut rt: FindRuntime,
+    expr: FindExpr,
+    disp_path: str,
+    abs_path: str
+) -> bool {
+    match expr {
+        FindExpr.True => true
+        FindExpr.False => false
+        FindExpr.Name { pat, ci } => {
+            let bn = fs_display_basename(disp_path)
+            fs_glob_match(pat, bn, ci)
+        }
+        FindExpr.Path { pat, ci } => {
+            fs_glob_match(pat, disp_path, ci)
+        }
+        FindExpr.Type { want_file, want_dir } => {
+            if st.vfs.is_file(abs_path) {
+                want_file
+            } else if st.vfs.is_dir(abs_path) {
+                want_dir
+            } else {
+                false
+            }
+        }
+        FindExpr.Empty => {
+            if st.vfs.is_dir(abs_path) {
+                fs_is_dir_empty(st.vfs, abs_path)
+            } else if st.vfs.is_file(abs_path) {
+                fs_file_size(st.vfs, abs_path) == 0
+            } else {
+                false
+            }
+        }
+        FindExpr.Size { cmp, value, unit_bytes } => {
+            let sz = fs_file_size(st.vfs, abs_path)
+            let units = if sz == 0 {
+                0
+            } else {
+                (sz + unit_bytes - 1) / unit_bytes
+            }
+            match cmp {
+                FindCmp.Less => units < value
+                FindCmp.Equal => units == value
+                FindCmp.Greater => units > value
+            }
+        }
+        FindExpr.Not { inner } => {
+            !fs_find_eval(mut st, mut rt, inner.get(), disp_path, abs_path)
+        }
+        FindExpr.And { lhs, rhs } => {
+            if !fs_find_eval(mut st, mut rt, lhs.get(), disp_path, abs_path) {
+                return false
+            }
+            fs_find_eval(mut st, mut rt, rhs.get(), disp_path, abs_path)
+        }
+        FindExpr.Or { lhs, rhs } => {
+            if fs_find_eval(mut st, mut rt, lhs.get(), disp_path, abs_path) {
+                return true
+            }
+            fs_find_eval(mut st, mut rt, rhs.get(), disp_path, abs_path)
+        }
+        FindExpr.Print { nul } => {
+            rt.stdout.push(disp_path)
+            if nul {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(0)
+                rt.stdout.push(b.to_str() ?? "")
+            } else {
+                rt.stdout.push("\n")
+            }
+            true
+        }
+        FindExpr.Delete => {
+            if abs_path == "/" || disp_path == "." {
+                return true
+            }
+            if st.vfs.is_dir(abs_path) && !fs_is_dir_empty(st.vfs, abs_path) {
+                rt.stderr.push("find: cannot delete '$disp_path': Directory not empty\n")
+                rt.exit_code = 1
+                return false
+            }
+            let ok = try {
+                st.vfs.remove(abs_path, true, false)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    rt.stderr.push("find: cannot delete '$disp_path'\n")
+                    rt.exit_code = 1
+                    false
+                }
+            }
+            ok
+        }
+        FindExpr.Exec { cmd, argv, batch_id } => {
+            if batch_id is .Some(bid) {
+                rt.batches[bid].push(disp_path.clone())
+                return true
+            }
+            let expanded: Vec<str> = []
+            for a in argv {
+                expanded.push(a.replace("{}", disp_path))
+            }
+            let res = dispatch_builtin(mut st, cmd, expanded, "")
+            rt.stdout.push(res.stdout)
+            rt.stderr.push(res.stderr)
+            res.exit_code == 0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. basename & dirname
+// ---------------------------------------------------------------------------
+
+priv fn fs_basename(args: Vec<str>) -> CmdResult {
+    let multiple = false
+    let suffix: Option<str> = .None
+    let zero = false
+    let operands: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--") {
+            if a == "--multiple" {
+                multiple = true
+                i += 1
+                continue
+            }
+            if a == "--zero" {
+                zero = true
+                i += 1
+                continue
+            }
+            if a.starts_with("--suffix=") {
+                multiple = true
+                suffix = .Some(slice_str(a, 9, a.len()))
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "basename: unrecognized option '$a'\n" }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'a' {
+                    multiple = true
+                    j += 1
+                } else if c == 'z' {
+                    zero = true
+                    j += 1
+                } else if c == 's' {
+                    multiple = true
+                    if j + 1 < a.len() {
+                        suffix = .Some(slice_str(a, j + 1, a.len()))
+                        j = a.len()
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        suffix = .Some(args[i].clone())
+                        j = a.len()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "basename: option requires an argument -- 's'\n" }
+                    }
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "basename: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        end_opts = true
+        operands.push(a.clone())
+        i += 1
+    }
+    if operands.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "basename: missing operand\n" }
+    }
+    let sep = if zero {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let out = ""
+    if !multiple {
+        if operands.len() > 2 {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "basename: extra operand '${operands[2]}'\n" }
+        }
+        let suf: Option<str> = if operands.len() == 2 { .Some(operands[1].clone()) } else { .None }
+        out.push(fs_compute_basename(operands[0], suf))
+        out.push(sep)
+    } else {
+        for op in operands {
+            out.push(fs_compute_basename(op, suffix))
+            out.push(sep)
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn fs_compute_basename(path: str, suffix: Option<str>) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let base = fs_display_basename(path)
+    if suffix is .Some(suf) {
+        if !suf.is_empty() && base.len() > suf.len() && base.ends_with(suf) {
+            return slice_str(base, 0, base.len() - suf.len())
+        }
+    }
+    base
+}
+
+priv fn fs_dirname(args: Vec<str>) -> CmdResult {
+    let zero = false
+    let operands: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && (a == "-z" || a == "--zero") {
+            zero = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "dirname: invalid option -- '${slice_str(a, 1, a.len())}'\n" }
+        }
+        end_opts = true
+        operands.push(a.clone())
+    }
+    if operands.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "dirname: missing operand\n" }
+    }
+    let sep = if zero {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let out = ""
+    for op in operands {
+        out.push(fs_compute_dirname(op))
+        out.push(sep)
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn fs_compute_dirname(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 1 && path.byte(0) == '/' {
+        return "/"
+    }
+    let slash_pos: Option<u64> = .None
+    let i = end
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            slash_pos = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = slash_pos else {
+        return "."
+    }
+    let trim = pos
+    while trim > 1 && path.byte(trim - 1) == '/' {
+        trim -= 1
+    }
+    if trim == 0 {
+        return "/"
+    }
+    slice_str(path, 0, trim)
+}
+
+// ---------------------------------------------------------------------------
+// 3. realpath & readlink
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum CanonMode {
+    Default
+    Existing
+    Missing
+}
+
+priv fn fs_realpath(st: ShellState, args: Vec<str>) -> CmdResult {
+    let mode = CanonMode.Default
+    let zero = false
+    let rel_to: Option<str> = .None
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.starts_with("--") {
+            if a == "--canonicalize-existing" { mode = CanonMode.Existing; continue }
+            if a == "--canonicalize-missing" { mode = CanonMode.Missing; continue }
+            if a == "--no-symlinks" { continue }
+            if a == "--zero" { zero = true; continue }
+            if a.starts_with("--relative-to=") {
+                rel_to = .Some(slice_str(a, 14, a.len()))
+                continue
+            }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'e' { mode = CanonMode.Existing }
+                else if c == 'm' { mode = CanonMode.Missing }
+                else if c == 'z' { zero = true }
+                else if c == 's' || c == 'L' || c == 'P' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "realpath: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "realpath: missing operand\n" }
+    }
+    let sep = if zero {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let base_abs: Option<str> = match rel_to {
+        .Some(r) => .Some(st.vfs.resolve(st.cwd, r))
+        .None => .None
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        let ok = match mode {
+            CanonMode.Missing => true
+            CanonMode.Existing => st.vfs.exists(abs)
+            CanonMode.Default => st.vfs.exists(abs) || st.vfs.is_dir(parent_path(abs))
+        }
+        if !ok {
+            err.push("realpath: $p: No such file or directory\n")
+            code = 1
+            continue
+        }
+        let formatted = match base_abs {
+            .Some(b) => fs_relative_path(b, abs)
+            .None => abs
+        }
+        out.push(formatted)
+        out.push(sep)
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_relative_path(from_abs: str, to_abs: str) -> str {
+    let from_segs = split_segments(from_abs)
+    let to_segs = split_segments(to_abs)
+    let common: u64 = 0
+    while common < from_segs.len() && common < to_segs.len() && from_segs[common] == to_segs[common] {
+        common += 1
+    }
+    let parts: Vec<str> = []
+    for _ in common..from_segs.len() {
+        parts.push("..")
+    }
+    for i in common..to_segs.len() {
+        parts.push(to_segs[i].clone())
+    }
+    if parts.is_empty() {
+        return "."
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn fs_readlink(st: ShellState, args: Vec<str>) -> CmdResult {
+    let canon: Option<CanonMode> = .None
+    let no_newline = false
+    let zero = false
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--canonicalize" { canon = .Some(CanonMode.Default); continue }
+            if a == "--canonicalize-existing" { canon = .Some(CanonMode.Existing); continue }
+            if a == "--canonicalize-missing" { canon = .Some(CanonMode.Missing); continue }
+            if a == "--no-newline" { no_newline = true; continue }
+            if a == "--zero" { zero = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'f' { canon = .Some(CanonMode.Default) }
+                else if c == 'e' { canon = .Some(CanonMode.Existing) }
+                else if c == 'm' { canon = .Some(CanonMode.Missing) }
+                else if c == 'n' { no_newline = true }
+                else if c == 'z' { zero = true }
+                else if c == 'q' || c == 's' || c == 'v' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "readlink: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "readlink: missing operand\n" }
+    }
+    let .Some(mode) = canon else {
+        // VFS has no symlinks
+        return CmdResult { exit_code: 1, stdout: "", stderr: "" }
+    }
+    let sep = if no_newline && paths.len() == 1 {
+        ""
+    } else if zero {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(0)
+        b.to_str() ?? ""
+    } else {
+        "\n"
+    }
+    let out = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        let ok = match mode {
+            CanonMode.Missing => true
+            CanonMode.Existing => st.vfs.exists(abs)
+            CanonMode.Default => st.vfs.exists(abs) || st.vfs.is_dir(parent_path(abs))
+        }
+        if !ok {
+            code = 1
+            continue
+        }
+        out.push(abs)
+        out.push(sep)
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 4. stat
+// ---------------------------------------------------------------------------
+
+priv struct StatInfo {
+    name: str
+    sz: u64
+    blocks: u64
+    ftype: str
+    mode_oct: str
+    mode_sym: str
+    mode_hex: str
+    inode: u64
+}
+
+priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
+    let fmt: Option<str> = .None
+    let is_printf = false
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-c" || a == "--format") && i + 1 < args.len() {
+            fmt = .Some(args[i + 1].clone())
+            is_printf = false
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("-c") && a.len() > 2 {
+            fmt = .Some(slice_str(a, 2, a.len()))
+            is_printf = false
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--format=") {
+            fmt = .Some(slice_str(a, 9, a.len()))
+            is_printf = false
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--printf=") {
+            fmt = .Some(slice_str(a, 9, a.len()))
+            is_printf = true
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-L" || a == "--dereference") {
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "stat: missing operand\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        let abs = st.vfs.resolve(st.cwd, f)
+        if !st.vfs.exists(abs) {
+            err.push("stat: cannot statx '$f': No such file or directory\n")
+            code = 1
+            continue
+        }
+        let is_dir = st.vfs.is_dir(abs)
+        let sz = fs_file_size(st.vfs, abs)
+        let blocks: u64 = if sz == 0 { 0 } else { ((sz + 4095) / 4096) * 8 }
+        let ftype = if is_dir {
+            "directory"
+        } else if sz == 0 {
+            "regular empty file"
+        } else {
+            "regular file"
+        }
+        let mode_oct = if is_dir { "755" } else { "644" }
+        let mode_sym = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }
+        let mode_hex = if is_dir { "41ed" } else { "81a4" }
+        let inode = fs_deterministic_inode(abs)
+
+        let info = StatInfo {
+            name: f.clone()
+            sz
+            blocks
+            ftype
+            mode_oct
+            mode_sym
+            mode_hex
+            inode
+        }
+        match fmt {
+            .Some(spec) => {
+                out.push(fs_format_stat(spec, is_printf, info))
+                if !is_printf {
+                    out.push("\n")
+                }
+            }
+            .None => {
+                out.push("  File: $f\n")
+                let sz_s = std.text.show(sz)
+                let blk_s = std.text.show(blocks)
+                out.push("  Size: $sz_s")
+                if sz_s.len() < 10 {
+                    for _ in 0..(10 - sz_s.len()) { out.push(" ") }
+                }
+                out.push("\tBlocks: $blk_s")
+                if blk_s.len() < 10 {
+                    for _ in 0..(10 - blk_s.len()) { out.push(" ") }
+                }
+                out.push(" IO Block: 4096   ${info.ftype}\n")
+                out.push("Device: 0,0\tInode: ${info.inode}     Links: 1\n")
+                out.push("Access: (0${info.mode_oct}/${info.mode_sym})  Uid: (    0/    root)   Gid: (    0/    root)\n")
+                out.push("Access: 1970-01-01 00:00:00.000000000 +0000\n")
+                out.push("Modify: 1970-01-01 00:00:00.000000000 +0000\n")
+                out.push("Change: 1970-01-01 00:00:00.000000000 +0000\n")
+                out.push(" Birth: -\n")
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_format_stat(spec: str, interpret_esc: bool, info: StatInfo) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = spec.len()
+    while i < n {
+        let c = spec.byte(i)
+        if interpret_esc && c == '\\' && i + 1 < n {
+            let nxt = spec.byte(i + 1)
+            if nxt == 'n' { out.push("\n"); i += 2; continue }
+            if nxt == 't' { out.push("\t"); i += 2; continue }
+            if nxt == 'r' { out.push("\r"); i += 2; continue }
+            if nxt == '\\' { out.push("\\"); i += 2; continue }
+        }
+        if c == '%' && i + 1 < n {
+            let k = spec.byte(i + 1)
+            if k == '%' { out.push("%") }
+            else if k == 'n' { out.push(info.name) }
+            else if k == 'N' { out.push("'${info.name}'") }
+            else if k == 's' { std.text.push_u64(mut out, info.sz) }
+            else if k == 'b' { std.text.push_u64(mut out, info.blocks) }
+            else if k == 'B' { out.push("512") }
+            else if k == 'F' { out.push(info.ftype) }
+            else if k == 'a' { out.push(info.mode_oct) }
+            else if k == 'A' { out.push(info.mode_sym) }
+            else if k == 'f' { out.push(info.mode_hex) }
+            else if k == 'h' { out.push("1") }
+            else if k == 'u' { out.push("0") }
+            else if k == 'U' { out.push("root") }
+            else if k == 'g' { out.push("0") }
+            else if k == 'G' { out.push("root") }
+            else if k == 'i' { std.text.push_u64(mut out, info.inode) }
+            else if k == 'o' { out.push("4096") }
+            else if k == 'w' { out.push("-") }
+            else if k == 'W' { out.push("0") }
+            else if k == 'x' || k == 'y' || k == 'z' { out.push("1970-01-01 00:00:00.000000000 +0000") }
+            else if k == 'X' || k == 'Y' || k == 'Z' { out.push("0") }
+            else {
+                out.push("%")
+                out.push(slice_str(spec, i + 1, i + 2))
+            }
+            i += 2
+            continue
+        }
+        out.push(slice_str(spec, i, i + 1))
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 5. du
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct DuOptions {
+    summarize: bool
+    all_files: bool
+    bytes_mode: bool
+    grand_total: bool
+    human: bool
+    max_depth: Option<u64>
+}
+
+priv fn fs_du(st: ShellState, args: Vec<str>) -> CmdResult {
+    let opts = DuOptions {
+        summarize: false
+        all_files: false
+        bytes_mode: false
+        grand_total: false
+        human: false
+        max_depth: .None
+    }
+    let targets: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--max-depth=") {
+            let val = slice_str(a, 12, a.len())
+            let .Some(d) = fs_parse_u64(val) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "du: invalid maximum depth '$val'\n" }
+            }
+            opts.max_depth = .Some(d)
+            i += 1
+            continue
+        }
+        if !end_opts && a == "-d" && i + 1 < args.len() {
+            let val = args[i + 1]
+            let .Some(d) = fs_parse_u64(val) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "du: invalid maximum depth '$val'\n" }
+            }
+            opts.max_depth = .Some(d)
+            i += 2
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 's' { opts.summarize = true }
+                else if c == 'a' { opts.all_files = true }
+                else if c == 'b' { opts.bytes_mode = true }
+                else if c == 'c' { opts.grand_total = true }
+                else if c == 'h' { opts.human = true }
+                else if c == 'k' { opts.bytes_mode = false }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "du: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        targets.push(a.clone())
+        i += 1
+    }
+    if opts.summarize {
+        opts.max_depth = .Some(0)
+    }
+    if targets.is_empty() {
+        targets.push(".")
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    let total: u64 = 0
+    for t in targets {
+        let abs = st.vfs.resolve(st.cwd, t)
+        if !st.vfs.exists(abs) {
+            err.push("du: cannot access '$t': No such file or directory\n")
+            code = 1
+            continue
+        }
+        let sz = fs_du_walk(st.vfs, opts, t, abs, 0, mut out)
+        total += sz
+    }
+    if opts.grand_total {
+        out.push(fs_du_fmt_size(opts, total))
+        out.push("\ttotal\n")
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_du_fmt_size(opts: DuOptions, raw: u64) -> str {
+    if opts.human {
+        let bytes = if opts.bytes_mode { raw } else { raw * 1024 }
+        return fs_human_size(bytes)
+    }
+    std.text.show(raw)
+}
+
+priv fn fs_du_walk(vfs: Vfs, opts: DuOptions, disp: str, abs: str, depth: u64, mut out: str) -> u64 {
+    let within_depth = match opts.max_depth {
+        .Some(m) => depth <= m
+        .None => true
+    }
+    if vfs.is_file(abs) {
+        let len = fs_file_size(vfs, abs)
+        let sz = if opts.bytes_mode {
+            len
+        } else if len == 0 {
+            0
+        } else {
+            ((len + 4095) / 4096) * 4
+        }
+        if depth == 0 || (opts.all_files && within_depth) {
+            out.push(fs_du_fmt_size(opts, sz))
+            out.push("\t")
+            out.push(disp)
+            out.push("\n")
+        }
+        return sz
+    }
+    let sum: u64 = if opts.bytes_mode { 4096 } else { 4 }
+    let entries = try {
+        vfs.list_dir(abs, true)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => []
+    }
+    for e in entries {
+        let child_disp = fs_join_display_path(disp, e)
+        let child_abs = if abs == "/" { "/${e}" } else { "${abs}/${e}" }
+        sum += fs_du_walk(vfs, opts, child_disp, child_abs, depth + 1, mut out)
+    }
+    if within_depth {
+        out.push(fs_du_fmt_size(opts, sum))
+        out.push("\t")
+        out.push(disp)
+        out.push("\n")
+    }
+    sum
+}
+
+// ---------------------------------------------------------------------------
+// 6. rmdir
+// ---------------------------------------------------------------------------
+
+priv fn fs_rmdir(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let parents = false
+    let ignore_non_empty = false
+    let verbose = false
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a == "--ignore-fail-on-non-empty" {
+            ignore_non_empty = true
+            continue
+        }
+        if !end_opts && a == "--parents" {
+            parents = true
+            continue
+        }
+        if !end_opts && a == "--verbose" {
+            verbose = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'p' { parents = true }
+                else if c == 'v' { verbose = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "rmdir: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "rmdir: missing operand\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let cur_disp = p.clone()
+        while true {
+            let abs = st.vfs.resolve(st.cwd, cur_disp)
+            if !st.vfs.exists(abs) {
+                err.push("rmdir: failed to remove '$cur_disp': No such file or directory\n")
+                code = 1
+                break
+            }
+            if !st.vfs.is_dir(abs) {
+                err.push("rmdir: failed to remove '$cur_disp': Not a directory\n")
+                code = 1
+                break
+            }
+            if abs == "/" {
+                err.push("rmdir: failed to remove '/': Device or resource busy\n")
+                code = 1
+                break
+            }
+            if !fs_is_dir_empty(st.vfs, abs) {
+                if !ignore_non_empty {
+                    err.push("rmdir: failed to remove '$cur_disp': Directory not empty\n")
+                    code = 1
+                }
+                break
+            }
+            let _ = try {
+                st.vfs.remove(abs, true, false)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("rmdir: failed to remove '$cur_disp'\n")
+                    code = 1
+                    break
+                }
+            }
+            if verbose {
+                out.push("rmdir: removing directory, '$cur_disp'\n")
+            }
+            if !parents {
+                break
+            }
+            let next_disp = fs_compute_dirname(cur_disp)
+            if next_disp == "." || next_disp == "/" || next_disp == cur_disp {
+                break
+            }
+            cur_disp = next_disp
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 7. tree
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct TreeCounts {
+    dirs: u64
+    files: u64
+}
+
+priv fn fs_tree(st: ShellState, args: Vec<str>) -> CmdResult {
+    let show_all = false
+    let dirs_only = false
+    let max_level: Option<u64> = .None
+    let full_path = false
+    let no_report = false
+    let targets: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-L" && i + 1 < args.len() {
+            let .Some(lv) = fs_parse_u64(args[i + 1]) else {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "tree: Invalid level, must be greater than 0.\n" }
+            }
+            max_level = .Some(lv)
+            i += 2
+            continue
+        }
+        if a == "--noreport" {
+            no_report = true
+            i += 1
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'a' { show_all = true }
+                else if c == 'd' { dirs_only = true }
+                else if c == 'f' { full_path = true }
+            }
+            i += 1
+            continue
+        }
+        targets.push(a.clone())
+        i += 1
+    }
+    if targets.is_empty() {
+        targets.push(".")
+    }
+    let out = ""
+    let counts = TreeCounts { dirs: 0, files: 0 }
+    for t in targets {
+        let abs = st.vfs.resolve(st.cwd, t)
+        if !st.vfs.exists(abs) {
+            out.push("$t  [error opening dir]\n")
+            continue
+        }
+        out.push(t)
+        out.push("\n")
+        if st.vfs.is_dir(abs) {
+            fs_tree_walk(st.vfs, abs, t, "", 1, show_all, dirs_only, full_path, max_level, mut counts, mut out)
+        }
+    }
+    if !no_report {
+        out.push("\n")
+        let d_word = if counts.dirs == 1 { "directory" } else { "directories" }
+        if dirs_only {
+            out.push("${counts.dirs} $d_word\n")
+        } else {
+            let f_word = if counts.files == 1 { "file" } else { "files" }
+            out.push("${counts.dirs} $d_word, ${counts.files} $f_word\n")
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+priv fn fs_tree_walk(
+    vfs: Vfs,
+    abs: str,
+    disp: str,
+    prefix: str,
+    level: u64,
+    show_all: bool,
+    dirs_only: bool,
+    full_path: bool,
+    max_level: Option<u64>,
+    mut counts: TreeCounts,
+    mut out: str
+) {
+    if max_level is .Some(m) {
+        if level > m {
+            return
+        }
+    }
+    let raw = try {
+        vfs.list_dir(abs, show_all)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => return
+    }
+    let entries: Vec<str> = []
+    for e in raw {
+        let child_abs = if abs == "/" { "/${e}" } else { "${abs}/${e}" }
+        if dirs_only && !vfs.is_dir(child_abs) {
+            continue
+        }
+        entries.push(e.clone())
+    }
+    let n = entries.len()
+    for idx in 0..n {
+        let e = entries[idx]
+        let is_last = idx + 1 == n
+        let branch = if is_last { "└── " } else { "├── " }
+        let child_abs = if abs == "/" { "/${e}" } else { "${abs}/${e}" }
+        let child_disp = fs_join_display_path(disp, e)
+        let label = if full_path { child_disp.clone() } else { e.clone() }
+        out.push(prefix)
+        out.push(branch)
+        out.push(label)
+        out.push("\n")
+        if vfs.is_dir(child_abs) {
+            counts.dirs += 1
+            let next_prefix = "${prefix}${if is_last { "    " } else { "│   " }}"
+            fs_tree_walk(vfs, child_abs, child_disp, next_prefix, level + 1, show_all, dirs_only, full_path, max_level, mut counts, mut out)
+        } else {
+            counts.files += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Upgraded ls
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LsOptions {
+    show_all: bool
+    almost_all: bool
+    long_fmt: bool
+    recursive: bool
+    reverse: bool
+    sort_size: bool
+    dir_itself: bool
+    classify: bool
+    human: bool
+}
+
+priv struct LsEntry {
+    name: str
+    abs: str
+    is_dir: bool
+    size: u64
+}
+
+priv fn fs_ls(st: ShellState, args: Vec<str>) -> CmdResult {
+    let opts = LsOptions {
+        show_all: false
+        almost_all: false
+        long_fmt: false
+        recursive: false
+        reverse: false
+        sort_size: false
+        dir_itself: false
+        classify: false
+        human: false
+    }
+    let targets: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a.starts_with("--") {
+                if a == "--all" { opts.show_all = true; continue }
+                if a == "--almost-all" { opts.almost_all = true; continue }
+                if a == "--recursive" { opts.recursive = true; continue }
+                if a == "--reverse" { opts.reverse = true; continue }
+                if a == "--directory" { opts.dir_itself = true; continue }
+                if a == "--classify" { opts.classify = true; continue }
+                if a == "--human-readable" { opts.human = true; continue }
+                if a.starts_with("--color") { continue }
+                return CmdResult { exit_code: 2, stdout: "", stderr: "ls: unrecognized option '$a'\n" }
+            }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'a' { opts.show_all = true }
+                else if c == 'A' { opts.almost_all = true }
+                else if c == 'l' { opts.long_fmt = true }
+                else if c == '1' { opts.long_fmt = false }
+                else if c == 'R' { opts.recursive = true }
+                else if c == 'r' { opts.reverse = true }
+                else if c == 'S' { opts.sort_size = true }
+                else if c == 'd' { opts.dir_itself = true }
+                else if c == 'F' { opts.classify = true }
+                else if c == 'h' { opts.human = true }
+                else if c == 't' || c == 'C' || c == 'p' {
+                    if c == 'p' { opts.classify = true }
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "ls: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        targets.push(a.clone())
+    }
+    if targets.is_empty() {
+        targets.push(".")
+    }
+
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    let file_items: Vec<LsEntry> = []
+    let dir_items: Vec<(str, str)> = []
+
+    for t in targets {
+        let abs = st.vfs.resolve(st.cwd, t)
+        if !st.vfs.exists(abs) {
+            err.push("ls: cannot access '$t': No such file or directory\n")
+            code = 2
+            continue
+        }
+        if opts.dir_itself || st.vfs.is_file(abs) {
+            file_items.push(LsEntry {
+                name: t.clone()
+                abs: abs.clone()
+                is_dir: st.vfs.is_dir(abs)
+                size: fs_file_size(st.vfs, abs)
+            })
+        } else {
+            dir_items.push((t.clone(), abs))
+        }
+    }
+
+    let printed_any = false
+    if !file_items.is_empty() {
+        fs_ls_sort(mut file_items, opts)
+        fs_ls_render_entries(file_items, opts, false, mut out)
+        printed_any = true
+    }
+
+    let show_header = targets.len() > 1 || opts.recursive
+    for (disp, abs) in dir_items {
+        fs_ls_dir(st.vfs, opts, disp, abs, show_header, mut printed_any, mut out)
+    }
+
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_ls_dir(
+    vfs: Vfs,
+    opts: LsOptions,
+    disp: str,
+    abs: str,
+    show_header: bool,
+    mut printed_any: bool,
+    mut out: str
+) {
+    if printed_any {
+        out.push("\n")
+    }
+    if show_header {
+        out.push("$disp:\n")
+    }
+    printed_any = true
+    let include_hidden = opts.show_all || opts.almost_all
+    let names = try {
+        vfs.list_dir(abs, include_hidden)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => []
+    }
+    let entries: Vec<LsEntry> = []
+    if opts.show_all {
+        entries.push(LsEntry { name: ".", abs: abs.clone(), is_dir: true, size: 0 })
+        entries.push(LsEntry { name: "..", abs: parent_path(abs), is_dir: true, size: 0 })
+    }
+    for n in names {
+        let child_abs = if abs == "/" { "/${n}" } else { "${abs}/${n}" }
+        entries.push(LsEntry {
+            name: n.clone()
+            abs: child_abs.clone()
+            is_dir: vfs.is_dir(child_abs)
+            size: fs_file_size(vfs, child_abs)
+        })
+    }
+    fs_ls_sort(mut entries, opts)
+    fs_ls_render_entries(entries, opts, true, mut out)
+
+    if opts.recursive {
+        for e in entries {
+            if e.is_dir && e.name != "." && e.name != ".." {
+                let child_disp = fs_join_display_path(disp, e.name)
+                fs_ls_dir(vfs, opts, child_disp, e.abs, true, mut printed_any, mut out)
+            }
+        }
+    }
+}
+
+priv fn fs_ls_sort(mut entries: Vec<LsEntry>, opts: LsOptions) {
+    entries.sort_by { a, b =>
+        let ord = if opts.sort_size {
+            if a.size > b.size {
+                Ordering.Less
+            } else if a.size < b.size {
+                Ordering.Greater
+            } else {
+                std.text.cmp(a.name, b.name)
+            }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+        if opts.reverse {
+            match ord {
+                Ordering.Less => Ordering.Greater
+                Ordering.Greater => Ordering.Less
+                Ordering.Equal => Ordering.Equal
+            }
+        } else {
+            ord
+        }
+    }
+}
+
+priv fn fs_ls_render_entries(entries: Vec<LsEntry>, opts: LsOptions, show_total: bool, mut out: str) {
+    if !opts.long_fmt {
+        for e in entries {
+            out.push(e.name)
+            if opts.classify && e.is_dir {
+                out.push("/")
+            }
+            out.push("\n")
+        }
+        return
+    }
+    if show_total {
+        let total_blocks: u64 = 0
+        for e in entries {
+            if !e.is_dir && e.size > 0 {
+                total_blocks += ((e.size + 4095) / 4096) * 4
+            }
+        }
+        out.push("total $total_blocks\n")
+    }
+    let size_strs: Vec<str> = []
+    let max_w: u64 = 1
+    for e in entries {
+        let s = if opts.human { fs_human_size(e.size) } else { std.text.show(e.size) }
+        if s.len() > max_w {
+            max_w = s.len()
+        }
+        size_strs.push(s)
+    }
+    for idx in 0..entries.len() {
+        let e = entries[idx]
+        let perm = if e.is_dir { "drwxr-xr-x" } else { "-rw-r--r--" }
+        let sz_pad = fs_pad_left(size_strs[idx], max_w)
+        out.push("$perm 1 root root $sz_pad Jan  1  1970 ${e.name}")
+        if opts.classify && e.is_dir {
+            out.push("/")
+        }
+        out.push("\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Upgraded cat
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CatOptions {
+    number_all: bool
+    number_nonblank: bool
+    squeeze_blank: bool
+    show_ends: bool
+    show_tabs: bool
+    show_nonprinting: bool
+}
+
+priv fn fs_cat(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let opts = CatOptions {
+        number_all: false
+        number_nonblank: false
+        squeeze_blank: false
+        show_ends: false
+        show_tabs: false
+        show_nonprinting: false
+    }
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--number" { opts.number_all = true; continue }
+            if a == "--number-nonblank" { opts.number_nonblank = true; continue }
+            if a == "--squeeze-blank" { opts.squeeze_blank = true; continue }
+            if a == "--show-ends" { opts.show_ends = true; continue }
+            if a == "--show-tabs" { opts.show_tabs = true; continue }
+            if a == "--show-all" { opts.show_nonprinting = true; opts.show_ends = true; opts.show_tabs = true; continue }
+            if a == "--show-nonprinting" { opts.show_nonprinting = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'n' { opts.number_all = true }
+                else if c == 'b' { opts.number_nonblank = true }
+                else if c == 's' { opts.squeeze_blank = true }
+                else if c == 'E' { opts.show_ends = true }
+                else if c == 'T' { opts.show_tabs = true }
+                else if c == 'v' { opts.show_nonprinting = true }
+                else if c == 'A' { opts.show_nonprinting = true; opts.show_ends = true; opts.show_tabs = true }
+                else if c == 'e' { opts.show_nonprinting = true; opts.show_ends = true }
+                else if c == 't' { opts.show_nonprinting = true; opts.show_tabs = true }
+                else if c == 'u' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "cat: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        files.push(a.clone())
+    }
+    if opts.number_nonblank {
+        opts.number_all = false
+    }
+    let raw = ""
+    let err = ""
+    let code: i32 = 0
+    if files.is_empty() {
+        raw = stdin.clone()
+    } else {
+        for f in files {
+            if f == "-" {
+                raw.push(stdin)
+                continue
+            }
+            let abs = st.vfs.resolve(st.cwd, f)
+            let data = try {
+                st.vfs.read_file(abs)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("cat: $f: Is a directory\n")
+                    code = 1
+                    continue
+                }
+                VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cat: $f: No such file or directory\n")
+                    code = 1
+                    continue
+                }
+            }
+            raw.push(data)
+        }
+    }
+    let formatted = fs_cat_format(raw, opts)
+    CmdResult { exit_code: code, stdout: formatted, stderr: err }
+}
+
+priv fn fs_cat_format(text: str, opts: CatOptions) -> str {
+    let simple = !opts.number_all && !opts.number_nonblank && !opts.squeeze_blank && !opts.show_ends && !opts.show_tabs && !opts.show_nonprinting
+    if simple || text.is_empty() {
+        return text.clone()
+    }
+    let lines = fs_split_lines_keep_nl(text)
+    let out = ""
+    let ln: u64 = 1
+    let prev_blank = false
+    for line in lines {
+        let has_nl = line.ends_with("\n")
+        let body = if has_nl { slice_str(line, 0, line.len() - 1) } else { line.clone() }
+        let is_blank = body.is_empty() && has_nl
+        if opts.squeeze_blank && is_blank && prev_blank {
+            continue
+        }
+        prev_blank = is_blank
+        if opts.number_all || (opts.number_nonblank && !is_blank) {
+            let num = fs_pad_left(std.text.show(ln), 6)
+            out.push(num)
+            out.push("\t")
+            ln += 1
+        }
+        if !opts.show_tabs && !opts.show_nonprinting {
+            out.push(body)
+        } else {
+            for i in 0..body.len() {
+                let c = body.byte(i)
+                if c == '\t' && opts.show_tabs {
+                    out.push("^I")
+                } else if opts.show_nonprinting {
+                    if c == '\t' {
+                        out.push("\t")
+                    } else if c < 32 {
+                        out.push("^")
+                        let ch_b = std.bytes.Bytes.new()
+                        ch_b.push_byte(c + 64)
+                        out.push(ch_b.to_str() ?? "")
+                    } else if c == 127 {
+                        out.push("^?")
+                    } else if c >= 128 {
+                        out.push("M-")
+                        let low = c - 128
+                        if low < 32 {
+                            out.push("^")
+                            let ch_b = std.bytes.Bytes.new()
+                            ch_b.push_byte(low + 64)
+                            out.push(ch_b.to_str() ?? "")
+                        } else if low == 127 {
+                            out.push("^?")
+                        } else {
+                            let ch_b = std.bytes.Bytes.new()
+                            ch_b.push_byte(low)
+                            out.push(ch_b.to_str() ?? "")
+                        }
+                    } else {
+                        let ch_b = std.bytes.Bytes.new()
+                        ch_b.push_byte(c)
+                        out.push(ch_b.to_str() ?? "")
+                    }
+                } else {
+                    out.push(slice_str(body, i, i + 1))
+                }
+            }
+        }
+        if has_nl {
+            if opts.show_ends {
+                out.push("$$")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 10. Upgraded head & tail
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum HtMode {
+    Lines
+    Bytes
+}
+
+@derive(Copy)
+priv enum HtSign {
+    Default
+    Plus
+    Minus
+}
+
+priv struct HtSpec {
+    mode: HtMode
+    sign: HtSign
+    count: u64
+    quiet: bool
+    verbose: bool
+    files: Vec<str>
+}
+
+priv fn fs_parse_ht_num(raw: str) -> Option<(HtSign, u64)> {
+    if raw.is_empty() {
+        return .None
+    }
+    let sign = HtSign.Default
+    let idx: u64 = 0
+    if raw.byte(0) == '+' {
+        sign = HtSign.Plus
+        idx = 1
+    } else if raw.byte(0) == '-' {
+        sign = HtSign.Minus
+        idx = 1
+    }
+    let rest = slice_str(raw, idx, raw.len())
+    if rest.is_empty() {
+        return .None
+    }
+    let mult: u64 = 1
+    let end = rest.len()
+    let last = rest.byte(end - 1)
+    if last == 'b' { mult = 512; end -= 1 }
+    else if last == 'K' || last == 'k' { mult = 1024; end -= 1 }
+    else if last == 'M' { mult = 1048576; end -= 1 }
+    else if last == 'G' { mult = 1073741824; end -= 1 }
+    let .Some(n) = fs_parse_u64(slice_str(rest, 0, end)) else { return .None }
+    .Some((sign, n * mult))
+}
+
+priv fn fs_parse_ht_args(cmd: str, args: Vec<str>) -> Result<HtSpec, str> {
+    let spec = HtSpec {
+        mode: HtMode.Lines
+        sign: HtSign.Default
+        count: 10
+        quiet: false
+        verbose: false
+        files: []
+    }
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-q" || a == "--quiet" || a == "--silent") {
+            spec.quiet = true
+            spec.verbose = false
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-v" || a == "--verbose") {
+            spec.verbose = true
+            spec.quiet = false
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-n" || a == "--lines") {
+            if i + 1 >= args.len() {
+                return .Err("$cmd: option requires an argument -- 'n'\n")
+            }
+            let .Some((s, n)) = fs_parse_ht_num(args[i + 1]) else {
+                return .Err("$cmd: invalid number of lines: '${args[i + 1]}'\n")
+            }
+            spec.mode = HtMode.Lines
+            spec.sign = s
+            spec.count = n
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("-n") && a.len() > 2 {
+            let val = slice_str(a, 2, a.len())
+            let .Some((s, n)) = fs_parse_ht_num(val) else {
+                return .Err("$cmd: invalid number of lines: '$val'\n")
+            }
+            spec.mode = HtMode.Lines
+            spec.sign = s
+            spec.count = n
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--lines=") {
+            let val = slice_str(a, 8, a.len())
+            let .Some((s, n)) = fs_parse_ht_num(val) else {
+                return .Err("$cmd: invalid number of lines: '$val'\n")
+            }
+            spec.mode = HtMode.Lines
+            spec.sign = s
+            spec.count = n
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-c" || a == "--bytes") {
+            if i + 1 >= args.len() {
+                return .Err("$cmd: option requires an argument -- 'c'\n")
+            }
+            let .Some((s, n)) = fs_parse_ht_num(args[i + 1]) else {
+                return .Err("$cmd: invalid number of bytes: '${args[i + 1]}'\n")
+            }
+            spec.mode = HtMode.Bytes
+            spec.sign = s
+            spec.count = n
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("-c") && a.len() > 2 {
+            let val = slice_str(a, 2, a.len())
+            let .Some((s, n)) = fs_parse_ht_num(val) else {
+                return .Err("$cmd: invalid number of bytes: '$val'\n")
+            }
+            spec.mode = HtMode.Bytes
+            spec.sign = s
+            spec.count = n
+            i += 1
+            continue
+        }
+        if !end_opts && a.starts_with("--bytes=") {
+            let val = slice_str(a, 8, a.len())
+            let .Some((s, n)) = fs_parse_ht_num(val) else {
+                return .Err("$cmd: invalid number of bytes: '$val'\n")
+            }
+            spec.mode = HtMode.Bytes
+            spec.sign = s
+            spec.count = n
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' && a.byte(1) >= '0' && a.byte(1) <= '9' {
+            let val = slice_str(a, 1, a.len())
+            let .Some((_, n)) = fs_parse_ht_num(val) else {
+                return .Err("$cmd: invalid number of lines: '$val'\n")
+            }
+            spec.mode = HtMode.Lines
+            spec.sign = HtSign.Default
+            spec.count = n
+            i += 1
+            continue
+        }
+        spec.files.push(a.clone())
+        i += 1
+    }
+    .Ok(spec)
+}
+
+priv fn fs_ht_read(st: ShellState, cmd: str, f: str, stdin: str) -> Result<str, str> {
+    if f == "-" {
+        return .Ok(fs_copy_str(stdin))
+    }
+    let abs = st.vfs.resolve(st.cwd, f)
+    let data = try {
+        st.vfs.read_file(abs)?
+    } catch {
+        VfsError.IsDir { .. } => return .Err("$cmd: error reading '$f': Is a directory\n")
+        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            return .Err("$cmd: cannot open '$f' for reading: No such file or directory\n")
+        }
+    }
+    .Ok(data)
+}
+
+priv fn fs_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let spec = match fs_parse_ht_args("head", args) {
+        .Ok(s) => s
+        .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+    }
+    let targets = spec.files
+    if targets.is_empty() {
+        targets.push("-")
+    }
+    let show_headers = (targets.len() > 1 && !spec.quiet) || spec.verbose
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    let first = true
+    for f in targets {
+        let data = match fs_ht_read(st, "head", f, stdin) {
+            .Ok(d) => d
+            .Err(msg) => {
+                err.push(msg)
+                code = 1
+                continue
+            }
+        }
+        if show_headers {
+            if !first { out.push("\n") }
+            let label = if f == "-" { "standard input" } else { f.clone() }
+            out.push("==> $label <==\n")
+        }
+        first = false
+        match spec.mode {
+            HtMode.Lines => {
+                let lines = fs_split_lines_keep_nl(data)
+                let take = match spec.sign {
+                    HtSign.Minus => if lines.len() > spec.count { lines.len() - spec.count } else { 0 }
+                    HtSign.Default | HtSign.Plus => if spec.count < lines.len() { spec.count } else { lines.len() }
+                }
+                for idx in 0..take {
+                    out.push(lines[idx])
+                }
+            }
+            HtMode.Bytes => {
+                let take = match spec.sign {
+                    HtSign.Minus => if data.len() > spec.count { data.len() - spec.count } else { 0 }
+                    HtSign.Default | HtSign.Plus => if spec.count < data.len() { spec.count } else { data.len() }
+                }
+                out.push(slice_str(data, 0, take))
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let spec = match fs_parse_ht_args("tail", args) {
+        .Ok(s) => s
+        .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+    }
+    let targets = spec.files
+    if targets.is_empty() {
+        targets.push("-")
+    }
+    let show_headers = (targets.len() > 1 && !spec.quiet) || spec.verbose
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    let first = true
+    for f in targets {
+        let data = match fs_ht_read(st, "tail", f, stdin) {
+            .Ok(d) => d
+            .Err(msg) => {
+                err.push(msg)
+                code = 1
+                continue
+            }
+        }
+        if show_headers {
+            if !first { out.push("\n") }
+            let label = if f == "-" { "standard input" } else { f.clone() }
+            out.push("==> $label <==\n")
+        }
+        first = false
+        match spec.mode {
+            HtMode.Lines => {
+                let lines = fs_split_lines_keep_nl(data)
+                let start = match spec.sign {
+                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < lines.len() { spec.count - 1 } else { lines.len() }
+                    HtSign.Default | HtSign.Minus => if lines.len() > spec.count { lines.len() - spec.count } else { 0 }
+                }
+                for idx in start..lines.len() {
+                    out.push(lines[idx])
+                }
+            }
+            HtMode.Bytes => {
+                let start = match spec.sign {
+                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < data.len() { spec.count - 1 } else { data.len() }
+                    HtSign.Default | HtSign.Minus => if data.len() > spec.count { data.len() - spec.count } else { 0 }
+                }
+                out.push(slice_str(data, start, data.len()))
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Upgraded wc (GNU coreutils 9.1 exact column formatting)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WcCounts {
+    lines: u64
+    words: u64
+    chars: u64
+    bytes: u64
+    max_line: u64
+}
+
+@derive(Copy)
+priv struct WcFlags {
+    lines: bool
+    words: bool
+    chars: bool
+    bytes: bool
+    max_line: bool
+}
+
+priv fn fs_wc_count(data: str) -> WcCounts {
+    let lines: u64 = 0
+    let words: u64 = 0
+    let bytes: u64 = data.len()
+    let chars: u64 = std.text.char_count(data)
+    let in_word = false
+    let max_line: u64 = 0
+    let cur_col: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data.byte(i)
+        if b == '\n' {
+            lines += 1
+            if cur_col > max_line { max_line = cur_col }
+            cur_col = 0
+            in_word = false
+            i += 1
+            continue
+        }
+        if b == '\t' {
+            cur_col = ((cur_col / 8) + 1) * 8
+            in_word = false
+            i += 1
+            continue
+        }
+        if b == ' ' || b == '\r' || b == 11 || b == 12 {
+            if b == ' ' { cur_col += 1 }
+            in_word = false
+            i += 1
+            continue
+        }
+        if !in_word {
+            in_word = true
+            words += 1
+        }
+        // Advance one UTF-8 scalar
+        let slen = std.text.scalar_len(b)
+        let step = if slen == 0 { 1 } else { slen }
+        cur_col += 1
+        i += step
+    }
+    if cur_col > max_line {
+        max_line = cur_col
+    }
+    WcCounts { lines, words, chars, bytes, max_line }
+}
+
+priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let flags = WcFlags { lines: false, words: false, chars: false, bytes: false, max_line: false }
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--lines" { flags.lines = true; continue }
+            if a == "--words" { flags.words = true; continue }
+            if a == "--bytes" { flags.bytes = true; continue }
+            if a == "--chars" { flags.chars = true; continue }
+            if a == "--max-line-length" { flags.max_line = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'l' { flags.lines = true }
+                else if c == 'w' { flags.words = true }
+                else if c == 'c' { flags.bytes = true }
+                else if c == 'm' { flags.chars = true }
+                else if c == 'L' { flags.max_line = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "wc: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        files.push(a.clone())
+    }
+    if !flags.lines && !flags.words && !flags.chars && !flags.bytes && !flags.max_line {
+        flags.lines = true
+        flags.words = true
+        flags.bytes = true
+    }
+    let num_fields: u64 = (if flags.lines { 1 } else { 0 })
+        + (if flags.words { 1 } else { 0 })
+        + (if flags.chars { 1 } else { 0 })
+        + (if flags.bytes { 1 } else { 0 })
+        + (if flags.max_line { 1 } else { 0 })
+
+    let err = ""
+    let code: i32 = 0
+    if files.is_empty() {
+        let c = fs_wc_count(stdin)
+        let width: u64 = if num_fields == 1 { 1 } else { 7 }
+        let line = fs_wc_format_row(flags, c, width, .None)
+        return CmdResult { exit_code: 0, stdout: line, stderr: "" }
+    }
+
+    let rows: Vec<(str, Option<WcCounts>)> = []
+    let total = WcCounts { lines: 0, words: 0, chars: 0, bytes: 0, max_line: 0 }
+    let has_stdin = false
+    for f in files {
+        if f == "-" {
+            has_stdin = true
+            let c = fs_wc_count(stdin)
+            total.lines += c.lines
+            total.words += c.words
+            total.chars += c.chars
+            total.bytes += c.bytes
+            if c.max_line > total.max_line { total.max_line = c.max_line }
+            rows.push((f.clone(), .Some(c)))
+            continue
+        }
+        let abs = st.vfs.resolve(st.cwd, f)
+        let data = try {
+            st.vfs.read_file(abs)?
+        } catch {
+            VfsError.IsDir { .. } => {
+                err.push("wc: $f: Is a directory\n")
+                code = 1
+                rows.push((f.clone(), .Some(WcCounts { lines: 0, words: 0, chars: 0, bytes: 0, max_line: 0 })))
+                continue
+            }
+            VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("wc: $f: No such file or directory\n")
+                code = 1
+                rows.push((f.clone(), .None))
+                continue
+            }
+        }
+        let c = fs_wc_count(data)
+        total.lines += c.lines
+        total.words += c.words
+        total.chars += c.chars
+        total.bytes += c.bytes
+        if c.max_line > total.max_line { total.max_line = c.max_line }
+        rows.push((f.clone(), .Some(c)))
+    }
+
+    let width: u64 = if files.len() == 1 && num_fields == 1 && !has_stdin {
+        1
+    } else if has_stdin {
+        let w = std.text.decimal_len(total.bytes)
+        if w < 7 { 7 } else { w }
+    } else {
+        let w = std.text.decimal_len(total.bytes)
+        if std.text.decimal_len(total.lines) > w { w = std.text.decimal_len(total.lines) }
+        if std.text.decimal_len(total.words) > w { w = std.text.decimal_len(total.words) }
+        if std.text.decimal_len(total.chars) > w { w = std.text.decimal_len(total.chars) }
+        if std.text.decimal_len(total.max_line) > w { w = std.text.decimal_len(total.max_line) }
+        if w == 0 { 1 } else { w }
+    }
+
+    let out = ""
+    for (fname, maybe_c) in rows {
+        if maybe_c is .Some(c) {
+            out.push(fs_wc_format_row(flags, c, width, .Some(fname.clone())))
+        }
+    }
+    if files.len() > 1 {
+        out.push(fs_wc_format_row(flags, total, width, .Some("total")))
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_wc_format_row(flags: WcFlags, c: WcCounts, width: u64, label: Option<str>) -> str {
+    let parts: Vec<str> = []
+    if flags.lines { parts.push(fs_pad_left(std.text.show(c.lines), width)) }
+    if flags.words { parts.push(fs_pad_left(std.text.show(c.words), width)) }
+    if flags.chars { parts.push(fs_pad_left(std.text.show(c.chars), width)) }
+    if flags.bytes { parts.push(fs_pad_left(std.text.show(c.bytes), width)) }
+    if flags.max_line { parts.push(fs_pad_left(std.text.show(c.max_line), width)) }
+    let out = std.text.join(parts, " ")
+    if label is .Some(name) {
+        out.push(" ")
+        out.push(name)
+    }
+    out.push("\n")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 12. Upgraded cp
+// ---------------------------------------------------------------------------
+
+priv fn fs_cp(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let recursive = false
+    let no_clobber = false
+    let verbose = false
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--recursive" { recursive = true; continue }
+            if a == "--force" { continue }
+            if a == "--no-clobber" { no_clobber = true; continue }
+            if a == "--verbose" { verbose = true; continue }
+            if a == "--archive" { recursive = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'r' || c == 'R' || c == 'a' { recursive = true }
+                else if c == 'f' || c == 'p' || c == 'P' || c == 'L' { }
+                else if c == 'n' { no_clobber = true }
+                else if c == 'v' { verbose = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "cp: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cp: missing file operand\n" }
+    }
+    if paths.len() == 1 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cp: missing destination file operand after '${paths[0]}'\n" }
+    }
+    let dst_raw = paths[paths.len() - 1].clone()
+    let dst_abs = st.vfs.resolve(st.cwd, dst_raw)
+    let dst_is_dir = st.vfs.is_dir(dst_abs)
+    if paths.len() > 2 && !dst_is_dir {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "cp: target '$dst_raw' is not a directory\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for i in 0..(paths.len() - 1) {
+        let src_raw = paths[i]
+        let src_abs = st.vfs.resolve(st.cwd, src_raw)
+        if !st.vfs.exists(src_abs) {
+            err.push("cp: cannot stat '$src_raw': No such file or directory\n")
+            code = 1
+            continue
+        }
+        let target_abs = if dst_is_dir {
+            normalize_path(dst_abs, base_name(src_abs))
+        } else {
+            normalize_path("/", dst_abs)
+        }
+        let target_disp = if dst_is_dir {
+            fs_join_display_path(dst_raw, base_name(src_abs))
+        } else {
+            fs_copy_str(dst_raw)
+        }
+        if st.vfs.is_dir(src_abs) {
+            if !recursive {
+                err.push("cp: -r not specified; omitting directory '$src_raw'\n")
+                code = 1
+                continue
+            }
+            let src_prefix = if src_abs == "/" { "/" } else { "${src_abs}/" }
+            if target_abs == src_abs || target_abs.starts_with(src_prefix) {
+                err.push("cp: cannot copy a directory, '$src_raw', into itself, '$target_disp'\n")
+                code = 1
+                continue
+            }
+            let src_p = CpPath { abs: src_abs, disp: src_raw.clone() }
+            let dst_p = CpPath { abs: target_abs, disp: target_disp }
+            if !fs_cp_dir_rec(mut st, src_p, dst_p, no_clobber, verbose, mut out, mut err) {
+                code = 1
+            }
+        } else {
+            if no_clobber && st.vfs.exists(target_abs) {
+                continue
+            }
+            let data = st.vfs.files.lookup(src_abs) ?? ""
+            let ok = try {
+                st.vfs.write_file(target_abs, data)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cp: cannot create regular file '$target_disp'\n")
+                    code = 1
+                    false
+                }
+            }
+            if ok && verbose {
+                out.push("'$src_raw' -> '$target_disp'\n")
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+priv fn fs_copy_str(s: str) -> str {
+    let out = ""
+    out.push(s)
+    out
+}
+
+priv struct CpPath {
+    abs: str
+    disp: str
+}
+
+priv fn fs_cp_dir_rec(
+    mut st: ShellState,
+    src: CpPath,
+    dst: CpPath,
+    no_clobber: bool,
+    verbose: bool,
+    mut out: str,
+    mut err: str
+) -> bool {
+    if !st.vfs.is_dir(dst.abs) {
+        let mk_ok = try {
+            st.vfs.mkdir(dst.abs, false)?
+            true
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("cp: cannot create directory '${dst.disp}'\n")
+                false
+            }
+        }
+        if !mk_ok { return false }
+        if verbose {
+            out.push("'${src.disp}' -> '${dst.disp}'\n")
+        }
+    }
+    let entries = try {
+        st.vfs.list_dir(src.abs, true)?
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => return false
+    }
+    let all_ok = true
+    for e in entries {
+        let cs_abs = if src.abs == "/" { "/${e}" } else { "${src.abs}/${e}" }
+        let cs_disp = fs_join_display_path(src.disp, e)
+        let cd_abs = if dst.abs == "/" { "/${e}" } else { "${dst.abs}/${e}" }
+        let cd_disp = fs_join_display_path(dst.disp, e)
+        if st.vfs.is_dir(cs_abs) {
+            let cs = CpPath { abs: cs_abs, disp: cs_disp }
+            let cd = CpPath { abs: cd_abs, disp: cd_disp }
+            if !fs_cp_dir_rec(mut st, cs, cd, no_clobber, verbose, mut out, mut err) {
+                all_ok = false
+            }
+        } else {
+            if no_clobber && st.vfs.exists(cd_abs) {
+                continue
+            }
+            let data = st.vfs.files.lookup(cs_abs) ?? ""
+            let ok = try {
+                st.vfs.write_file(cd_abs, data)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("cp: cannot create regular file '$cd_disp'\n")
+                    all_ok = false
+                    false
+                }
+            }
+            if ok && verbose {
+                out.push("'$cs_disp' -> '$cd_disp'\n")
+            }
+        }
+    }
+    all_ok
+}
+
+// ---------------------------------------------------------------------------
+// 13. Upgraded mv
+// ---------------------------------------------------------------------------
+
+priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let no_clobber = false
+    let verbose = false
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--force" { continue }
+            if a == "--no-clobber" { no_clobber = true; continue }
+            if a == "--verbose" { verbose = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'f' { no_clobber = false }
+                else if c == 'n' { no_clobber = true }
+                else if c == 'v' { verbose = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "mv: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mv: missing file operand\n" }
+    }
+    if paths.len() == 1 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mv: missing destination file operand after '${paths[0]}'\n" }
+    }
+    let dst_raw = paths[paths.len() - 1].clone()
+    let dst_abs = st.vfs.resolve(st.cwd, dst_raw)
+    let dst_is_dir = st.vfs.is_dir(dst_abs)
+    if paths.len() > 2 && !dst_is_dir {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mv: target '$dst_raw' is not a directory\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for i in 0..(paths.len() - 1) {
+        let src_raw = paths[i]
+        let src_abs = st.vfs.resolve(st.cwd, src_raw)
+        if !st.vfs.exists(src_abs) {
+            err.push("mv: cannot stat '$src_raw': No such file or directory\n")
+            code = 1
+            continue
+        }
+        let target_abs = if dst_is_dir {
+            normalize_path(dst_abs, base_name(src_abs))
+        } else {
+            normalize_path("/", dst_abs)
+        }
+        let target_disp = if dst_is_dir {
+            fs_join_display_path(dst_raw, base_name(src_abs))
+        } else {
+            fs_copy_str(dst_raw)
+        }
+        if src_abs == target_abs {
+            continue
+        }
+        if no_clobber && st.vfs.exists(target_abs) {
+            continue
+        }
+        if st.vfs.is_dir(src_abs) {
+            let src_prefix = if src_abs == "/" { "/" } else { "${src_abs}/" }
+            if target_abs.starts_with(src_prefix) {
+                err.push("mv: cannot move '$src_raw' to a subdirectory of itself, '$target_disp'\n")
+                code = 1
+                continue
+            }
+            if st.vfs.is_file(target_abs) {
+                err.push("mv: cannot overwrite non-directory '$target_disp' with directory '$src_raw'\n")
+                code = 1
+                continue
+            }
+            let dummy_out = ""
+            let src_p = CpPath { abs: src_abs.clone(), disp: src_raw.clone() }
+            let dst_p = CpPath { abs: target_abs, disp: target_disp.clone() }
+            if !fs_cp_dir_rec(mut st, src_p, dst_p, false, false, mut dummy_out, mut err) {
+                code = 1
+                continue
+            }
+            let _ = try {
+                st.vfs.remove(src_abs, true, true)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    code = 1
+                }
+            }
+            if verbose {
+                out.push("renamed '$src_raw' -> '$target_disp'\n")
+            }
+        } else {
+            if st.vfs.is_dir(target_abs) {
+                err.push("mv: cannot overwrite directory '$target_disp' with non-directory\n")
+                code = 1
+                continue
+            }
+            let data = st.vfs.files.lookup(src_abs) ?? ""
+            let wrote = try {
+                st.vfs.write_file(target_abs, data)?
+                true
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("mv: cannot move '$src_raw' to '$target_disp': No such file or directory\n")
+                    code = 1
+                    false
+                }
+            }
+            if wrote {
+                let _ = try {
+                    st.vfs.remove(src_abs, false, true)?
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        code = 1
+                    }
+                }
+                if verbose {
+                    out.push("renamed '$src_raw' -> '$target_disp'\n")
+                }
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 14. Upgraded rm
+// ---------------------------------------------------------------------------
+
+priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let recursive = false
+    let force = false
+    let dir_flag = false
+    let verbose = false
+    let paths: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--recursive" { recursive = true; continue }
+            if a == "--force" { force = true; continue }
+            if a == "--dir" { dir_flag = true; continue }
+            if a == "--verbose" { verbose = true; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'r' || c == 'R' { recursive = true }
+                else if c == 'f' { force = true }
+                else if c == 'd' { dir_flag = true }
+                else if c == 'v' { verbose = true }
+                else if c == 'i' || c == 'I' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "rm: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        paths.push(a.clone())
+    }
+    if paths.is_empty() {
+        if force {
+            return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+        }
+        return CmdResult { exit_code: 1, stdout: "", stderr: "rm: missing operand\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        if abs == "/" {
+            err.push("rm: it is dangerous to operate recursively on '/'\n")
+            code = 1
+            continue
+        }
+        if !st.vfs.exists(abs) {
+            if !force {
+                err.push("rm: cannot remove '$p': No such file or directory\n")
+                code = 1
+            }
+            continue
+        }
+        if st.vfs.is_dir(abs) {
+            if !recursive && !dir_flag {
+                err.push("rm: cannot remove '$p': Is a directory\n")
+                code = 1
+                continue
+            }
+            if !recursive && dir_flag && !fs_is_dir_empty(st.vfs, abs) {
+                err.push("rm: cannot remove '$p': Directory not empty\n")
+                code = 1
+                continue
+            }
+            let _ = try {
+                st.vfs.remove(abs, true, force)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("rm: cannot remove '$p'\n")
+                    code = 1
+                    continue
+                }
+            }
+            if verbose {
+                out.push("removed directory '$p'\n")
+            }
+        } else {
+            let _ = try {
+                st.vfs.remove(abs, false, force)?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("rm: cannot remove '$p'\n")
+                    code = 1
+                    continue
+                }
+            }
+            if verbose {
+                out.push("removed '$p'\n")
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Upgraded mkdir
+// ---------------------------------------------------------------------------
+
+priv fn fs_mkdir(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let parents = false
+    let verbose = false
+    let paths: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-m" || a == "--mode") {
+            if i + 1 >= args.len() {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "mkdir: option requires an argument -- 'm'\n" }
+            }
+            i += 2
+            continue
+        }
+        if !end_opts && a.starts_with("--mode=") {
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--parents" { parents = true; i += 1; continue }
+            if a == "--verbose" { verbose = true; i += 1; continue }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'p' { parents = true; j += 1 }
+                else if c == 'v' { verbose = true; j += 1 }
+                else if c == 'm' {
+                    if j + 1 < a.len() {
+                        j = a.len()
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        j = a.len()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "mkdir: option requires an argument -- 'm'\n" }
+                    }
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "mkdir: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        paths.push(a.clone())
+        i += 1
+    }
+    if paths.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "mkdir: missing operand\n" }
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for p in paths {
+        let abs = st.vfs.resolve(st.cwd, p)
+        if parents {
+            let parts = split_segments(abs)
+            let cur = ""
+            let failed = for seg in parts {
+                cur.push("/")
+                cur.push(seg)
+                if st.vfs.is_file(cur) {
+                    err.push("mkdir: cannot create directory '$p': File exists\n")
+                    code = 1
+                    break true
+                }
+                if !st.vfs.is_dir(cur) {
+                    let mk_ok = try {
+                        st.vfs.mkdir(cur, false)?
+                        true
+                    } catch {
+                        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                            err.push("mkdir: cannot create directory '$p'\n")
+                            code = 1
+                            false
+                        }
+                    }
+                    if !mk_ok {
+                        break true
+                    }
+                    if verbose {
+                        out.push("mkdir: created directory '$cur'\n")
+                    }
+                }
+            } else {
+                false
+            }
+            if failed { continue }
+        } else {
+            let ok = try {
+                st.vfs.mkdir(abs, false)?
+                true
+            } catch {
+                VfsError.AlreadyExists { .. } => {
+                    err.push("mkdir: cannot create directory '$p': File exists\n")
+                    code = 1
+                    false
+                }
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("mkdir: cannot create directory '$p': No such file or directory\n")
+                    code = 1
+                    false
+                }
+            }
+            if ok && verbose {
+                out.push("mkdir: created directory '$p'\n")
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 16. Upgraded touch
+// ---------------------------------------------------------------------------
+
+priv fn fs_touch(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let no_create = false
+    let files: Vec<str> = []
+    let i: u64 = 0
+    let end_opts = false
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" {
+            end_opts = true
+            i += 1
+            continue
+        }
+        if !end_opts && (a == "-t" || a == "-d" || a == "-r" || a == "--date" || a == "--reference") {
+            if i + 1 >= args.len() {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "touch: option requires an argument -- '$a'\n" }
+            }
+            i += 2
+            continue
+        }
+        if !end_opts && (a.starts_with("--date=") || a.starts_with("--reference=")) {
+            i += 1
+            continue
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--no-create" { no_create = true; i += 1; continue }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'c' { no_create = true }
+                else if c == 'a' || c == 'm' || c == 'f' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "touch: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "touch: missing file operand\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for p in files {
+        let abs = st.vfs.resolve(st.cwd, p)
+        if st.vfs.exists(abs) {
+            continue
+        }
+        if no_create {
+            continue
+        }
+        let _ = try {
+            st.vfs.write_file(abs, "")?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("touch: cannot touch '$p': No such file or directory\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 17. chmod
+// ---------------------------------------------------------------------------
+
+priv fn fs_is_chmod_mode(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    // Octal mode like 755, 0644
+    let all_oct = for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '7' {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_oct && s.len() <= 4 {
+        return true
+    }
+    // Symbolic mode like +x, -w, u+rx, go-w, a=r, u+x,g-w
+    let clauses = s.split(",")
+    for cl in clauses {
+        if cl.is_empty() { return false }
+        let idx: u64 = 0
+        while idx < cl.len() {
+            let c = cl.byte(idx)
+            if c == 'u' || c == 'g' || c == 'o' || c == 'a' {
+                idx += 1
+            } else {
+                break
+            }
+        }
+        if idx >= cl.len() { return false }
+        let has_op = false
+        while idx < cl.len() {
+            let op = cl.byte(idx)
+            if op != '+' && op != '-' && op != '=' {
+                return false
+            }
+            has_op = true
+            idx += 1
+            while idx < cl.len() {
+                let p = cl.byte(idx)
+                if p == 'r' || p == 'w' || p == 'x' || p == 'X' || p == 's' || p == 't' || p == 'u' || p == 'g' || p == 'o' {
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+        }
+        if !has_op { return false }
+    }
+    true
+}
+
+priv fn fs_chmod(st: ShellState, args: Vec<str>) -> CmdResult {
+    let silent = false
+    let mode: Option<str> = .None
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" {
+            end_opts = true
+            continue
+        }
+        if !end_opts && mode.is_none() && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--recursive" || a == "--verbose" || a == "--changes" { continue }
+            if a == "--silent" || a == "--quiet" { silent = true; continue }
+            // Distinguish mode like -x / -rw from options like -R / -f / -v
+            if fs_is_chmod_mode(a) && a != "-f" && a != "-v" && a != "-c" && a != "-R" {
+                mode = .Some(a.clone())
+                end_opts = true
+                continue
+            }
+            let is_flag = for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'R' || c == 'v' || c == 'c' || c == 'f' {
+                    if c == 'f' { silent = true }
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if is_flag {
+                continue
+            }
+        }
+        if mode.is_none() {
+            mode = .Some(a.clone())
+            end_opts = true
+        } else {
+            files.push(a.clone())
+        }
+    }
+    let .Some(m) = mode else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "chmod: missing operand\n" }
+    }
+    if !fs_is_chmod_mode(m) {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "chmod: invalid mode: '$m'\n" }
+    }
+    if files.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "chmod: missing operand after '$m'\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        let abs = st.vfs.resolve(st.cwd, f)
+        if !st.vfs.exists(abs) {
+            if !silent {
+                err.push("chmod: cannot access '$f': No such file or directory\n")
+            }
+            code = 1
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
