@@ -1332,12 +1332,13 @@ priv fn grep_collect_targets(
             match collect_vfs_files_recursive(st, ".") {
                 .Ok(paths) => {
                     for p in paths {
-                        if !grep_passes_filters(p, opts.includes, opts.excludes) {
+                        let disp = if p.starts_with("./") { slice_str(p, 2, p.len()) } else { p.clone() }
+                        if !grep_passes_filters(disp, opts.includes, opts.excludes) {
                             continue
                         }
                         let abs = st.vfs.resolve(st.cwd, p)
                         match read_vfs_file(st, abs) {
-                            .Ok(data) => targets.push(GrepTarget { name: p.clone(), data })
+                            .Ok(data) => targets.push(GrepTarget { name: disp, data })
                             .Err(_) => {}
                         }
                     }

@@ -111,6 +111,7 @@ pub fn Vfs.new(root: str) -> Vfs {
     let norm_root = normalize_path("/", root)
     let dirs = Set.new<str>()
     dirs.insert("/")
+    dirs.insert("/tmp")
     let parts = split_segments(norm_root)
     let cur = ""
     for seg in parts {

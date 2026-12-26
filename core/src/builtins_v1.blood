@@ -1437,7 +1437,7 @@ priv fn v1_date_base_epoch(st: ShellState) -> i64 {
             return ep
         }
     }
-    DEFAULT_VIRTUAL_EPOCH
+    st.virtual_epoch
 }
 
 priv fn v1_parse_ymd_token(tok: str) -> Option<(i64, u64, u64)> {

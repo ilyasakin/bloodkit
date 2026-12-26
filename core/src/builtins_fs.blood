@@ -327,6 +327,7 @@ priv enum FindExpr {
     And { lhs: Box<FindExpr>, rhs: Box<FindExpr> }
     Or { lhs: Box<FindExpr>, rhs: Box<FindExpr> }
     Print { nul: bool }
+    Prune
     Delete
     Exec { cmd: str, argv: Vec<str>, batch_id: Option<u64> }
 }
@@ -422,6 +423,7 @@ priv fn FindParser.parse_primary(mut p: FindParser) -> FindExpr {
     if tok == "-true" { return FindExpr.True }
     if tok == "-false" { return FindExpr.False }
     if tok == "-empty" { return FindExpr.Empty }
+    if tok == "-prune" { return FindExpr.Prune }
     if tok == "-print" {
         p.cfg.has_action = true
         return FindExpr.Print { nul: false }
@@ -599,6 +601,7 @@ priv struct FindRuntime {
     stderr: str
     exit_code: i32
     batches: Vec<Vec<str>>
+    pruned: bool
 }
 
 priv fn fs_find(mut st: ShellState, args: Vec<str>) -> CmdResult {
@@ -658,6 +661,7 @@ priv fn fs_find(mut st: ShellState, args: Vec<str>) -> CmdResult {
         stderr: ""
         exit_code: 0
         batches
+        pruned: false
     }
 
     for p in paths {
@@ -716,11 +720,12 @@ priv fn fs_find_walk(
         .None => true
     }
 
+    rt.pruned = false
     if !cfg.depth_first && can_eval {
         let _ = fs_find_eval(mut st, mut rt, expr, disp_path, abs_path)
     }
 
-    if !st.vfs.is_symlink(abs_path) && st.vfs.is_dir(abs_path) && !at_max {
+    if !rt.pruned && !st.vfs.is_symlink(abs_path) && st.vfs.is_dir(abs_path) && !at_max {
         let entries = try {
             st.vfs.list_dir(abs_path, true)?
         } catch {
@@ -817,6 +822,10 @@ priv fn fs_find_eval(
             } else {
                 rt.stdout.push("\n")
             }
+            true
+        }
+        FindExpr.Prune => {
+            rt.pruned = true
             true
         }
         FindExpr.Delete => {

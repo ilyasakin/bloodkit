@@ -118,8 +118,14 @@ pub fn ShellState.new_with_config(
     let norm_cwd = normalize_path("/", cwd)
     let vfs = Vfs.new(norm_cwd)
     for f in files {
-        vfs.seed_file(f.path, f.content)
+        vfs.seed_file_encoded(f.path, f.content, f.encoding)
     }
+    vfs.set_limits(
+        limits.effective_max_vfs_bytes(),
+        limits.effective_max_file_size(),
+        limits.effective_max_file_count()
+    )
+    vfs.set_read_only(policy.read_only_paths.clone(), policy.read_only_prefixes.clone())
     let sip_key = derive_sip_key(norm_cwd, virtual_epoch)
     let vars = Map.new<str, str>()
     let secure_vars = std.SecureMap.with_key<str, str>(sip_key)
@@ -183,6 +189,12 @@ pub fn ShellState.configure(
     st.max_steps = limits.effective_max_steps()
     st.policy = policy.clone()
     st.virtual_epoch = virtual_epoch
+    st.vfs.set_limits(
+        limits.effective_max_vfs_bytes(),
+        limits.effective_max_file_size(),
+        limits.effective_max_file_count()
+    )
+    st.vfs.set_read_only(policy.read_only_paths.clone(), policy.read_only_prefixes.clone())
 }
 
 priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
@@ -1030,6 +1042,7 @@ priv fn ShellState.eval_unary_test(st: ShellState, op: str, val: str) -> bool {
         return false
     }
     let abs = st.vfs.resolve(st.cwd, val)
+    if op == "-L" || op == "-h" { return st.vfs.is_symlink(abs) }
     if op == "-e" || op == "-a" { return st.vfs.exists(abs) }
     if op == "-f" { return st.vfs.is_file(abs) }
     if op == "-d" { return st.vfs.is_dir(abs) }
@@ -1470,7 +1483,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.truncate_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd1 = FdTarget.FileWrite { path: abs }
                 }
@@ -1492,7 +1505,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.touch_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd1 = FdTarget.FileAppend { path: abs }
                 }
@@ -1513,7 +1526,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.truncate_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd2 = FdTarget.FileWrite { path: abs }
                 }
@@ -1535,7 +1548,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.touch_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd2 = FdTarget.FileAppend { path: abs }
                 }
@@ -1558,7 +1571,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.truncate_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd1 = FdTarget.FileWrite { path: abs.clone() }
                     fd2 = FdTarget.FileWrite { path: abs }
@@ -1582,7 +1595,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                         return EvalResult.err(1, msg)
                     }
                     if !st.touch_vfs_file(abs) {
-                        return EvalResult.err(1, "bloodkit: $name: No such file or directory\n")
+                        return EvalResult.err(1, st.vfs_redir_error(name))
                     }
                     fd1 = FdTarget.FileAppend { path: abs.clone() }
                     fd2 = FdTarget.FileAppend { path: abs }
@@ -1644,6 +1657,13 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
         stderr: term_err
         flow: res.flow
     }
+}
+
+priv fn ShellState.vfs_redir_error(mut st: ShellState, name: str) -> str {
+    if st.vfs.take_guard_error() is .Some(ge) {
+        return "bloodkit: ${ge.message()}\n"
+    }
+    "bloodkit: $name: No such file or directory\n"
 }
 
 priv fn ShellState.truncate_vfs_file(mut st: ShellState, abs: str) -> bool {
@@ -4289,13 +4309,19 @@ priv fn ArithParser.skip_until_colon(mut ap: ArithParser) -> Result<(), str> {
 
 priv fn ArithParser.skip_ternary_branch(mut ap: ArithParser) -> () {
     let paren: u64 = 0
+    let q_depth: u64 = 0
     while ap.pos < ap.src.len() {
         let c = ap.src.byte(ap.pos)
         if c == '(' { paren += 1 }
         else if c == ')' {
             if paren == 0 { break }
             paren -= 1
-        } else if (c == ',' || c == ':') && paren == 0 {
+        } else if c == '?' && paren == 0 {
+            q_depth += 1
+        } else if c == ':' && paren == 0 {
+            if q_depth == 0 { break }
+            q_depth -= 1
+        } else if c == ',' && paren == 0 && q_depth == 0 {
             break
         }
         ap.pos += 1

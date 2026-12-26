@@ -21,6 +21,7 @@ pub fn dispatch_misc_builtin(mut st: ShellState, name: str, args: Vec<str>, stdi
         "xxd" => .Some(misc_xxd(st, args, stdin))
         "sha256sum" => .Some(misc_sha256sum(st, args, stdin))
         "cksum" => .Some(misc_cksum(st, args, stdin))
+        "cmp" => .Some(misc_cmp(st, args, stdin))
         "test" => .Some(misc_test(st, args, false))
         "[" => .Some(misc_test(st, args, true))
         _ => .None
@@ -2217,11 +2218,144 @@ priv fn misc_is_known_cmd(name: str) -> bool {
         | "[" | "exit" | "find" | "basename" | "dirname" | "realpath" | "readlink" | "stat" | "du"
         | "rmdir" | "tree" | "chmod" | "xargs" | "tee" | "seq" | "expr" | "base64" | "mktemp"
         | "printenv" | "yes" | "sleep" | "which" | "whoami" | "uname" | "tac" | "od" | "xxd"
-        | "sha256sum" | "cksum" | "grep" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "sort"
+        | "sha256sum" | "cksum" | "cmp" | "grep" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "sort"
         | "uniq" | "cut" | "tr" | "rev" | "paste" | "diff" | "comm" | "join" | "nl" | "fold"
         | "fmt" | "expand" | "unexpand" | "column" | "strings" | "ln" | "patch" | "date" => true
         _ => false
     }
+}
+
+priv fn misc_cmp_read(st: ShellState, name: str, stdin: str) -> Result<Vec<u8>, str> {
+    if name == "-" {
+        return .Ok(std.bytes.of_str(stdin))
+    }
+    let abs = st.vfs.resolve(st.cwd, name)
+    try {
+        .Ok(st.vfs.read_file_bytes_checked(abs)?)
+    } catch {
+        VfsGuardError.ReadOnly { path } => .Err("cmp: $path: Permission denied\n")
+        VfsGuardError.LimitExceeded { reason } => .Err("cmp: $reason\n")
+        VfsGuardError.TooManyLinks { path } => .Err("cmp: $path: Too many levels of symbolic links\n")
+        VfsError.IsDir { .. } => .Err("cmp: $name: Is a directory\n")
+        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            .Err("cmp: $name: No such file or directory\n")
+        }
+    }
+}
+
+priv fn misc_cmp(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let silent = false
+    let verbose = false
+    let limit: Option<u64> = .None
+    let skip1: u64 = 0
+    let skip2: u64 = 0
+    let operands: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a == "--silent" || !end_opts && a == "--quiet" { silent = true; i += 1; continue }
+        if !end_opts && a == "--verbose" { verbose = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' && !a.starts_with("--") {
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 's' { silent = true }
+                else if c == 'l' { verbose = true }
+                else if c == 'b' { }
+                else if c == 'n' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "cmp: option requires an argument -- 'n'\n" }
+                    }
+                    limit = misc_parse_u64(val)
+                    break
+                } else if c == 'i' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "cmp: option requires an argument -- 'i'\n" }
+                    }
+                    let parts = val.split(":")
+                    skip1 = misc_parse_u64(parts[0]) ?? 0
+                    skip2 = if parts.len() > 1 { misc_parse_u64(parts[1]) ?? 0 } else { skip1 }
+                    break
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "cmp: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        operands.push(a.clone())
+        i += 1
+    }
+    if operands.is_empty() {
+        return CmdResult { exit_code: 2, stdout: "", stderr: "cmp: missing operand\n" }
+    }
+    let f1 = operands[0]
+    let f2 = if operands.len() >= 2 { operands[1] } else { "-" }
+    if operands.len() >= 3 { skip1 = misc_parse_u64(operands[2]) ?? skip1 }
+    if operands.len() >= 4 { skip2 = misc_parse_u64(operands[3]) ?? skip2 }
+
+    let b1 = match misc_cmp_read(st, f1, stdin) {
+        .Ok(v) => v
+        .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: if silent { "" } else { m } }
+    }
+    let b2 = match misc_cmp_read(st, f2, stdin) {
+        .Ok(v) => v
+        .Err(m) => return CmdResult { exit_code: 2, stdout: "", stderr: if silent { "" } else { m } }
+    }
+
+    let len1 = if skip1 < b1.len() { b1.len() - skip1 } else { 0 }
+    let len2 = if skip2 < b2.len() { b2.len() - skip2 } else { 0 }
+    let max_cmp = if len1 < len2 { len1 } else { len2 }
+    if limit is .Some(lim) {
+        if lim < max_cmp { max_cmp = lim }
+    }
+
+    let out = ""
+    let line_num: u64 = 1
+    let differed = false
+    for idx in 0..max_cmp {
+        let c1 = b1[skip1 + idx]
+        let c2 = b2[skip2 + idx]
+        if c1 != c2 {
+            differed = true
+            if silent {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "" }
+            }
+            if verbose {
+                let o1 = fmt_octal_u64(c1.to_u64())
+                let o2 = fmt_octal_u64(c2.to_u64())
+                out.push("${idx + 1} $o1 $o2\n")
+            } else {
+                out.push("$f1 $f2 differ: byte ${idx + 1}, line $line_num\n")
+                return CmdResult { exit_code: 1, stdout: out, stderr: "" }
+            }
+        }
+        if c1 == '\n' {
+            line_num += 1
+        }
+    }
+
+    let eff1 = match limit { .Some(lim) => if lim < len1 { lim } else { len1 }, .None => len1 }
+    let eff2 = match limit { .Some(lim) => if lim < len2 { lim } else { len2 }, .None => len2 }
+    if eff1 != eff2 {
+        let shorter = if eff1 < eff2 { f1 } else { f2 }
+        let err_msg = if silent { "" } else { "cmp: EOF on $shorter after byte $max_cmp\n" }
+        return CmdResult { exit_code: 1, stdout: out, stderr: err_msg }
+    }
+    CmdResult { exit_code: if differed { 1 } else { 0 }, stdout: out, stderr: "" }
 }
 
 priv fn misc_which(args: Vec<str>) -> CmdResult {

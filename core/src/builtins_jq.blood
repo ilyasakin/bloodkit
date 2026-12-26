@@ -558,6 +558,10 @@ priv enum JqTok {
     PipeEq
     PlusEq
     MinusEq
+    StarEq
+    SlashEq
+    PctEq
+    AltEq
     Ident { name: str }
     Var { name: str }
     Format { name: str }
@@ -662,7 +666,9 @@ priv fn jq_tokenize(src: str) -> Result<Vec<JqTok>, str> {
             continue
         }
         let nxt: u8 = if i + 1 < n { src.byte(i + 1) } else { 0 }
+        let nxt2: u8 = if i + 2 < n { src.byte(i + 2) } else { 0 }
         if c == '.' && nxt == '.' { toks.push(JqTok.DotDot); i += 2; continue }
+        if c == '/' && nxt == '/' && nxt2 == '=' { toks.push(JqTok.AltEq); i += 3; continue }
         if c == '/' && nxt == '/' { toks.push(JqTok.Alt); i += 2; continue }
         if c == '=' && nxt == '=' { toks.push(JqTok.EqEq); i += 2; continue }
         if c == '!' && nxt == '=' { toks.push(JqTok.NotEq); i += 2; continue }
@@ -671,6 +677,9 @@ priv fn jq_tokenize(src: str) -> Result<Vec<JqTok>, str> {
         if c == '|' && nxt == '=' { toks.push(JqTok.PipeEq); i += 2; continue }
         if c == '+' && nxt == '=' { toks.push(JqTok.PlusEq); i += 2; continue }
         if c == '-' && nxt == '=' { toks.push(JqTok.MinusEq); i += 2; continue }
+        if c == '*' && nxt == '=' { toks.push(JqTok.StarEq); i += 2; continue }
+        if c == '/' && nxt == '=' { toks.push(JqTok.SlashEq); i += 2; continue }
+        if c == '%' && nxt == '=' { toks.push(JqTok.PctEq); i += 2; continue }
 
         if c == '$' && i + 1 < n && (is_alpha_byte(src.byte(i + 1)) || src.byte(i + 1) == '_') {
             i += 1
@@ -816,6 +825,10 @@ priv fn JqParser.parse_update(mut p: JqParser) -> Result<JqExpr, str> {
         JqTok.Eq => "="
         JqTok.PlusEq => "+="
         JqTok.MinusEq => "-="
+        JqTok.StarEq => "*="
+        JqTok.SlashEq => "/="
+        JqTok.PctEq => "%="
+        JqTok.AltEq => "//="
         _ => return .Ok(lhs)
     }
     p.advance()
@@ -1764,51 +1777,222 @@ priv fn jq_eval_if_branches(
     .Ok(out)
 }
 
-priv fn jq_eval_update(op: str, path: JqExpr, rhs: JqExpr, input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
-    match path {
-        JqExpr.Identity => {
-            if op == "|=" || op == "=" {
-                return jq_eval(rhs, input, env)
+priv fn jq_apply_update_op(op: str, cur: JVal, rhs: JqExpr, root_input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
+    if op == "|=" {
+        return jq_eval(rhs, cur, env)
+    }
+    if op == "=" {
+        return jq_eval(rhs, root_input, env)
+    }
+    let rvs = match jq_eval(rhs, root_input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let out: Vec<JVal> = []
+    for rv in rvs {
+        if op == "+=" {
+            match jq_eval_add(cur, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+        } else if op == "-=" {
+            match jq_eval_sub(cur, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+        } else if op == "*=" {
+            match jq_eval_mul(cur, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+        } else if op == "/=" {
+            match jq_eval_div(cur, rv) { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
+        } else if op == "%=" {
+            let a = match cur { JVal.Num { val, .. } => val, _ => return .Err("jq: error: cannot modulo non-number") }
+            let b = match rv { JVal.Num { val, .. } => val, _ => return .Err("jq: error: cannot modulo non-number") }
+            if b == 0.0 { return .Err("jq: error: division by zero") }
+            let ai = a.to_i64()
+            let bi = b.to_i64()
+            out.push(JVal.Num { val: (ai % bi).to_f64(), raw: "" })
+        } else if op == "//=" {
+            if jval_is_truthy(cur) {
+                out.push(cur.clone())
+            } else {
+                out.push(rv.clone())
             }
-            let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
-            let out: Vec<JVal> = []
-            for rv in rvs {
-                let res = if op == "+=" { jq_eval_add(input, rv) } else { jq_eval_sub(input, rv) }
-                match res { .Ok(v) => out.push(v), .Err(m) => return .Err(m) }
-            }
-            .Ok(out)
+        } else {
+            return .Err("jq: error: unsupported update operator $op")
         }
-        JqExpr.Field { base: JqExpr.Identity, name, .. } => {
-            let entries = match input {
+    }
+    .Ok(out)
+}
+
+priv enum JqPathStep {
+    Key { name: str }
+    Idx { index: i64 }
+}
+
+priv fn jq_extract_path_steps(path: JqExpr, root_input: JVal, env: Map<str, JVal>) -> Result<Vec<JqPathStep>, str> {
+    match path {
+        JqExpr.Identity => .Ok([])
+        JqExpr.Field { base, name, .. } => {
+            let steps = jq_extract_path_steps(base, root_input, env)?
+            steps.push(JqPathStep.Key { name: name.clone() })
+            .Ok(steps)
+        }
+        JqExpr.Index { base, idx, .. } => {
+            let steps = jq_extract_path_steps(base, root_input, env)?
+            let ivs = match jq_eval(idx, root_input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if ivs.is_empty() {
+                return .Err("jq: error: empty index expression")
+            }
+            match ivs[0] {
+                JVal.Str { text } => steps.push(JqPathStep.Key { name: text.clone() })
+                JVal.Num { val, .. } => steps.push(JqPathStep.Idx { index: val.to_i64() })
+                other => return .Err("jq: error: Cannot index with ${jval_type_name(other)}")
+            }
+            .Ok(steps)
+        }
+        _ => .Err("jq: error: unsupported update path")
+    }
+}
+
+priv fn jq_update_at_steps(
+    target: JVal,
+    steps: Vec<JqPathStep>,
+    depth: u64,
+    op: str,
+    rhs: JqExpr,
+    root_input: JVal,
+    env: Map<str, JVal>,
+) -> Result<Option<JVal>, str> {
+    if depth >= steps.len() {
+        let new_vs = jq_apply_update_op(op, target, rhs, root_input, env)?
+        if new_vs.is_empty() {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(new_vs[0].clone()))
+    }
+    match steps[depth] {
+        JqPathStep.Key { name } => {
+            let entries = match target {
                 JVal.Obj { entries: e } => e.clone()
                 JVal.Null => []
                 other => return .Err("jq: error: Cannot update field of ${jval_type_name(other)}")
             }
             let cur = jval_obj_get(entries, name) ?? JVal.Null
-            let new_vs = if op == "|=" {
-                match jq_eval(rhs, cur, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
-            } else if op == "=" {
-                match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
-            } else {
-                let rvs = match jq_eval(rhs, input, env) { .Ok(v) => v, .Err(m) => return .Err(m) }
-                let tmp: Vec<JVal> = []
-                for rv in rvs {
-                    let r = if op == "+=" { jq_eval_add(cur, rv) } else { jq_eval_sub(cur, rv) }
-                    match r { .Ok(v) => tmp.push(v), .Err(m) => return .Err(m) }
+            let updated = jq_update_at_steps(cur, steps, depth + 1, op, rhs, root_input, env)?
+            match updated {
+                .None => {
+                    let kept: Vec<(str, JVal)> = []
+                    for (k, v) in entries {
+                        if k != name { kept.push((k.clone(), v.clone())) }
+                    }
+                    .Ok(.Some(JVal.Obj { entries: kept }))
                 }
-                tmp
+                .Some(nv) => {
+                    jval_obj_set(mut entries, name, nv)
+                    .Ok(.Some(JVal.Obj { entries }))
+                }
             }
-            if new_vs.is_empty() {
+        }
+        JqPathStep.Idx { index } => {
+            let items = match target {
+                JVal.Arr { items: it } => it.clone()
+                JVal.Null => []
+                other => return .Err("jq: error: Cannot index ${jval_type_name(other)} with number")
+            }
+            let eff_idx: i64 = if index < 0 { items.len().to_i64() + index } else { index }
+            if eff_idx < 0 {
+                return .Err("jq: error: Out of bounds negative array index")
+            }
+            let u_idx = eff_idx.to_u64()
+            let cur = if u_idx < items.len() { items[u_idx].clone() } else { JVal.Null }
+            let updated = jq_update_at_steps(cur, steps, depth + 1, op, rhs, root_input, env)?
+            match updated {
+                .None => {
+                    if u_idx < items.len() {
+                        let kept: Vec<JVal> = []
+                        for i in 0..items.len() {
+                            if i != u_idx { kept.push(items[i].clone()) }
+                        }
+                        return .Ok(.Some(JVal.Arr { items: kept }))
+                    }
+                    .Ok(.Some(JVal.Arr { items }))
+                }
+                .Some(nv) => {
+                    if items.len() <= u_idx {
+                        items.reserve((u_idx + 1) - items.len())
+                        while items.len() <= u_idx {
+                            items.push(JVal.Null)
+                        }
+                    }
+                    items[u_idx] = nv
+                    .Ok(.Some(JVal.Arr { items }))
+                }
+            }
+        }
+    }
+}
+
+priv fn jq_delete_at_steps(target: JVal, steps: Vec<JqPathStep>, depth: u64) -> Result<JVal, str> {
+    if depth >= steps.len() {
+        return .Ok(JVal.Null)
+    }
+    let is_leaf = depth + 1 == steps.len()
+    match steps[depth] {
+        JqPathStep.Key { name } => {
+            let entries = match target {
+                JVal.Obj { entries: e } => e.clone()
+                JVal.Null => return .Ok(JVal.Null)
+                other => return .Err("jq: error: Cannot delete field from ${jval_type_name(other)}")
+            }
+            if is_leaf {
                 let kept: Vec<(str, JVal)> = []
                 for (k, v) in entries {
                     if k != name { kept.push((k.clone(), v.clone())) }
                 }
-                return .Ok([JVal.Obj { entries: kept }])
+                return .Ok(JVal.Obj { entries: kept })
             }
-            jval_obj_set(mut entries, name, new_vs[0].clone())
-            .Ok([JVal.Obj { entries }])
+            if jval_obj_get(entries, name) is .Some(child) {
+                let nv = jq_delete_at_steps(child, steps, depth + 1)?
+                jval_obj_set(mut entries, name, nv)
+            }
+            .Ok(JVal.Obj { entries })
         }
-        _ => .Err("jq: error: unsupported update path")
+        JqPathStep.Idx { index } => {
+            let items = match target {
+                JVal.Arr { items: it } => it.clone()
+                JVal.Null => return .Ok(JVal.Null)
+                other => return .Err("jq: error: Cannot delete index from ${jval_type_name(other)}")
+            }
+            let eff_idx: i64 = if index < 0 { items.len().to_i64() + index } else { index }
+            if eff_idx < 0 || eff_idx.to_u64() >= items.len() {
+                return .Ok(JVal.Arr { items })
+            }
+            let u_idx = eff_idx.to_u64()
+            if is_leaf {
+                let kept: Vec<JVal> = []
+                for i in 0..items.len() {
+                    if i != u_idx { kept.push(items[i].clone()) }
+                }
+                return .Ok(JVal.Arr { items: kept })
+            }
+            items[u_idx] = jq_delete_at_steps(items[u_idx].clone(), steps, depth + 1)?
+            .Ok(JVal.Arr { items })
+        }
+    }
+}
+
+priv fn jq_eval_del_expr(target: JVal, path_expr: JqExpr, root_input: JVal, env: Map<str, JVal>) -> Result<JVal, str> {
+    match path_expr {
+        JqExpr.Comma { lhs, rhs } => {
+            let mid = jq_eval_del_expr(target, lhs, root_input, env)?
+            jq_eval_del_expr(mid, rhs, root_input, env)
+        }
+        _ => {
+            let steps = jq_extract_path_steps(path_expr, root_input, env)?
+            jq_delete_at_steps(target, steps, 0)
+        }
+    }
+}
+
+priv fn jq_eval_update(op: str, path: JqExpr, rhs: JqExpr, input: JVal, env: Map<str, JVal>) -> Result<Vec<JVal>, str> {
+    if path is JqExpr.Identity {
+        return jq_apply_update_op(op, input, rhs, input, env)
+    }
+    let steps = jq_extract_path_steps(path, input, env)?
+    match jq_update_at_steps(input.clone(), steps, 0, op, rhs, input, env)? {
+        .Some(v) => .Ok([v])
+        .None => .Ok([])
     }
 }
 
@@ -2358,6 +2542,11 @@ priv fn jq_eval_call(name: str, args: Vec<JqExpr>, input: JVal, env: Map<str, JV
             jval_obj_set(mut entries, kstr, v_val)
         }
         return .Ok([JVal.Obj { entries }])
+    }
+    if name == "del" {
+        if args.is_empty() { return .Err("jq: del requires 1 argument") }
+        let updated = jq_eval_del_expr(input.clone(), args[0], input, env)?
+        return .Ok([updated])
     }
     if name == "with_entries" {
         if args.is_empty() { return .Err("jq: with_entries requires 1 argument") }

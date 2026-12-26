@@ -4,6 +4,7 @@ namespace bloodkit
 pub struct FileEntry {
     path: str
     content: str
+    encoding: str = "utf8"
 }
 
 @derive(std.Json)

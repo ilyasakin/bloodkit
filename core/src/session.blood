@@ -318,7 +318,15 @@ priv fn format_vfs_path(root: str, abs_path: str) -> str {
     abs_path.clone()
 }
 
-priv fn diff_file_maps(root: str, before: Map<str, str>, after: Map<str, str>) -> Vec<ChangeEntry> {
+priv fn bytes_to_change_str(bytes: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => "base64:${encode_base64(bytes)}"
+    }
+}
+
+priv fn diff_file_maps(root: str, before: Map<str, Vec<u8>>, after: Map<str, Vec<u8>>) -> Vec<ChangeEntry> {
     let keys: Vec<str> = []
     let seen = Set.new<str>()
     for k in after.keys_view() {
@@ -339,11 +347,11 @@ priv fn diff_file_maps(root: str, before: Map<str, str>, after: Map<str, str>) -
         let prev = before.lookup(k)
         match (prev, now) {
             (.None, .Some(c)) => {
-                changes.push(ChangeEntry { path: disp, deleted: false, content: c })
+                changes.push(ChangeEntry { path: disp, deleted: false, content: bytes_to_change_str(c.view_of()) })
             }
             (.Some(old), .Some(c)) => {
-                if old != c {
-                    changes.push(ChangeEntry { path: disp, deleted: false, content: c })
+                if !(std.bytes.cmp(old.view_of(), c.view_of()) is Ordering.Equal) {
+                    changes.push(ChangeEntry { path: disp, deleted: false, content: bytes_to_change_str(c.view_of()) })
                 }
             }
             (.Some(_), .None) => {
@@ -355,7 +363,7 @@ priv fn diff_file_maps(root: str, before: Map<str, str>, after: Map<str, str>) -
     changes
 }
 
-priv fn collect_vfs_files(root: str, files: Map<str, str>) -> Vec<FileEntry> {
+priv fn collect_vfs_files(root: str, files: Map<str, Vec<u8>>) -> Vec<FileEntry> {
     let keys: Vec<str> = []
     for k in files.keys_view() {
         keys.push(k.clone())
@@ -363,11 +371,22 @@ priv fn collect_vfs_files(root: str, files: Map<str, str>) -> Vec<FileEntry> {
     keys.sort()
     let out: Vec<FileEntry> = []
     for k in keys {
-        if files.lookup(k) is .Some(content) {
-            out.push(FileEntry {
-                path: format_vfs_path(root, k)
-                content
-            })
+        if files.lookup(k) is .Some(raw) {
+            let entry = try {
+                let s = std.text.from_utf8_slice(raw.view_of())?
+                FileEntry {
+                    path: format_vfs_path(root, k)
+                    content: s
+                    encoding: "utf8"
+                }
+            } catch {
+                std.Malformed { .. } => FileEntry {
+                    path: format_vfs_path(root, k)
+                    content: encode_base64(raw.view_of())
+                    encoding: "base64"
+                }
+            }
+            out.push(entry)
         }
     }
     out

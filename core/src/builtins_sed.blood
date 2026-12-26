@@ -10,6 +10,7 @@ namespace bloodkit
 
 priv enum SedAddr {
     Line { num: u64 }
+    Step { first: u64, step: u64 }
     LastLine
     Regex { pattern: str, ignore_case: bool }
     RelOffset { delta: u64 }
@@ -152,6 +153,17 @@ priv fn SedParser.parse_addr(mut p: SedParser, allow_rel: bool) -> Result<Option
         let .Some(num) = parse_u64_strict(slice_str(p.src, start, p.pos)) else {
             return .Err("sed: invalid line address")
         }
+        if !allow_rel && !p.at_end() && p.peek() == '~' {
+            p.pos += 1
+            let s_start = p.pos
+            while !p.at_end() && is_digit_byte(p.peek()) {
+                p.pos += 1
+            }
+            let .Some(step) = parse_u64_strict(slice_str(p.src, s_start, p.pos)) else {
+                return .Err("sed: invalid step address")
+            }
+            return .Ok(.Some(SedAddr.Step { first: num, step }))
+        }
         return .Ok(.Some(SedAddr.Line { num }))
     }
     if ch == '/' || ch == '\\' {
@@ -171,7 +183,7 @@ priv fn SedParser.parse_addr(mut p: SedParser, allow_rel: bool) -> Result<Option
             .Err(m) => return .Err(m)
         }
         let ci = false
-        if !p.at_end() && (p.peek() == 'I' || p.peek() == 'i') {
+        if !p.at_end() && p.peek() == 'I' {
             ci = true
             p.pos += 1
         }
@@ -532,6 +544,15 @@ priv fn SedRuntime.eval_single_addr(
 ) -> Result<bool, str> {
     match addr {
         SedAddr.Line { num } => .Ok(line_num == num)
+        SedAddr.Step { first, step } => {
+            if step == 0 {
+                .Ok(line_num == first)
+            } else if line_num < first {
+                .Ok(false)
+            } else {
+                .Ok((line_num - first) % step == 0)
+            }
+        }
         SedAddr.LastLine => .Ok(is_last)
         SedAddr.RelOffset { .. } => .Ok(false)
         SedAddr.Regex { pattern, ignore_case } => {
@@ -573,7 +594,7 @@ priv fn SedRuntime.addr_matches(mut rt: SedRuntime, cmd: SedCmd) -> Result<(bool
                     let cid = cmd.id
                     if !rt.in_range[cid] {
                         let start_hit = match a1 {
-                            SedAddr.Line { num: 0 } => true
+                            SedAddr.Line { num: 0 } => line_num == 1
                             other => match rt.eval_single_addr(other, line_num, is_last) {
                                 .Ok(b) => b
                                 .Err(m) => return .Err(m)
@@ -888,14 +909,44 @@ priv fn SedRuntime.flush_appends(mut rt: SedRuntime) -> () {
     rt.append_queue = []
 }
 
+priv fn split_nul_raw(data: str) -> (Vec<str>, bool) {
+    if data.is_empty() {
+        return ([], false)
+    }
+    let ended_nul = data.byte(data.len() - 1) == 0
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data.byte(i) == 0 {
+            out.push(slice_str(data, start, i))
+            start = i + 1
+        }
+    }
+    if !ended_nul {
+        out.push(slice_str(data, start, data.len()))
+    }
+    (out, ended_nul)
+}
+
+priv fn sed_delim_str(null_data: bool) -> str {
+    if !null_data {
+        return "\n"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.to_str() ?? ""
+}
+
 priv fn sed_run_stream(
     data: str,
     cmds: Vec<SedCmd>,
     num_ids: u64,
     quiet: bool,
     extended: bool,
+    null_data: bool,
 ) -> Result<(str, i32), str> {
-    let (lines, ended_nl) = split_lines_raw(data)
+    let (lines, ended_nl) = if null_data { split_nul_raw(data) } else { split_lines_raw(data) }
+    let term_sep = sed_delim_str(null_data)
     let rt = SedRuntime {
         lines
         ended_nl
@@ -942,7 +993,7 @@ priv fn sed_run_stream(
             rt.out.push(rt.pattern_space)
             let is_last = rt.line_idx + 1 >= rt.lines.len()
             if !is_last || rt.ended_nl {
-                rt.out.push("\n")
+                rt.out.push(term_sep)
             }
         }
         rt.flush_appends()
@@ -954,6 +1005,7 @@ priv fn sed_run_stream(
 priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let quiet = false
     let extended = false
+    let null_data = false
     let in_place = false
     let backup_suffix = ""
     let scripts: Vec<str> = []
@@ -975,6 +1027,7 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
         if a == "--" { end_flags = true; i += 1; continue }
         if a == "--quiet" || a == "--silent" { quiet = true; i += 1; continue }
         if a == "--regexp-extended" { extended = true; i += 1; continue }
+        if a == "--null-data" { null_data = true; i += 1; continue }
         if a.starts_with("--in-place=") {
             in_place = true
             backup_suffix = slice_str(a, 11, a.len())
@@ -987,6 +1040,7 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
             let c = a.byte(j)
             if c == 'n' { quiet = true }
             else if c == 'E' || c == 'r' { extended = true }
+            else if c == 'z' { null_data = true }
             else if c == 'i' {
                 in_place = true
                 if j + 1 < a.len() {
@@ -1037,7 +1091,7 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
                 .Ok(d) => d
                 .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't read $f: No such file or directory\n" }
             }
-            let (result, code) = match sed_run_stream(orig, cmds, parser.next_id, quiet, extended) {
+            let (result, code) = match sed_run_stream(orig, cmds, parser.next_id, quiet, extended, null_data) {
                 .Ok(r) => r
                 .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: "$m\n" }
             }
@@ -1072,7 +1126,7 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
             }
         }
     }
-    match sed_run_stream(combined, cmds, parser.next_id, quiet, extended) {
+    match sed_run_stream(combined, cmds, parser.next_id, quiet, extended, null_data) {
         .Ok((out, code)) => CmdResult { exit_code: code, stdout: out, stderr: "" }
         .Err(m) => CmdResult { exit_code: 1, stdout: "", stderr: "$m\n" }
     }
