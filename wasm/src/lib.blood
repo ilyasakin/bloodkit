@@ -119,6 +119,60 @@ pub fn bloodkit_session_destroy(handle: u64) -> i32 {
     if std.hot.try_box_drop<bloodkit.Session>(handle) { 1 } else { 0 }
 }
 
+struct GatePendingOutput {
+    bytes: Vec<u8>
+}
+
+@export("bloodkit_gate_run")
+pub fn bloodkit_gate_run(input: [u8], mut out: [u8], mut pending_handle_out: [u64]) -> i64 {
+    let result = bloodkit.gate_run_binary(input)
+    let n = result.len()
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = result[i]
+        }
+        if !pending_handle_out.is_empty() {
+            pending_handle_out[0] = 0u64
+        }
+        return n.to_i64()
+    }
+    let pending = GatePendingOutput { bytes: result }
+    match std.hot.try_box_new_shared(move pending) {
+        .Ok(h) => {
+            if !pending_handle_out.is_empty() {
+                pending_handle_out[0] = h
+            }
+            -(n.to_i64())
+        }
+        .Err(_) => 0i64
+    }
+}
+
+@export("bloodkit_gate_read_output")
+pub fn bloodkit_gate_read_output(handle: u64, mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let copied = std.hot.try_with_box_mut<GatePendingOutput, i64>(handle) { mut p =>
+        let n = p.bytes.len()
+        if n > cap {
+            return -(n.to_i64())
+        }
+        for i in 0..n {
+            out[i] = p.bytes[i]
+        }
+        n.to_i64()
+    }
+    let n = copied ?? 0i64
+    if n >= 0 {
+        let _ = std.hot.try_box_drop<GatePendingOutput>(handle)
+    }
+    n
+}
+
+@export("bloodkit_gate_drop_output")
+pub fn bloodkit_gate_drop_output(handle: u64) -> i32 {
+    if std.hot.try_box_drop<GatePendingOutput>(handle) { 1 } else { 0 }
+}
+
 priv fn copy_out(s: str, mut out: [u8]) -> i64 {
     let n = s.len()
     if n > out.len() {

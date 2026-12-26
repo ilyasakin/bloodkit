@@ -11,6 +11,9 @@ Package {
             "bloodkit_session_snapshot",
             "bloodkit_session_reset",
             "bloodkit_session_destroy",
+            "bloodkit_gate_run",
+            "bloodkit_gate_read_output",
+            "bloodkit_gate_drop_output",
         ]
     }
     deps: [

@@ -1,0 +1,1423 @@
+namespace bloodkit
+
+// Extended pure-Blood (caps: []) coreutils for full coding-agent & Gate parity:
+// rg, truncate, iconv, join, column, expand, unexpand, md5sum, sha1sum, sha512sum,
+// hexdump, strings, file, fmt, bc, numfmt, envsubst, tsort.
+
+pub fn dispatch_ext_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: str) -> Option<CmdResult> {
+    match name {
+        "rg" => .Some(ext_rg(st, args, stdin))
+        "truncate" => .Some(ext_truncate(mut st, args))
+        "iconv" => .Some(ext_iconv(mut st, args, stdin))
+        "md5sum" => .Some(ext_hashsum(st, args, stdin, "md5sum", 0))
+        "sha1sum" => .Some(ext_hashsum(st, args, stdin, "sha1sum", 1))
+        "sha512sum" => .Some(ext_hashsum(st, args, stdin, "sha512sum", 2))
+        "hexdump" => .Some(ext_hexdump(st, args, stdin))
+        "strings" => .Some(ext_strings(st, args, stdin))
+        "file" => .Some(ext_file(st, args))
+        "expand" => .Some(ext_expand(st, args, stdin, false))
+        "unexpand" => .Some(ext_expand(st, args, stdin, true))
+        "fmt" => .Some(ext_fmt(st, args, stdin))
+        "column" => .Some(ext_column(st, args, stdin))
+        "join" => .Some(ext_join(st, args, stdin))
+        "bc" => .Some(ext_bc(st, args, stdin))
+        "numfmt" => .Some(ext_numfmt(args, stdin))
+        "envsubst" => .Some(ext_envsubst(st, args, stdin))
+        "tsort" => .Some(ext_tsort(st, args, stdin))
+        _ => .None
+    }
+}
+
+priv fn ext_read_bytes(st: ShellState, cmd: str, path: str, stdin: str) -> Result<Vec<u8>, str> {
+    if path == "-" {
+        return .Ok(std.bytes.of_str(stdin))
+    }
+    let abs = st.vfs.resolve(st.cwd, path)
+    if st.vfs.is_omitted(abs) {
+        return .Err("$cmd: $path: not loaded into bash (large or binary file); read it with the read tool\n")
+    }
+    try {
+        .Ok(st.vfs.read_file_bytes(abs)?)
+    } catch {
+        VfsError.IsDir { .. } => .Err("$cmd: $path: Is a directory\n")
+        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+            .Err("$cmd: $path: No such file or directory\n")
+        }
+    }
+}
+
+priv fn ext_read_text(st: ShellState, cmd: str, path: str, stdin: str) -> Result<str, str> {
+    let raw = ext_read_bytes(st, cmd, path, stdin)?
+    .Ok(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn ext_parse_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+// ---------------------------------------------------------------------------
+// 1. rg (ripgrep-compatible wrapper over grep engine)
+// ---------------------------------------------------------------------------
+
+priv fn ext_rg(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let grep_args: Vec<str> = ["-E", "-I"]
+    let files_only = false
+    let has_files = false
+    let has_pattern = false
+    let end_opts = false
+    let positionals: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--files" { files_only = true; i += 1; continue }
+            if a == "--files-with-matches" { grep_args.push("-l"); i += 1; continue }
+            if a == "--files-without-match" { grep_args.push("-L"); i += 1; continue }
+            if a == "--ignore-case" { grep_args.push("-i"); i += 1; continue }
+            if a == "--line-number" { grep_args.push("-n"); i += 1; continue }
+            if a == "--no-line-number" { i += 1; continue }
+            if a == "--count" { grep_args.push("-c"); i += 1; continue }
+            if a == "--invert-match" { grep_args.push("-v"); i += 1; continue }
+            if a == "--word-regexp" { grep_args.push("-w"); i += 1; continue }
+            if a == "--fixed-strings" { grep_args.push("-F"); i += 1; continue }
+            if a == "--only-matching" { grep_args.push("-o"); i += 1; continue }
+            if a == "--quiet" { grep_args.push("-q"); i += 1; continue }
+            if a == "--no-filename" { grep_args.push("-h"); i += 1; continue }
+            if a == "--with-filename" { grep_args.push("-H"); i += 1; continue }
+            if a == "--no-heading" || a == "--vimgrep" || a == "--hidden" || a == "--smart-case" || a == "-S" || a == "--no-ignore" || a == "--color=never" {
+                i += 1
+                continue
+            }
+            if a == "--color" && i + 1 < args.len() { i += 2; continue }
+            if (a == "-g" || a == "--glob") && i + 1 < args.len() {
+                let g = args[i + 1]
+                if g.starts_with("!") {
+                    grep_args.push("--exclude=${slice_str(g, 1, g.len())}")
+                } else {
+                    grep_args.push("--include=$g")
+                }
+                i += 2
+                continue
+            }
+            if a.starts_with("--glob=") {
+                let g = slice_str(a, 7, a.len())
+                if g.starts_with("!") {
+                    grep_args.push("--exclude=${slice_str(g, 1, g.len())}")
+                } else {
+                    grep_args.push("--include=$g")
+                }
+                i += 1
+                continue
+            }
+            if a == "-e" || a == "--regexp" {
+                if i + 1 >= args.len() {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "rg: option requires an argument -- '$a'\n" }
+                }
+                grep_args.push("-e")
+                grep_args.push(args[i + 1].clone())
+                has_pattern = true
+                i += 2
+                continue
+            }
+            if a == "-A" || a == "-B" || a == "-C" || a == "-m" || a == "--after-context" || a == "--before-context" || a == "--context" || a == "--max-count" {
+                if i + 1 >= args.len() {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "rg: option requires an argument -- '$a'\n" }
+                }
+                let flag = if a == "--after-context" { "-A" } else if a == "--before-context" { "-B" } else if a == "--context" { "-C" } else if a == "--max-count" { "-m" } else { a.clone() }
+                grep_args.push(flag)
+                grep_args.push(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("--") {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "rg: unrecognized option '$a'\n" }
+            }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'i' || c == 'n' || c == 'l' || c == 'L' || c == 'c' || c == 'v' || c == 'w' || c == 'F' || c == 'o' || c == 'q' || c == 'h' || c == 'H' || c == 'x' {
+                    grep_args.push("-${slice_str(a, j, j + 1)}")
+                } else if c == 'N' || c == 'S' || c == 'u' {
+                    // accepted no-ops
+                } else if c == 'e' || c == 'A' || c == 'B' || c == 'C' || c == 'm' || c == 'g' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 2, stdout: "", stderr: "rg: option requires an argument -- '${slice_str(a, j, j + 1)}'\n" }
+                    }
+                    if c == 'g' {
+                        if val.starts_with("!") {
+                            grep_args.push("--exclude=${slice_str(val, 1, val.len())}")
+                        } else {
+                            grep_args.push("--include=$val")
+                        }
+                    } else {
+                        if c == 'e' { has_pattern = true }
+                        grep_args.push("-${slice_str(a, j, j + 1)}")
+                        grep_args.push(val)
+                    }
+                    break
+                } else {
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "rg: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        positionals.push(a.clone())
+        i += 1
+    }
+    if files_only {
+        let roots: Vec<str> = if positionals.is_empty() { ["."] } else { positionals }
+        let out = ""
+        for r in roots {
+            if collect_vfs_files_recursive(st, r) is .Ok(paths) {
+                for p in paths {
+                    let disp = if r == "." && p.starts_with("./") { slice_str(p, 2, p.len()) } else { p.clone() }
+                    out.push("$disp\n")
+                }
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+    let idx: u64 = 0
+    if !has_pattern {
+        if positionals.is_empty() {
+            return CmdResult { exit_code: 2, stdout: "", stderr: "rg: missing pattern\n" }
+        }
+        grep_args.push("-e")
+        grep_args.push(positionals[0].clone())
+        idx = 1
+    }
+    if idx < positionals.len() {
+        has_files = true
+    }
+    grep_args.push("-r")
+    grep_args.push("--")
+    if has_files {
+        for k in idx..positionals.len() {
+            grep_args.push(positionals[k].clone())
+        }
+    }
+    builtin_grep(st, grep_args, stdin, true, false)
+}
+
+// ---------------------------------------------------------------------------
+// 2. truncate
+// ---------------------------------------------------------------------------
+
+priv fn ext_parse_size(raw: str) -> Option<(i8, u64)> {
+    if raw.is_empty() { return .None }
+    let sign: i8 = 0
+    let start: u64 = 0
+    let first = raw.byte(0)
+    if first == '+' { sign = 1; start = 1 }
+    else if first == '-' { sign = -1; start = 1 }
+    if start >= raw.len() { return .None }
+    let end = raw.len()
+    let mult: u64 = 1
+    let last = raw.byte(end - 1)
+    if last == 'K' || last == 'k' { mult = 1024; end -= 1 }
+    else if last == 'M' || last == 'm' { mult = 1048576; end -= 1 }
+    else if last == 'G' || last == 'g' { mult = 1073741824; end -= 1 }
+    let .Some(num) = ext_parse_u64(slice_str(raw, start, end)) else { return .None }
+    .Some((sign, num * mult))
+}
+
+priv fn ext_truncate(mut st: ShellState, args: Vec<str>) -> CmdResult {
+    let no_create = false
+    let size_spec: Option<str> = .None
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--no-create" { no_create = true; i += 1; continue }
+            if a == "--size" {
+                if i + 1 >= args.len() {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: option '--size' requires an argument\n" }
+                }
+                size_spec = .Some(args[i + 1].clone())
+                i += 2
+                continue
+            }
+            if a.starts_with("--size=") {
+                size_spec = .Some(slice_str(a, 7, a.len()))
+                i += 1
+                continue
+            }
+            if a.starts_with("--") {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: unrecognized option '$a'\n" }
+            }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'c' { no_create = true }
+                else if c == 's' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: option requires an argument -- 's'\n" }
+                    }
+                    size_spec = .Some(val)
+                    break
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    let .Some(spec) = size_spec else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: you must specify '--size'\n" }
+    }
+    let .Some((sign, amount)) = ext_parse_size(spec) else {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: invalid number: '$spec'\n" }
+    }
+    if files.is_empty() {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "truncate: missing file operand\n" }
+    }
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        let abs = st.vfs.resolve(st.cwd, f)
+        if st.vfs.is_read_only(abs) || st.vfs.is_omitted(abs) {
+            st.vfs.record_refused(abs)
+            err.push("truncate: cannot open '$f' for writing: read-only file (managed by the platform)\n")
+            code = 1
+            continue
+        }
+        if !st.vfs.is_file(abs) {
+            if no_create { continue }
+            let empty_data: Vec<u8> = []
+            let target_sz = if sign < 0 { 0u64 } else { amount }
+            let b = std.bytes.Bytes.with_capacity(target_sz)
+            for _ in 0..target_sz { b.push_byte(0u8) }
+            let _ = empty_data
+            try {
+                st.vfs.write_file_bytes(abs, std.bytes.Bytes.into_vec(move b))?
+            } catch {
+                VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("truncate: cannot open '$f' for writing\n")
+                    code = 1
+                }
+            }
+            continue
+        }
+        let existing = try {
+            st.vfs.read_file_bytes(abs)?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("truncate: cannot read '$f'\n")
+                code = 1
+                continue
+            }
+        }
+        let target_sz: u64 = if sign == 0 {
+            amount
+        } else if sign > 0 {
+            existing.len() + amount
+        } else {
+            if existing.len() > amount { existing.len() - amount } else { 0 }
+        }
+        let b = std.bytes.Bytes.with_capacity(target_sz)
+        let copy_len = if existing.len() < target_sz { existing.len() } else { target_sz }
+        for k in 0..copy_len {
+            b.push_byte(existing[k])
+        }
+        for _ in copy_len..target_sz {
+            b.push_byte(0u8)
+        }
+        try {
+            st.vfs.write_file_bytes(abs, std.bytes.Bytes.into_vec(move b))?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                err.push("truncate: cannot write '$f'\n")
+                code = 1
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: "", stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 3. iconv
+// ---------------------------------------------------------------------------
+
+priv fn ext_norm_encoding(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '-' || c == '_' || c == ' ' { continue }
+        out.push_byte(ascii_upper_byte(c))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ext_is_valid_enc(e: str) -> bool {
+    e == "UTF8" || e == "ASCII" || e == "USASCII" || e == "ISO88591" || e == "LATIN1"
+}
+
+priv fn ext_iconv(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let from_code = "UTF-8"
+    let to_code = "UTF-8"
+    let out_file: Option<str> = .None
+    let discard_invalid = false
+    let silent = false
+    let list_enc = false
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--silent" { silent = true; i += 1; continue }
+            if a == "--list" { list_enc = true; i += 1; continue }
+            if a == "--from-code" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: option '--from-code' requires an argument\n" } }
+                from_code = args[i + 1].clone(); i += 2; continue
+            }
+            if a.starts_with("--from-code=") { from_code = slice_str(a, 12, a.len()); i += 1; continue }
+            if a == "--to-code" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: option '--to-code' requires an argument\n" } }
+                to_code = args[i + 1].clone(); i += 2; continue
+            }
+            if a.starts_with("--to-code=") { to_code = slice_str(a, 10, a.len()); i += 1; continue }
+            if a == "--output" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: option '--output' requires an argument\n" } }
+                out_file = .Some(args[i + 1].clone()); i += 2; continue
+            }
+            if a.starts_with("--output=") { out_file = .Some(slice_str(a, 9, a.len())); i += 1; continue }
+            if a.starts_with("--") {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: unrecognized option '$a'\n" }
+            }
+            let j: u64 = 1
+            while j < a.len() {
+                let c = a.byte(j)
+                if c == 'c' { discard_invalid = true }
+                else if c == 's' { silent = true }
+                else if c == 'l' { list_enc = true }
+                else if c == 'f' || c == 't' || c == 'o' {
+                    let val = if j + 1 < a.len() {
+                        slice_str(a, j + 1, a.len())
+                    } else if i + 1 < args.len() {
+                        i += 1
+                        args[i].clone()
+                    } else {
+                        return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: option requires an argument -- '${slice_str(a, j, j + 1)}'\n" }
+                    }
+                    if c == 'f' { from_code = val }
+                    else if c == 't' { to_code = val }
+                    else { out_file = .Some(val) }
+                    break
+                } else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if list_enc {
+        return CmdResult { exit_code: 0, stdout: "UTF-8//\nASCII//\nISO-8859-1//\nLATIN1//\n", stderr: "" }
+    }
+    let nf = ext_norm_encoding(from_code)
+    let nt = ext_norm_encoding(to_code)
+    if !ext_is_valid_enc(nf) {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: conversion from `$from_code' is not supported\n" }
+    }
+    if !ext_is_valid_enc(nt) {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: conversion to `$to_code' is not supported\n" }
+    }
+    let raw_in = std.bytes.Bytes.new()
+    if files.is_empty() {
+        raw_in.push_str(stdin)
+    } else {
+        for f in files {
+            match ext_read_bytes(st, "iconv", f, stdin) {
+                .Ok(d) => raw_in.push_bytes(d.view_of())
+                .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            }
+        }
+    }
+    let in_bytes = std.bytes.Bytes.into_vec(move raw_in)
+    let out_bytes: Vec<u8> = if nf == nt || (nf == "ASCII" && nt == "UTF8") {
+        if nf == "UTF8" && !discard_invalid {
+            let valid = try {
+                std.bytes.validate_utf8(in_bytes.view_of())?
+                true
+            } catch {
+                std.Malformed { .. } => false
+            }
+            if !valid {
+                let msg = if silent { "" } else { "iconv: illegal input sequence\n" }
+                return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            }
+        }
+        in_bytes
+    } else if (nf == "ISO88591" || nf == "LATIN1") && nt == "UTF8" {
+        let b = std.bytes.Bytes.with_capacity(in_bytes.len())
+        for byte_val in in_bytes {
+            awk_push_utf8_scalar(mut b, byte_val.to_u32())
+        }
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        let text = std.text.from_utf8_lossy(in_bytes.view_of())
+        let b = std.bytes.Bytes.with_capacity(text.len())
+        for cp in text.chars() {
+            if (nt == "ASCII" || nt == "USASCII") && cp >= 128 {
+                if !discard_invalid {
+                    let msg = if silent { "" } else { "iconv: illegal input sequence\n" }
+                    return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+                }
+            } else if cp <= 255 {
+                b.push_byte(cp.to_u8())
+            } else if !discard_invalid {
+                let msg = if silent { "" } else { "iconv: illegal input sequence\n" }
+                return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            }
+        }
+        std.bytes.Bytes.into_vec(move b)
+    }
+    if out_file is .Some(of) {
+        let abs = st.vfs.resolve(st.cwd, of)
+        if st.vfs.is_read_only(abs) || st.vfs.is_omitted(abs) {
+            st.vfs.record_refused(abs)
+            return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: cannot open output file '$of': read-only file\n" }
+        }
+        try {
+            st.vfs.write_file_bytes(abs, out_bytes)?
+        } catch {
+            VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "iconv: cannot open output file '$of'\n" }
+            }
+        }
+        return CmdResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    CmdResult { exit_code: 0, stdout: std.text.from_utf8_lossy(out_bytes.view_of()), stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 4. md5sum / sha1sum / sha512sum
+// ---------------------------------------------------------------------------
+
+priv fn ext_hash_hex(data: [u8], kind: u8) -> str {
+    if kind == 0 {
+        let h = std.crypto.md5(data)
+        return std.enc.hex_str(h)
+    }
+    if kind == 1 {
+        let h = std.crypto.sha1(data)
+        return std.enc.hex_str(h)
+    }
+    let h = std.crypto.sha512(data)
+    std.enc.hex_str(h)
+}
+
+priv fn ext_hashsum(st: ShellState, args: Vec<str>, stdin: str, cmd: str, kind: u8) -> CmdResult {
+    let check = false
+    let binary = false
+    let files: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" { end_opts = true; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "--check" { check = true; continue }
+            if a == "--binary" { binary = true; continue }
+            if a == "--text" || a == "--quiet" || a == "--status" || a == "--warn" { continue }
+            if a.starts_with("--") {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "$cmd: unrecognized option '$a'\n" }
+            }
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'c' { check = true }
+                else if c == 'b' { binary = true }
+                else if c == 't' || c == 'w' { }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "$cmd: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
+            }
+            continue
+        }
+        files.push(a.clone())
+    }
+    if files.is_empty() {
+        files.push("-")
+    }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    if check {
+        for f in files {
+            match ext_read_text(st, cmd, f, stdin) {
+                .Err(msg) => { err.push(msg); code = 1 }
+                .Ok(txt) => {
+                    for line in txt.lines() {
+                        let trimmed = line.trim()
+                        if trimmed.is_empty() { continue }
+                        let sp = try { trimmed.find(" ")? } catch { NotFound {} => continue }
+                        let expected = slice_str(trimmed, 0, sp)
+                        let rest = slice_str(trimmed, sp + 1, trimmed.len())
+                        let fname = if rest.starts_with(" ") || rest.starts_with("*") {
+                            slice_str(rest, 1, rest.len())
+                        } else {
+                            rest
+                        }
+                        match ext_read_bytes(st, cmd, fname, stdin) {
+                            .Err(msg) => { err.push(msg); out.push("$fname: FAILED open or read\n"); code = 1 }
+                            .Ok(data) => {
+                                let got = ext_hash_hex(data.view_of(), kind)
+                                if got == expected {
+                                    out.push("$fname: OK\n")
+                                } else {
+                                    out.push("$fname: FAILED\n")
+                                    code = 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return CmdResult { exit_code: code, stdout: out, stderr: err }
+    }
+    let sep = if binary { " *" } else { "  " }
+    for f in files {
+        match ext_read_bytes(st, cmd, f, stdin) {
+            .Err(msg) => { err.push(msg); code = 1 }
+            .Ok(data) => {
+                let hex = ext_hash_hex(data.view_of(), kind)
+                out.push("$hex$sep$f\n")
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 5. hexdump
+// ---------------------------------------------------------------------------
+
+priv fn ext_hexdump(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let canonical = false
+    let skip: u64 = 0
+    let limit: Option<u64> = .None
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-C" || a == "--canonical" { canonical = true; i += 1; continue }
+            if a == "-v" || a == "--no-squeezing" { i += 1; continue }
+            if a == "-n" && i + 1 < args.len() { limit = ext_parse_u64(args[i + 1]); i += 2; continue }
+            if a == "-s" && i + 1 < args.len() { skip = ext_parse_u64(args[i + 1]) ?? 0; i += 2; continue }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "hexdump: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    let raw = std.bytes.Bytes.new()
+    if files.is_empty() {
+        raw.push_str(stdin)
+    } else {
+        for f in files {
+            match ext_read_bytes(st, "hexdump", f, stdin) {
+                .Ok(d) => raw.push_bytes(d.view_of())
+                .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            }
+        }
+    }
+    let data = std.bytes.Bytes.into_vec(move raw)
+    let start = if skip < data.len() { skip } else { data.len() }
+    let end = match limit {
+        .Some(l) => if start + l < data.len() { start + l } else { data.len() }
+        .None => data.len()
+    }
+    let out = ""
+    let pos = start
+    while pos < end {
+        let row_end = if pos + 16 < end { pos + 16 } else { end }
+        if canonical {
+            out.push(std.text.fmt_hex_u64(pos, 8))
+            out.push("  ")
+            for k in 0..16u64 {
+                if k == 8 { out.push(" ") }
+                if pos + k < row_end {
+                    out.push(std.text.fmt_hex_u64(data[pos + k].to_u64(), 2))
+                    out.push(" ")
+                } else {
+                    out.push("   ")
+                }
+            }
+            out.push(" |")
+            for k in pos..row_end {
+                let b = data[k]
+                if b >= 32 && b < 127 {
+                    let cb = std.bytes.Bytes.with_capacity(1)
+                    cb.push_byte(b)
+                    out.push(cb.to_str() ?? ".")
+                } else {
+                    out.push(".")
+                }
+            }
+            out.push("|\n")
+        } else {
+            out.push(std.text.fmt_hex_u64(pos, 7))
+            let k = pos
+            while k < row_end {
+                let lo = data[k].to_u64()
+                let hi: u64 = if k + 1 < row_end { data[k + 1].to_u64() } else { 0 }
+                out.push(" ")
+                out.push(std.text.fmt_hex_u64(lo + hi * 256, 4))
+                k += 2
+            }
+            out.push("\n")
+        }
+        pos = row_end
+    }
+    if end > start {
+        out.push(std.text.fmt_hex_u64(end, if canonical { 8 } else { 7 }))
+        out.push("\n")
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 6. strings
+// ---------------------------------------------------------------------------
+
+priv fn ext_strings(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let min_len: u64 = 4
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-n" || a == "--bytes" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "strings: option requires an argument -- '$a'\n" } }
+                min_len = ext_parse_u64(args[i + 1]) ?? 4
+                i += 2
+                continue
+            }
+            if a.starts_with("-n") && a.len() > 2 {
+                min_len = ext_parse_u64(slice_str(a, 2, a.len())) ?? 4
+                i += 1
+                continue
+            }
+            if a == "-a" || a == "--all" { i += 1; continue }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "strings: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() { files.push("-") }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        match ext_read_bytes(st, "strings", f, stdin) {
+            .Err(msg) => { err.push(msg); code = 1 }
+            .Ok(data) => {
+                let run = std.bytes.Bytes.new()
+                for b in data {
+                    if (b >= 32 && b < 127) || b == '\t' {
+                        run.push_byte(b)
+                    } else {
+                        if run.len() >= min_len {
+                            out.push(run.to_str() ?? "")
+                            out.push("\n")
+                        }
+                        run.clear()
+                    }
+                }
+                if run.len() >= min_len {
+                    out.push(run.to_str() ?? "")
+                    out.push("\n")
+                }
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 7. file
+// ---------------------------------------------------------------------------
+
+priv fn ext_file(st: ShellState, args: Vec<str>) -> CmdResult {
+    let brief = false
+    let files: Vec<str> = []
+    for a in args {
+        if a == "-b" || a == "--brief" { brief = true; continue }
+        if a.starts_with("-") && a != "-" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "file: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+    }
+    let out = ""
+    for f in files {
+        let abs = st.vfs.resolve(st.cwd, f)
+        let desc = if st.vfs.is_dir(abs) {
+            "directory"
+        } else if st.vfs.is_file(abs) {
+            let data = try { st.vfs.read_file_bytes(abs)? } catch { VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => [] }
+            if data.is_empty() {
+                "empty"
+            } else {
+                let has_nul = false
+                let has_high = false
+                for b in data {
+                    if b == 0 { has_nul = true; break }
+                    if b >= 128 { has_high = true }
+                }
+                if has_nul {
+                    "data"
+                } else if has_high {
+                    "UTF-8 Unicode text"
+                } else {
+                    "ASCII text"
+                }
+            }
+        } else {
+            "cannot open (No such file or directory)"
+        }
+        if brief {
+            out.push("$desc\n")
+        } else {
+            out.push("$f: $desc\n")
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 8. expand & unexpand
+// ---------------------------------------------------------------------------
+
+priv fn ext_expand(st: ShellState, args: Vec<str>, stdin: str, unexpand: bool) -> CmdResult {
+    let cmd = if unexpand { "unexpand" } else { "expand" }
+    let tabstop: u64 = 8
+    let all_flag = !unexpand
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-a" || a == "--all" { all_flag = true; i += 1; continue }
+            if a == "-i" || a == "--initial" { all_flag = false; i += 1; continue }
+            if a == "-t" || a == "--tabs" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "$cmd: option requires an argument -- '$a'\n" } }
+                tabstop = ext_parse_u64(args[i + 1]) ?? 8
+                if tabstop == 0 { tabstop = 8 }
+                i += 2
+                continue
+            }
+            if a.starts_with("-t") && a.len() > 2 {
+                tabstop = ext_parse_u64(slice_str(a, 2, a.len())) ?? 8
+                if tabstop == 0 { tabstop = 8 }
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "$cmd: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() { files.push("-") }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        match ext_read_text(st, cmd, f, stdin) {
+            .Err(msg) => { err.push(msg); code = 1 }
+            .Ok(txt) => {
+                let (lines, ended_nl) = split_lines_raw(txt)
+                for li in 0..lines.len() {
+                    let line = lines[li]
+                    if !unexpand {
+                        let col: u64 = 0
+                        let leading = true
+                        for k in 0..line.len() {
+                            let c = line.byte(k)
+                            if c == '\t' && (all_flag || leading) {
+                                let spaces = tabstop - (col % tabstop)
+                                for _ in 0..spaces { out.push(" ") }
+                                col += spaces
+                            } else {
+                                if c != ' ' { leading = false }
+                                out.push(slice_str(line, k, k + 1))
+                                col += 1
+                            }
+                        }
+                    } else {
+                        let col: u64 = 0
+                        let spaces: u64 = 0
+                        let leading = true
+                        for k in 0..line.len() {
+                            let c = line.byte(k)
+                            if c == ' ' && (all_flag || leading) {
+                                spaces += 1
+                                col += 1
+                                if col % tabstop == 0 {
+                                    out.push("\t")
+                                    spaces = 0
+                                }
+                            } else {
+                                for _ in 0..spaces { out.push(" ") }
+                                spaces = 0
+                                if c != '\t' { leading = false }
+                                out.push(slice_str(line, k, k + 1))
+                                col = if c == '\t' { col + (tabstop - (col % tabstop)) } else { col + 1 }
+                            }
+                        }
+                        for _ in 0..spaces { out.push(" ") }
+                    }
+                    if li + 1 < lines.len() || ended_nl { out.push("\n") }
+                }
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 9. fmt
+// ---------------------------------------------------------------------------
+
+priv fn ext_fmt(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let width: u64 = 75
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-w" || a == "--width" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "fmt: option requires an argument -- '$a'\n" } }
+                width = ext_parse_u64(args[i + 1]) ?? 75
+                i += 2
+                continue
+            }
+            if a.starts_with("-w") && a.len() > 2 {
+                width = ext_parse_u64(slice_str(a, 2, a.len())) ?? 75
+                i += 1
+                continue
+            }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "fmt: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() { files.push("-") }
+    let out = ""
+    let err = ""
+    let code: i32 = 0
+    for f in files {
+        match ext_read_text(st, "fmt", f, stdin) {
+            .Err(msg) => { err.push(msg); code = 1 }
+            .Ok(txt) => {
+                let cur = ""
+                for line in txt.lines() {
+                    let trimmed = line.trim()
+                    if trimmed.is_empty() {
+                        if !cur.is_empty() { out.push("$cur\n"); cur = "" }
+                        out.push("\n")
+                        continue
+                    }
+                    for w in trimmed.split(" ") {
+                        if w.is_empty() { continue }
+                        if cur.is_empty() {
+                            cur = w.clone()
+                        } else if cur.len() + 1 + w.len() <= width {
+                            cur.push(" ")
+                            cur.push(w)
+                        } else {
+                            out.push("$cur\n")
+                            cur = w.clone()
+                        }
+                    }
+                }
+                if !cur.is_empty() { out.push("$cur\n") }
+            }
+        }
+    }
+    CmdResult { exit_code: code, stdout: out, stderr: err }
+}
+
+// ---------------------------------------------------------------------------
+// 10. column
+// ---------------------------------------------------------------------------
+
+priv fn ext_column(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let table_mode = false
+    let sep = " "
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-t" || a == "--table" { table_mode = true; i += 1; continue }
+            if a == "-s" || a == "--separator" {
+                if i + 1 >= args.len() { return CmdResult { exit_code: 1, stdout: "", stderr: "column: option requires an argument -- '$a'\n" } }
+                sep = args[i + 1].clone(); i += 2; continue
+            }
+            if a.starts_with("-s") && a.len() > 2 { sep = slice_str(a, 2, a.len()); i += 1; continue }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "column: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.is_empty() { files.push("-") }
+    let lines: Vec<str> = []
+    for f in files {
+        match ext_read_text(st, "column", f, stdin) {
+            .Err(msg) => return CmdResult { exit_code: 1, stdout: "", stderr: msg }
+            .Ok(txt) => {
+                for l in txt.lines() {
+                    if !l.is_empty() { lines.push(l.clone()) }
+                }
+            }
+        }
+    }
+    if !table_mode {
+        let out = ""
+        for l in lines { out.push("$l\n") }
+        return CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    }
+    let rows: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for l in lines {
+        let cols: Vec<str> = if sep == " " {
+            let raw = l.split(" ")
+            let filtered: Vec<str> = []
+            for p in raw { if !p.is_empty() { filtered.push(p.clone()) } }
+            filtered
+        } else {
+            l.split(sep)
+        }
+        if widths.len() < cols.len() {
+            widths.reserve(cols.len() - widths.len())
+            while widths.len() < cols.len() { widths.push(0) }
+        }
+        for ci in 0..cols.len() {
+            if cols[ci].len() > widths[ci] { widths[ci] = cols[ci].len() }
+        }
+        rows.push(cols)
+    }
+    let out = ""
+    for row in rows {
+        for ci in 0..row.len() {
+            out.push(row[ci])
+            if ci + 1 < row.len() {
+                let pad = widths[ci] - row[ci].len() + 2
+                for _ in 0..pad { out.push(" ") }
+            }
+        }
+        out.push("\n")
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 11. join
+// ---------------------------------------------------------------------------
+
+priv fn ext_join_split(line: str, sep: Option<u8>) -> Vec<str> {
+    if sep is .Some(d) {
+        let out: Vec<str> = []
+        let start: u64 = 0
+        for i in 0..line.len() {
+            if line.byte(i) == d {
+                out.push(slice_str(line, start, i))
+                start = i + 1
+            }
+        }
+        out.push(slice_str(line, start, line.len()))
+        return out
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        if i >= line.len() { break }
+        let start = i
+        while i < line.len() && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        out.push(slice_str(line, start, i))
+    }
+    out
+}
+
+priv fn ext_join(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let f1_idx: u64 = 1
+    let f2_idx: u64 = 1
+    let sep: Option<u8> = .None
+    let files: Vec<str> = []
+    let end_opts = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if !end_opts && a == "--" { end_opts = true; i += 1; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            if a == "-t" && i + 1 < args.len() {
+                if !args[i + 1].is_empty() { sep = .Some(args[i + 1].byte(0)) }
+                i += 2; continue
+            }
+            if a.starts_with("-t") && a.len() > 2 { sep = .Some(a.byte(2)); i += 1; continue }
+            if a == "-1" && i + 1 < args.len() { f1_idx = ext_parse_u64(args[i + 1]) ?? 1; i += 2; continue }
+            if a == "-2" && i + 1 < args.len() { f2_idx = ext_parse_u64(args[i + 1]) ?? 1; i += 2; continue }
+            return CmdResult { exit_code: 1, stdout: "", stderr: "join: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+        i += 1
+    }
+    if files.len() < 2 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "join: missing file operand\n" }
+    }
+    let t1 = match ext_read_text(st, "join", files[0], stdin) { .Ok(s) => s, .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m } }
+    let t2 = match ext_read_text(st, "join", files[1], stdin) { .Ok(s) => s, .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m } }
+    let lines1 = t1.lines()
+    let lines2 = t2.lines()
+    let out_sep = match sep {
+        .Some(d) => { let b = std.bytes.Bytes.with_capacity(1); b.push_byte(d); b.to_str() ?? " " }
+        .None => " "
+    }
+    let out = ""
+    let k1 = if f1_idx > 0 { f1_idx - 1 } else { 0 }
+    let k2 = if f2_idx > 0 { f2_idx - 1 } else { 0 }
+    for l1 in lines1 {
+        if l1.is_empty() { continue }
+        let p1 = ext_join_split(l1, sep)
+        if k1 >= p1.len() { continue }
+        let key = p1[k1]
+        for l2 in lines2 {
+            if l2.is_empty() { continue }
+            let p2 = ext_join_split(l2, sep)
+            if k2 < p2.len() && p2[k2] == key {
+                out.push(key)
+                for j in 0..p1.len() {
+                    if j != k1 { out.push(out_sep); out.push(p1[j]) }
+                }
+                for j in 0..p2.len() {
+                    if j != k2 { out.push(out_sep); out.push(p2[j]) }
+                }
+                out.push("\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 12. bc
+// ---------------------------------------------------------------------------
+
+priv struct BcParser {
+    src: str
+    pos: u64
+    scale: u64
+}
+
+priv fn BcParser.skip_ws(mut p: BcParser) -> () {
+    while p.pos < p.src.len() && (p.src.byte(p.pos) == ' ' || p.src.byte(p.pos) == '\t' || p.src.byte(p.pos) == '\r') {
+        p.pos += 1
+    }
+}
+
+priv fn BcParser.parse_expr(mut p: BcParser) -> f64 {
+    let lhs = p.parse_term()
+    while true {
+        p.skip_ws()
+        if p.pos >= p.src.len() { break }
+        let c = p.src.byte(p.pos)
+        if c == '+' { p.pos += 1; lhs = lhs + p.parse_term() }
+        else if c == '-' { p.pos += 1; lhs = lhs - p.parse_term() }
+        else { break }
+    }
+    lhs
+}
+
+priv fn BcParser.parse_term(mut p: BcParser) -> f64 {
+    let lhs = p.parse_factor()
+    while true {
+        p.skip_ws()
+        if p.pos >= p.src.len() { break }
+        let c = p.src.byte(p.pos)
+        if c == '*' { p.pos += 1; lhs = lhs * p.parse_factor() }
+        else if c == '/' {
+            p.pos += 1
+            let r = p.parse_factor()
+            if r != 0.0 {
+                if p.scale == 0 {
+                    lhs = (lhs / r).to_i64().to_f64()
+                } else {
+                    lhs = lhs / r
+                }
+            }
+        } else if c == '%' {
+            p.pos += 1
+            let r = p.parse_factor().to_i64()
+            if r != 0 { lhs = (lhs.to_i64() % r).to_f64() }
+        } else { break }
+    }
+    lhs
+}
+
+priv fn BcParser.parse_factor(mut p: BcParser) -> f64 {
+    p.skip_ws()
+    if p.pos >= p.src.len() { return 0.0 }
+    let c = p.src.byte(p.pos)
+    if c == '-' { p.pos += 1; return -p.parse_factor() }
+    if c == '+' { p.pos += 1; return p.parse_factor() }
+    if c == '(' {
+        p.pos += 1
+        let v = p.parse_expr()
+        p.skip_ws()
+        if p.pos < p.src.len() && p.src.byte(p.pos) == ')' { p.pos += 1 }
+        return v
+    }
+    let start = p.pos
+    while p.pos < p.src.len() && ((p.src.byte(p.pos) >= '0' && p.src.byte(p.pos) <= '9') || p.src.byte(p.pos) == '.') {
+        p.pos += 1
+    }
+    let raw = slice_str(p.src, start, p.pos)
+    try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0 }
+}
+
+priv fn ext_bc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let scale: u64 = 0
+    let files: Vec<str> = []
+    for a in args {
+        if a == "-l" || a == "--mathlib" { scale = 20; continue }
+        if a == "-q" || a == "--quiet" { continue }
+        if a.starts_with("-") && a != "-" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "bc: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+    }
+    let src = ""
+    if files.is_empty() {
+        src = stdin.clone()
+    } else {
+        for f in files {
+            match ext_read_text(st, "bc", f, stdin) {
+                .Ok(t) => src.push(t)
+                .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+            }
+        }
+    }
+    let out = ""
+    for line in src.lines() {
+        for stmt in line.split(";") {
+            let trimmed = stmt.trim()
+            if trimmed.is_empty() { continue }
+            if trimmed.starts_with("scale=") {
+                scale = ext_parse_u64(slice_str(trimmed, 6, trimmed.len()).trim()) ?? scale
+                continue
+            }
+            let p = BcParser { src: trimmed, pos: 0, scale }
+            let val = p.parse_expr()
+            if scale == 0 {
+                out.push(std.text.show(val.to_i64()))
+                out.push("\n")
+            } else {
+                out.push(std.text.show(val))
+                out.push("\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 13. numfmt
+// ---------------------------------------------------------------------------
+
+priv fn ext_numfmt(args: Vec<str>, stdin: str) -> CmdResult {
+    let to_mode = ""
+    let nums: Vec<str> = []
+    let end_opts = false
+    for a in args {
+        if !end_opts && a == "--" { end_opts = true; continue }
+        if !end_opts && a.starts_with("--to=") { to_mode = slice_str(a, 5, a.len()); continue }
+        if !end_opts && a.starts_with("-") && a != "-" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "numfmt: unrecognized option '$a'\n" }
+        }
+        nums.push(a.clone())
+    }
+    if nums.is_empty() {
+        for l in stdin.lines() {
+            let t = l.trim()
+            if !t.is_empty() { nums.push(t) }
+        }
+    }
+    let out = ""
+    let base: f64 = if to_mode == "si" { 1000.0 } else { 1024.0 }
+    let suffixes: Vec<str> = if to_mode == "iec-i" { ["", "Ki", "Mi", "Gi", "Ti"] } else { ["", "K", "M", "G", "T"] }
+    for n in nums {
+        let v = try { std.num.parse_f64(n)? } catch { std.Malformed { .. } => return CmdResult { exit_code: 2, stdout: "", stderr: "numfmt: invalid number: '$n'\n" } }
+        if to_mode.is_empty() {
+            out.push("$n\n")
+        } else {
+            let idx: u64 = 0
+            while v >= base && idx + 1 < suffixes.len() {
+                v = v / base
+                idx += 1
+            }
+            if idx == 0 {
+                out.push("${v.to_i64()}\n")
+            } else {
+                let rounded = ((v * 10.0) + 0.5).to_i64()
+                let whole = rounded / 10
+                let frac = rounded % 10
+                out.push("${whole}.${frac}${suffixes[idx]}\n")
+            }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 14. envsubst
+// ---------------------------------------------------------------------------
+
+priv fn ext_envsubst(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    for a in args {
+        if a.starts_with("-") && a != "-" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "envsubst: invalid option '$a'\n" }
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    let n = stdin.len()
+    while i < n {
+        if stdin.byte(i) == '$' && i + 1 < n {
+            if stdin.byte(i + 1) == '{' {
+                let j = i + 2
+                while j < n && stdin.byte(j) != '}' { j += 1 }
+                if j < n {
+                    let name = slice_str(stdin, i + 2, j)
+                    out.push(st.secure_vars.get_cloned(name) ?? st.vars.lookup(name) ?? "")
+                    i = j + 1
+                    continue
+                }
+            } else {
+                let c1 = stdin.byte(i + 1)
+                if is_alpha_byte(c1) || c1 == '_' {
+                    let j = i + 2
+                    while j < n && (is_alnum_byte(stdin.byte(j)) || stdin.byte(j) == '_') { j += 1 }
+                    let name = slice_str(stdin, i + 1, j)
+                    out.push(st.secure_vars.get_cloned(name) ?? st.vars.lookup(name) ?? "")
+                    i = j
+                    continue
+                }
+            }
+        }
+        out.push(slice_str(stdin, i, i + 1))
+        i += 1
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}
+
+// ---------------------------------------------------------------------------
+// 15. tsort
+// ---------------------------------------------------------------------------
+
+priv fn ext_tsort(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
+    let files: Vec<str> = []
+    for a in args {
+        if a.starts_with("-") && a != "-" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "tsort: invalid option '$a'\n" }
+        }
+        files.push(a.clone())
+    }
+    let src = if files.is_empty() {
+        stdin.clone()
+    } else {
+        match ext_read_text(st, "tsort", files[0], stdin) {
+            .Ok(t) => t
+            .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
+        }
+    }
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < src.len() {
+        while i < src.len() && (src.byte(i) == ' ' || src.byte(i) == '\t' || src.byte(i) == '\n' || src.byte(i) == '\r') { i += 1 }
+        if i >= src.len() { break }
+        let start = i
+        while i < src.len() && src.byte(i) != ' ' && src.byte(i) != '\t' && src.byte(i) != '\n' && src.byte(i) != '\r' { i += 1 }
+        tokens.push(slice_str(src, start, i))
+    }
+    if tokens.len() % 2 != 0 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "tsort: input contains an odd number of tokens\n" }
+    }
+    let nodes: Vec<str> = []
+    let seen = Set.new<str>()
+    let adj = Map.new<str, Vec<str>>()
+    let indeg = Map.new<str, u64>()
+    let idx: u64 = 0
+    while idx + 1 < tokens.len() {
+        let u = tokens[idx]
+        let v = tokens[idx + 1]
+        if seen.insert(u.clone()) { nodes.push(u.clone()); indeg.insert(u.clone(), 0) }
+        if seen.insert(v.clone()) { nodes.push(v.clone()); indeg.insert(v.clone(), 0) }
+        if u != v {
+            let list = adj.lookup(u) ?? []
+            list.push(v.clone())
+            adj.insert(u.clone(), list)
+            indeg.insert(v.clone(), (indeg.lookup(v) ?? 0) + 1)
+        }
+        idx += 2
+    }
+    let out = ""
+    let remaining = nodes.len()
+    let emitted = Set.new<str>()
+    while remaining > 0 {
+        let picked: Option<str> = .None
+        for nd in nodes {
+            if !emitted.contains(nd) && (indeg.lookup(nd) ?? 0) == 0 {
+                picked = .Some(nd.clone())
+                break
+            }
+        }
+        let .Some(cur) = picked else {
+            return CmdResult { exit_code: 1, stdout: out, stderr: "tsort: input contains a loop\n" }
+        }
+        emitted.insert(cur.clone())
+        out.push("$cur\n")
+        remaining -= 1
+        for nxt in adj.lookup(cur) ?? [] {
+            let d = indeg.lookup(nxt) ?? 0
+            if d > 0 { indeg.insert(nxt.clone(), d - 1) }
+        }
+    }
+    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+}

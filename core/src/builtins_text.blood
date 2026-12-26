@@ -1602,8 +1602,12 @@ priv fn reverse_utf8_line(line: str) -> str {
 
 priv fn builtin_rev(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let files: Vec<str> = []
+    let end_opts = false
     for a in args {
-        if a == "--" { continue }
+        if !end_opts && a == "--" { end_opts = true; continue }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "rev: invalid option '$a'\n" }
+        }
         files.push(a.clone())
     }
     let inputs: Vec<str> = []

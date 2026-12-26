@@ -320,6 +320,7 @@ priv enum FindExpr {
     False
     Name { pat: str, ci: bool }
     Path { pat: str, ci: bool }
+    Regex { pat: str, ci: bool }
     Type { want_file: bool, want_dir: bool, want_link: bool }
     Empty
     Size { cmp: FindCmp, value: u64, unit_bytes: u64 }
@@ -478,6 +479,13 @@ priv fn FindParser.parse_primary(mut p: FindParser) -> FindExpr {
             return FindExpr.False
         }
         return FindExpr.Path { pat, ci: tok == "-ipath" || tok == "-iwholename" }
+    }
+    if tok == "-regex" || tok == "-iregex" {
+        let .Some(pat) = p.next() else {
+            p.error = .Some("find: missing argument to `$tok'\n")
+            return FindExpr.False
+        }
+        return FindExpr.Regex { pat, ci: tok == "-iregex" }
     }
     if tok == "-type" {
         let .Some(spec) = p.next() else {
@@ -691,7 +699,7 @@ priv fn fs_find(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 final_args.push(ta.clone())
             }
         }
-        let res = dispatch_builtin(mut st, cmd, final_args, "")
+        let res = st.dispatch_subcommand(cmd, final_args, "")
         rt.stdout.push(res.stdout)
         rt.stderr.push(res.stderr)
         if res.exit_code != 0 {
@@ -759,6 +767,19 @@ priv fn fs_find_eval(
         }
         FindExpr.Path { pat, ci } => {
             fs_glob_match(pat, disp_path, ci)
+        }
+        FindExpr.Regex { pat, ci } => {
+            // GNU find -regex uses Emacs regex by default (matches whole path; ? and + are operators)
+            let anchored = "^(?:${pat})$"
+            match regex_compile(anchored, true, ci) {
+                .Ok(re) => regex_is_match(re, disp_path)
+                .Err(_) => {
+                    match regex_compile("^${pat}$", true, ci) {
+                        .Ok(re2) => regex_is_match(re2, disp_path)
+                        .Err(_) => false
+                    }
+                }
+            }
         }
         FindExpr.Type { want_file, want_dir, want_link } => {
             if st.vfs.is_symlink(abs_path) {
@@ -858,7 +879,7 @@ priv fn fs_find_eval(
             for a in argv {
                 expanded.push(a.replace("{}", disp_path))
             }
-            let res = dispatch_builtin(mut st, cmd, expanded, "")
+            let res = st.dispatch_subcommand(cmd, expanded, "")
             rt.stdout.push(res.stdout)
             rt.stderr.push(res.stderr)
             res.exit_code == 0
@@ -1326,6 +1347,12 @@ priv fn fs_stat(st: ShellState, args: Vec<str>) -> CmdResult {
             i += 1
             continue
         }
+        if !end_opts && (a == "-c" || a == "--format") {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "stat: option requires an argument -- '$a'\n" }
+        }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "stat: invalid option '$a'\n" }
+        }
         files.push(a.clone())
         i += 1
     }
@@ -1776,7 +1803,10 @@ priv fn fs_tree(st: ShellState, args: Vec<str>) -> CmdResult {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        if a == "-L" && i + 1 < args.len() {
+        if a == "-L" {
+            if i + 1 >= args.len() {
+                return CmdResult { exit_code: 1, stdout: "", stderr: "tree: option requires an argument -- 'L'\n" }
+            }
             let .Some(lv) = fs_parse_u64(args[i + 1]) else {
                 return CmdResult { exit_code: 1, stdout: "", stderr: "tree: Invalid level, must be greater than 0.\n" }
             }
@@ -1789,12 +1819,18 @@ priv fn fs_tree(st: ShellState, args: Vec<str>) -> CmdResult {
             i += 1
             continue
         }
-        if a.len() >= 2 && a.byte(0) == '-' {
+        if a.starts_with("--") && a != "--" {
+            return CmdResult { exit_code: 1, stdout: "", stderr: "tree: unrecognized option '$a'\n" }
+        }
+        if a.len() >= 2 && a.byte(0) == '-' && a != "--" {
             for j in 1..a.len() {
                 let c = a.byte(j)
                 if c == 'a' { show_all = true }
                 else if c == 'd' { dirs_only = true }
                 else if c == 'f' { full_path = true }
+                else {
+                    return CmdResult { exit_code: 1, stdout: "", stderr: "tree: invalid option -- '${slice_str(a, j, j + 1)}'\n" }
+                }
             }
             i += 1
             continue
@@ -2513,6 +2549,9 @@ priv fn fs_parse_ht_args(cmd: str, args: Vec<str>) -> Result<HtSpec, str> {
             i += 1
             continue
         }
+        if !end_opts && a.len() >= 2 && a.byte(0) == '-' {
+            return .Err("$cmd: invalid option '$a'\n")
+        }
         spec.files.push(a.clone())
         i += 1
     }
@@ -3169,6 +3208,21 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
             fs_copy_str(dst_raw)
         }
         if src_abs == target_abs {
+            continue
+        }
+        if st.vfs.is_omitted(src_abs) {
+            st.vfs.record_refused(src_abs)
+            err.push("mv: cannot move '$src_raw': not loaded into bash (large or binary file); read it with the read tool\n")
+            code = 1
+            continue
+        }
+        if st.vfs.tree_has_read_only(src_abs) || st.vfs.tree_has_read_only(target_abs) {
+            st.vfs.record_read_only_tree(src_abs)
+            if st.vfs.is_read_only(target_abs) {
+                st.vfs.record_refused(target_abs)
+            }
+            err.push("mv: cannot move '$src_raw' to '$target_disp': Read-only file system\n")
+            code = 1
             continue
         }
         if no_clobber && st.vfs.exists_or_symlink(target_abs) {

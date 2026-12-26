@@ -89,6 +89,7 @@ pub struct ShellState {
     shopt_nullglob: bool
     shopt_dotglob: bool
     shopt_nocasematch: bool
+    shopt_globstar: bool = false
     bash_rematch: Vec<str>
     sip_key: std.crypto.SipKey
     secure_vars: std.SecureMap<str, str>
@@ -101,6 +102,15 @@ pub struct ShellState {
     stderr_truncated: bool = false
     getopts_char_idx: u64 = 0
     getopts_last_optind: u64 = 1
+    gate_mode: bool = false
+    gate_allowed: Set<str> = Set.new<str>()
+    gate_used_commands: Set<str> = Set.new<str>()
+    gate_denied_commands: Set<str> = Set.new<str>()
+    gate_option_check: bool = false
+    gate_option_table: Map<str, GateCommandOptions> = Map.new<str, GateCommandOptions>()
+    gate_find_options: GateFindOptions = GateFindOptions {}
+    gate_option_notes: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    gate_limit_hit: Option<str> = .None
 }
 
 pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> ShellState {
@@ -223,6 +233,7 @@ priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
         shopt_nullglob: st.shopt_nullglob
         shopt_dotglob: st.shopt_dotglob
         shopt_nocasematch: st.shopt_nocasematch
+        shopt_globstar: st.shopt_globstar
         bash_rematch: st.bash_rematch.clone()
         sip_key: st.sip_key
         secure_vars: st.secure_vars.clone()
@@ -235,6 +246,15 @@ priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
         stderr_truncated: false
         getopts_char_idx: st.getopts_char_idx
         getopts_last_optind: st.getopts_last_optind
+        gate_mode: st.gate_mode
+        gate_allowed: st.gate_allowed.clone()
+        gate_used_commands: st.gate_used_commands.clone()
+        gate_denied_commands: st.gate_denied_commands.clone()
+        gate_option_check: st.gate_option_check
+        gate_option_table: st.gate_option_table.clone()
+        gate_find_options: st.gate_find_options.clone()
+        gate_option_notes: st.gate_option_notes.clone()
+        gate_limit_hit: st.gate_limit_hit.clone()
     }
 }
 
@@ -242,6 +262,24 @@ priv fn ShellState.restore_vfs_from_subshell(mut st: ShellState, mut sub: ShellS
     st.vfs = std.mem.replace(mut sub.vfs, Vfs.new("/"))
     st.steps = sub.steps
     st.loop_iters = sub.loop_iters
+    if st.gate_mode {
+        for c in sub.gate_used_commands.items_view() {
+            st.gate_used_commands.insert(c.clone())
+        }
+        for c in sub.gate_denied_commands.items_view() {
+            st.gate_denied_commands.insert(c.clone())
+        }
+        for k in sub.gate_option_notes.keys_view() {
+            if sub.gate_option_notes.lookup(k) is .Some(set) {
+                for o in set.items_view() {
+                    gate_record_option_note(mut st, k, o)
+                }
+            }
+        }
+        if st.gate_limit_hit.is_none() && sub.gate_limit_hit.is_some() {
+            st.gate_limit_hit = sub.gate_limit_hit.clone()
+        }
+    }
 }
 
 pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) -> CmdResult {
@@ -349,6 +387,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
     for idx in 0..count {
         st.steps += 1
         if st.steps > st.max_steps {
+            st.gate_limit_hit = .Some("execution step limit exceeded")
             combined_err.push("bloodkit: execution step limit exceeded\n")
             return EvalResult {
                 exit_code: 126
@@ -395,6 +434,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
 priv fn ShellState.eval_command(mut st: ShellState, cmd: Command, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
     st.steps += 1
     if st.steps > st.max_steps {
+        st.gate_limit_hit = .Some("execution step limit exceeded")
         return EvalResult {
             exit_code: 126
             stdout: ""
@@ -559,12 +599,14 @@ priv fn ShellState.eval_for_in(
     for item in items {
         st.steps += 1
         if st.steps > st.max_steps {
+            st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
+            st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
@@ -653,12 +695,14 @@ priv fn ShellState.eval_for_arith(
     while true {
         st.steps += 1
         if st.steps > st.max_steps {
+            st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
+            st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
@@ -755,12 +799,14 @@ priv fn ShellState.eval_while(
     while true {
         st.steps += 1
         if st.steps > st.max_steps {
+            st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
+            st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
             push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
             return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
@@ -1225,6 +1271,109 @@ priv fn ShellState.eval_simple_command(mut st: ShellState, cmd: SimpleCommand, m
     st.apply_output_redirs(cmd.redirs, combined)
 }
 
+pub fn ShellState.dispatch_subcommand(
+    mut st: ShellState,
+    cmd_name: str,
+    args: Vec<str>,
+    stdin: str
+) -> CmdResult {
+    let sb = StdinBuf { data: stdin.clone(), pos: 0 }
+    let res = st.dispatch_command(cmd_name, args, mut sb, true)
+    CmdResult {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        should_exit: res.flow is FlowKind.Exit { .. }
+    }
+}
+
+priv fn ShellState.builtin_subshell_exec(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    let script_opt: Option<str> = .None
+    let file_opt: Option<str> = .None
+    let sub_pos: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-c" && i + 1 < args.len() {
+            script_opt = .Some(args[i + 1].clone())
+            i += 2
+            if i < args.len() {
+                // $0 is args[i], remaining are positional params
+                i += 1
+                while i < args.len() {
+                    sub_pos.push(args[i].clone())
+                    i += 1
+                }
+            }
+            break
+        }
+        if a.starts_with("-") && a != "--" {
+            i += 1
+            continue
+        }
+        if a == "--" {
+            i += 1
+            if i < args.len() {
+                file_opt = .Some(args[i].clone())
+                i += 1
+                while i < args.len() {
+                    sub_pos.push(args[i].clone())
+                    i += 1
+                }
+            }
+            break
+        }
+        file_opt = .Some(a.clone())
+        i += 1
+        while i < args.len() {
+            sub_pos.push(args[i].clone())
+            i += 1
+        }
+        break
+    }
+    let src = match script_opt {
+        .Some(s) => s
+        .None => match file_opt {
+            .Some(f) => {
+                let abs = st.vfs.resolve(st.cwd, f)
+                try {
+                    st.vfs.read_file(abs)?
+                } catch {
+                    VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                        return EvalResult.err(127, "bash: $f: No such file or directory\n")
+                    }
+                }
+            }
+            .None => sb.remaining()
+        }
+    }
+    if st.call_depth >= st.limits.effective_max_call_depth() {
+        return EvalResult.err(1, "bloodkit: maximum recursion depth exceeded\n")
+    }
+    let tokens = try {
+        tokenize(src)?
+    } catch {
+        LexError { message } => return EvalResult.err(2, "bash: syntax error: $message\n")
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => return EvalResult.err(2, "bash: syntax error: $message\n")
+    }
+    let sub = st.clone_for_subshell()
+    sub.call_depth = st.call_depth + 1
+    sub.pos_params = sub_pos
+    let sub_sb = StdinBuf { data: sb.remaining(), pos: 0 }
+    let res = sub.eval_list(prog, mut sub_sb, false)
+    st.restore_vfs_from_subshell(mut sub)
+    EvalResult {
+        exit_code: res.exit_code
+        stdout: res.stdout
+        stderr: res.stderr
+        flow: FlowKind.None
+    }
+}
+
 priv fn ShellState.dispatch_command(
     mut st: ShellState,
     cmd_name: str,
@@ -1232,18 +1381,58 @@ priv fn ShellState.dispatch_command(
     mut sb: StdinBuf,
     bypass_funcs: bool
 ) -> EvalResult {
-    // 0. GuardPolicy command allowlist / denylist check
-    if check_command_allowed(st.policy, cmd_name) is .Err(msg) {
-        return EvalResult.err(126, msg)
-    }
-
-    // 1. User-defined shell functions
+    // 0a. User-defined shell functions take precedence before external command checks
     if !bypass_funcs {
         if st.functions.get_cloned(cmd_name) is .Some(func_body) {
             return st.eval_function_call(func_body, args, mut sb)
         }
     }
 
+    // 0b. Gate allowlist + option-table hook
+    let suspect_option: Option<str> = .None
+    if st.gate_mode {
+        let is_allowed = st.gate_allowed.contains(cmd_name) || gate_is_shell_internal(cmd_name)
+        if !is_allowed {
+            st.gate_denied_commands.insert(cmd_name.clone())
+            if gate_is_interpreter_special(cmd_name) {
+                return EvalResult.err(1, "$cmd_name: not available\n")
+            }
+            return EvalResult.err(127, gate_denied_message(cmd_name))
+        }
+        st.gate_used_commands.insert(cmd_name.clone())
+        match gate_check_options(st, cmd_name, args) {
+            GateOptionVerdict.Refuse { option } => {
+                gate_record_option_note(mut st, cmd_name, option)
+                return EvalResult.err(1, "$cmd_name: option $option is not supported\n")
+            }
+            GateOptionVerdict.Suspect { option } => {
+                suspect_option = .Some(option)
+            }
+            GateOptionVerdict.Fine => {}
+        }
+    } else {
+        // Standard bloodkit GuardPolicy command allowlist / denylist check
+        if check_command_allowed(st.policy, cmd_name) is .Err(msg) {
+            return EvalResult.err(126, msg)
+        }
+    }
+
+    let exec_res = st.dispatch_command_inner(cmd_name, args, mut sb)
+
+    if suspect_option is .Some(opt) {
+        if exec_res.exit_code != 0 {
+            gate_record_option_note(mut st, cmd_name, opt)
+        }
+    }
+    exec_res
+}
+
+priv fn ShellState.dispatch_command_inner(
+    mut st: ShellState,
+    cmd_name: str,
+    args: Vec<str>,
+    mut sb: StdinBuf
+) -> EvalResult {
     // 2. Shell-state builtins handled directly in eval.blood
     match cmd_name {
         "true" | ":" => return EvalResult.code(0)
@@ -1258,11 +1447,15 @@ priv fn ShellState.dispatch_command(
         "read" => return st.builtin_read(args, mut sb)
         "eval" => return st.builtin_eval(args, mut sb)
         "source" | "." => return st.builtin_source(args, mut sb)
+        "bash" | "sh" => return st.builtin_subshell_exec(args, mut sb)
         "let" => return st.builtin_let(args)
         "export" => return st.builtin_export_str(args)
         "unset" => return st.builtin_unset_eval(args)
         "local" => return st.builtin_local_str(args)
         "declare" | "typeset" => return st.builtin_declare_str(args)
+        "readonly" => return st.builtin_declare_str(args)
+        "mapfile" | "readarray" => return st.builtin_mapfile(args, mut sb)
+        "alias" | "unalias" => return EvalResult.code(0)
         "type" => return st.builtin_type(args)
         "command" => return st.builtin_command(args, mut sb)
         "getopts" => return st.builtin_getopts(args)
@@ -1272,9 +1465,25 @@ priv fn ShellState.dispatch_command(
     }
 
     // 3. GuardPolicy + VFS limits check for mutating builtins
+    // In Gate mode, sed/rm/mv enforce read-only per-file inside their own builtins
+    // so writable files still complete (e.g. `sed -i` exit 4, `rm -rf` partial delete, `mv` tree record).
     let stdin_str = sb.remaining()
-    if check_mutating_builtin_guard(st.vfs, st.cwd, st.policy, st.limits, cmd_name, args, stdin_str.len()) is .Err(msg) {
-        return EvalResult.err(1, msg)
+    let skip_preflight_guard = st.gate_mode && (cmd_name == "sed" || cmd_name == "rm" || cmd_name == "mv")
+    if !skip_preflight_guard {
+        if check_mutating_builtin_guard(st.vfs, st.cwd, st.policy, st.limits, cmd_name, args, stdin_str.len()) is .Err(msg) {
+            if st.gate_mode {
+                // Record refused paths from operands for tee/cp/mkdir/touch
+                for a in args {
+                    if !a.starts_with("-") && a != "-" {
+                        let abs = st.vfs.resolve(st.cwd, a)
+                        if st.vfs.is_read_only(abs) || st.vfs.is_omitted(abs) {
+                            st.vfs.record_refused(abs)
+                        }
+                    }
+                }
+            }
+            return EvalResult.err(1, msg)
+        }
     }
 
     // 4. Fall through to dispatch_builtin
@@ -1477,6 +1686,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     if check_vfs_write_limits(st.vfs, st.limits, abs, res.stdout.len()) is .Err(msg) {
@@ -1498,6 +1708,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     let proj = (st.vfs.file_size(abs) ?? 0) + res.stdout.len()
@@ -1520,6 +1731,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     if check_vfs_write_limits(st.vfs, st.limits, abs, res.stderr.len()) is .Err(msg) {
@@ -1541,6 +1753,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     let proj = (st.vfs.file_size(abs) ?? 0) + res.stderr.len()
@@ -1564,6 +1777,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     let proj = res.stdout.len() + res.stderr.len()
@@ -1588,6 +1802,7 @@ priv fn ShellState.apply_output_redirs(mut st: ShellState, redirs: Vec<RedirKind
                 } else {
                     let abs = st.vfs.resolve(st.cwd, name)
                     if check_vfs_write_allowed(st.policy, abs) is .Err(msg) {
+                        st.vfs.record_refused(abs)
                         return EvalResult.err(1, msg)
                     }
                     let proj = (st.vfs.file_size(abs) ?? 0) + res.stdout.len() + res.stderr.len()
@@ -3645,6 +3860,40 @@ priv fn ShellState.expand_glob_chunk(st: ShellState, chunk: Vec<OutPiece>) -> Ve
                     next_cands.push((next_abs, next_disp))
                 }
             }
+        } else if st.shopt_globstar && seg_lit == "**" && is_unquoted_globstar(seg_chunks) {
+            let include_hidden = st.shopt_dotglob
+            let seen_abs = Set.new<str>()
+            for (abs_dir, disp_prefix) in candidates {
+                let queue: Vec<(str, str)> = [(abs_dir.clone(), disp_prefix.clone())]
+                let qi: u64 = 0
+                while qi < queue.len() {
+                    let (cur_abs, cur_disp) = queue[qi].clone()
+                    qi += 1
+                    if seen_abs.insert(cur_abs.clone()) {
+                        next_cands.push((cur_abs.clone(), cur_disp.clone()))
+                    }
+                    let entries = try {
+                        st.vfs.list_dir(cur_abs, include_hidden)?
+                    } catch {
+                        VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.IsDir { .. } |
+                            VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => continue
+                    }
+                    for entry in entries {
+                        if !include_hidden && entry.starts_with(".") {
+                            continue
+                        }
+                        let child_abs = normalize_path(cur_abs, entry)
+                        let child_disp = join_disp(cur_disp, entry)
+                        if st.vfs.is_dir(child_abs) {
+                            queue.push((child_abs, child_disp))
+                        } else if seg_idx + 1 == seg_pats.len() {
+                            if seen_abs.insert(child_abs.clone()) {
+                                next_cands.push((child_abs, child_disp))
+                            }
+                        }
+                    }
+                }
+            }
         } else {
             let units = compile_glob_chunks(seg_chunks)
             let explicit_dot = seg_lit.starts_with(".")
@@ -3706,6 +3955,13 @@ priv fn chunks_have_glob(chunks: Vec<(str, bool)>) -> bool {
         }
     }
     false
+}
+
+priv fn is_unquoted_globstar(chunks: Vec<(str, bool)>) -> bool {
+    for (_, q) in chunks {
+        if q { return false }
+    }
+    true
 }
 
 priv fn chunks_join(chunks: Vec<(str, bool)>) -> str {
@@ -5383,7 +5639,7 @@ priv fn ShellState.builtin_shopt(mut st: ShellState, args: Vec<str>) -> EvalResu
         else { opts.push(a.clone()) }
     }
     if mode == 0 {
-        let targets: Vec<str> = if opts.is_empty() { ["dotglob", "nocasematch", "nullglob"] } else { opts }
+        let targets: Vec<str> = if opts.is_empty() { ["dotglob", "globstar", "nocasematch", "nullglob"] } else { opts }
         let out = ""
         for o in targets {
             if st.get_shopt(o) is .Some(v) {
@@ -5410,6 +5666,7 @@ priv fn ShellState.builtin_shopt(mut st: ShellState, args: Vec<str>) -> EvalResu
         if o == "nullglob" { st.shopt_nullglob = val }
         else if o == "dotglob" { st.shopt_dotglob = val }
         else if o == "nocasematch" { st.shopt_nocasematch = val }
+        else if o == "globstar" { st.shopt_globstar = val }
         else {
             return EvalResult.err(1, "bloodkit: shopt: $o: invalid shell option name\n")
         }
@@ -5421,7 +5678,31 @@ priv fn ShellState.get_shopt(st: ShellState, name: str) -> Option<bool> {
     if name == "nullglob" { return .Some(st.shopt_nullglob) }
     if name == "dotglob" { return .Some(st.shopt_dotglob) }
     if name == "nocasematch" { return .Some(st.shopt_nocasematch) }
+    if name == "globstar" { return .Some(st.shopt_globstar) }
     .None
+}
+
+priv fn ShellState.builtin_mapfile(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {
+    let strip_nl = false
+    let arr_name = "MAPFILE"
+    for a in args {
+        if a == "-t" { strip_nl = true; continue }
+        if a.starts_with("-") { continue }
+        arr_name = a.clone()
+    }
+    let rem = sb.remaining()
+    sb.pos = sb.data.len()
+    let arr = Map.new<u64, str>()
+    let (lines, ended_nl) = split_lines_raw(rem)
+    for i in 0..lines.len() {
+        let entry = lines[i].clone()
+        if !strip_nl && (i + 1 < lines.len() || ended_nl) {
+            entry.push("\n")
+        }
+        arr.insert(i, entry)
+    }
+    st.arrays.insert(arr_name, arr)
+    EvalResult.code(0)
 }
 
 priv fn ShellState.builtin_read(mut st: ShellState, args: Vec<str>, mut sb: StdinBuf) -> EvalResult {

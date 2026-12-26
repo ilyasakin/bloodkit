@@ -1087,6 +1087,9 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
         }
         for f in files {
             let abs = st.vfs.resolve(st.cwd, f)
+            if st.vfs.is_omitted(abs) {
+                return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't read $f: not loaded into bash (large or binary file); read it with the read tool\n" }
+            }
             let orig = match read_vfs_file(st, abs) {
                 .Ok(d) => d
                 .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't read $f: No such file or directory\n" }
@@ -1101,7 +1104,14 @@ priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
             }
             match write_vfs_file(mut st, abs, result) {
                 .Ok(_) => {}
-                .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't write $f\n" }
+                .Err(_) => {
+                    if st.vfs.is_read_only(abs) {
+                        st.vfs.record_refused(abs)
+                        let rc: i32 = if st.gate_mode { 4 } else { 2 }
+                        return CmdResult { exit_code: rc, stdout: "", stderr: "sed: couldn't write $f: read-only file (managed by the platform)\n" }
+                    }
+                    return CmdResult { exit_code: 2, stdout: "", stderr: "sed: can't write $f\n" }
+                }
             }
             if code != 0 {
                 return CmdResult { exit_code: code, stdout: "", stderr: "" }

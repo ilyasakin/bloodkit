@@ -1,0 +1,68 @@
+namespace bloodkit
+
+test "awk bookworm c-utf8 tolower toupper and getline" {
+    let r = run(RunRequest {
+        script: "printf 'İ 22\\ni 19\\n' | awk '{a[tolower($$1)]+=$$2} END{print a[\"i\"]}'\nprintf 'ß ﬃ ΟΣ ᾀ ᾈ ƛ ɤ ı ÇĞİÖŞÜ\\n' | awk '{print tolower($$0) \"|\" toupper($$0)}'\nawk 'function sq(x){return x*x} NR==1{getline; print sq(NR), $$0}' notes.txt"
+        files: [FileEntry { path: "notes.txt", content: "alpha\nbeta\ngamma\n" }]
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "41\nß ﬃ οσ ᾀ ᾀ ƛ ɤ ı çğiöşü|ß ﬃ ΟΣ ᾈ ᾈ ƛ ɤ I ÇĞİÖŞÜ\n4 beta\n"
+}
+
+test "grep -I skips binary, find -regex, shopt globstar, bash -c, iconv, od -B, truncate, rg" {
+    let r = run(RunRequest {
+        script: "printf 'Order\\0bin' > src/blob.bin\ngrep -rIl Order src | sort\nfind src -regex '.*/[ab]\\.tsx?' | sort\nshopt -s globstar; ls src/**/*.ts | sort\nbash -c 'echo sub_ok'\nprintf AB | iconv --from-code=UTF-8 --to-code=UTF-8 --silent | od -B\nrg -l Order src | sort"
+        files: [
+            FileEntry { path: "src/a.ts", content: "Order\n" },
+            FileEntry { path: "src/b.tsx", content: "Order\n" },
+            FileEntry { path: "src/lib/x.ts", content: "Order\n" }
+        ]
+    })
+    assert r.exit_code == 0
+    assert r.stdout == "src/a.ts\nsrc/b.tsx\nsrc/lib/x.ts\nsrc/a.ts\nsrc/b.tsx\nsrc/a.ts\nsrc/lib/x.ts\nsub_ok\n0000000 041101\n0000002\nsrc/a.ts\nsrc/b.tsx\nsrc/lib/x.ts\n"
+}
+
+test "gate_run_binary enforces allowlist, read-only sed -i exit 4, omitted files, and refused paths" {
+    let cfg = GateConfig {
+        cwd: "/project"
+        meta_dir: "/kuika"
+        allowed_commands: ["sed", "echo", "cat", "grep", "rm", "truncate"]
+        read_only_paths: ["src/ro.ts"]
+        read_only_prefixes: [".kuika-project"]
+        omitted_paths: ["big.ts"]
+        option_check: false
+    }
+    let cfg_json = std.json.encode(cfg)
+    let script = "sed -i 's/a/b/' src/w.ts src/ro.ts; echo rc=$$?; node -v; echo n=$$?; grep x big.ts; rm -f big.ts; truncate -s 0 src/ro.ts"
+    let buf = std.bytes.Bytes.new()
+    buf.push_u32_be(cfg_json.len().to_u32())
+    buf.push_str(cfg_json)
+    buf.push_u32_be(2u32)
+    let p1 = "src/w.ts"
+    let c1 = "a\n"
+    buf.push_u16_be(p1.len().to_u16())
+    buf.push_str(p1)
+    buf.push_u32_be(c1.len().to_u32())
+    buf.push_str(c1)
+    let p2 = "src/ro.ts"
+    let c2 = "a\n"
+    buf.push_u16_be(p2.len().to_u16())
+    buf.push_str(p2)
+    buf.push_u32_be(c2.len().to_u32())
+    buf.push_str(c2)
+    buf.push_u32_be(script.len().to_u32())
+    buf.push_str(script)
+
+    let out = gate_run_binary(buf.view_of())
+    let pos: u64 = 0
+    let mlen = ((out[0].to_u64() << 24) | (out[1].to_u64() << 16) | (out[2].to_u64() << 8) | out[3].to_u64())
+    pos = 4
+    let mb = std.bytes.Bytes.with_capacity(mlen)
+    for i in 0..mlen { mb.push_byte(out[pos + i]) }
+    let meta = std.json.decode<GateMeta>(mb.to_str()?)?
+    assert meta.reason == "script"
+    assert meta.denied_commands.len() == 1
+    assert meta.denied_commands[0] == "node"
+    assert meta.refused_paths.contains("src/ro.ts")
+    assert meta.refused_paths.contains("big.ts")
+}

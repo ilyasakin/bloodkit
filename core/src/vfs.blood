@@ -13,6 +13,8 @@ pub struct Vfs {
     max_file_count: u64 = 0
     read_only_paths: Vec<str> = []
     read_only_prefixes: Vec<str> = []
+    omitted_paths: Set<str> = Set.new<str>()
+    refused_paths: Set<str> = Set.new<str>()
     total_bytes: u64 = 0
     last_guard_error: Option<VfsGuardError> = .None
 }
@@ -163,6 +165,67 @@ pub fn Vfs.is_read_only(v: Vfs, abs_path: str) -> bool {
             return true
         }
         if norm == pref || norm.starts_with("${pref}/") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Vfs.set_omitted(mut v: Vfs, paths: Vec<str>) -> () {
+    let om = Set.new<str>()
+    for p in paths {
+        if !p.is_empty() {
+            om.insert(normalize_path("/", p))
+        }
+    }
+    v.omitted_paths = om
+}
+
+pub fn Vfs.is_omitted(v: Vfs, abs_path: str) -> bool {
+    if v.omitted_paths.is_empty() {
+        return false
+    }
+    let norm = normalize_path("/", abs_path)
+    v.omitted_paths.contains(norm)
+}
+
+pub fn Vfs.record_refused(mut v: Vfs, abs_path: str) -> () {
+    let norm = normalize_path("/", abs_path)
+    let _ = v.refused_paths.insert(norm)
+}
+
+pub fn Vfs.record_read_only_tree(mut v: Vfs, abs_path: str) -> () {
+    let norm = normalize_path("/", abs_path)
+    if v.is_read_only(norm) || v.is_omitted(norm) {
+        v.record_refused(norm)
+        return
+    }
+    let prefix = if norm == "/" { "/" } else { "${norm}/" }
+    for k in v.files.keys_view() {
+        if k.starts_with(prefix) && v.is_read_only(k) {
+            v.record_refused(k)
+        }
+    }
+    for om in v.omitted_paths.items_view() {
+        if om.starts_with(prefix) {
+            v.record_refused(om)
+        }
+    }
+}
+
+pub fn Vfs.tree_has_read_only(v: Vfs, abs_path: str) -> bool {
+    let norm = normalize_path("/", abs_path)
+    if v.is_read_only(norm) {
+        return true
+    }
+    let prefix = if norm == "/" { "/" } else { "${norm}/" }
+    for p in v.read_only_paths {
+        if p.starts_with(prefix) {
+            return true
+        }
+    }
+    for pref in v.read_only_prefixes {
+        if pref == "/" || pref.starts_with(prefix) || prefix.starts_with("${pref}/") {
             return true
         }
     }
@@ -399,7 +462,7 @@ pub fn Vfs.exists(v: Vfs, abs_path: str) -> bool {
     let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
         return false
     }
-    v.files.contains(resolved) || v.dirs.contains(resolved)
+    v.files.contains(resolved) || v.dirs.contains(resolved) || v.omitted_paths.contains(resolved)
 }
 
 pub fn Vfs.exists_or_symlink(v: Vfs, abs_path: str) -> bool {
@@ -410,7 +473,7 @@ pub fn Vfs.is_file(v: Vfs, abs_path: str) -> bool {
     let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
         return false
     }
-    v.files.contains(resolved)
+    v.files.contains(resolved) || v.omitted_paths.contains(resolved)
 }
 
 pub fn Vfs.is_dir(v: Vfs, abs_path: str) -> bool {
@@ -473,6 +536,9 @@ pub fn Vfs.write_file_bytes_checked(mut v: Vfs, abs_path: str, data: Vec<u8>) ->
         fail VfsError.NotFound { path: abs_path.clone() }
     }
     if vfs_check_write_guard(v, resolved, data.len()) is .Err(ge) {
+        if ge is VfsGuardError.ReadOnly { path } {
+            v.record_refused(path)
+        }
         v.last_guard_error = .Some(ge.clone())
         fail ge
     }
@@ -484,6 +550,7 @@ pub fn Vfs.write_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fail
         v.resolve_symlinks(abs_path)?
     } catch {
         VfsGuardError.ReadOnly { path } => {
+            v.record_refused(path)
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })
             fail VfsError.NotFound { path: abs_path.clone() }
         }
@@ -504,6 +571,9 @@ pub fn Vfs.write_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () fail
         fail VfsError.NotFound { path: abs_path.clone() }
     }
     if vfs_check_write_guard(v, resolved, data.len()) is .Err(ge) {
+        if ge is VfsGuardError.ReadOnly { path } {
+            v.record_refused(path)
+        }
         v.last_guard_error = .Some(ge)
         fail VfsError.NotFound { path: abs_path.clone() }
     }
@@ -674,9 +744,15 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
 
 pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: bool) -> () fails { VfsError, VfsGuardError } {
     let real_path = v.resolve_parent_symlinks(abs_path)?
+    if v.omitted_paths.contains(real_path) {
+        v.record_refused(real_path)
+        v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
+        fail VfsGuardError.ReadOnly { path: real_path }
+    }
     // Symlink itself is removed without following target
     if v.symlinks.contains(real_path) {
         if v.is_read_only(real_path) {
+            v.record_refused(real_path)
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
@@ -685,6 +761,7 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
     }
     if v.files.contains(real_path) {
         if v.is_read_only(real_path) {
+            v.record_refused(real_path)
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
@@ -698,38 +775,41 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
             fail VfsError.IsDir { path: abs_path.clone() }
         }
         if v.is_read_only(real_path) {
+            v.record_refused(real_path)
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
         let prefix = if real_path == "/" { "/" } else { "${real_path}/" }
-        // Verify no read-only descendants before mutating
-        for k in v.files.keys_view() {
-            if k.starts_with(prefix) && v.is_read_only(k) {
-                v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: k.clone() })
-                fail VfsGuardError.ReadOnly { path: k.clone() }
-            }
-        }
-        for k in v.symlinks.keys_view() {
-            if k.starts_with(prefix) && v.is_read_only(k) {
-                v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: k.clone() })
-                fail VfsGuardError.ReadOnly { path: k.clone() }
-            }
-        }
+        let blocked_ro: Option<str> = .None
         let files_to_rm: Vec<str> = []
         for k in v.files.keys_view() {
             if k.starts_with(prefix) {
-                files_to_rm.push(k.clone())
-            }
-        }
-        for k in files_to_rm {
-            if v.files.remove(k) is .Some(old) {
-                v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
+                if v.is_read_only(k) {
+                    v.record_refused(k)
+                    if blocked_ro.is_none() {
+                        blocked_ro = .Some(k.clone())
+                    }
+                } else {
+                    files_to_rm.push(k.clone())
+                }
             }
         }
         let links_to_rm: Vec<str> = []
         for k in v.symlinks.keys_view() {
             if k.starts_with(prefix) {
-                links_to_rm.push(k.clone())
+                if v.is_read_only(k) {
+                    v.record_refused(k)
+                    if blocked_ro.is_none() {
+                        blocked_ro = .Some(k.clone())
+                    }
+                } else {
+                    links_to_rm.push(k.clone())
+                }
+            }
+        }
+        for k in files_to_rm {
+            if v.files.remove(k) is .Some(old) {
+                v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
             }
         }
         for k in links_to_rm {
@@ -738,13 +818,17 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
         let dirs_to_rm: Vec<str> = []
         for d in v.dirs.items_view() {
             if d == real_path || d.starts_with(prefix) {
-                if d != "/" {
+                if d != "/" && !v.tree_has_read_only(d) {
                     dirs_to_rm.push(d.clone())
                 }
             }
         }
         for d in dirs_to_rm {
             let _ = v.dirs.remove(d)
+        }
+        if blocked_ro is .Some(ro_path) {
+            v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: ro_path.clone() })
+            fail VfsGuardError.ReadOnly { path: ro_path }
         }
         return
     }

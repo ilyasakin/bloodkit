@@ -1170,6 +1170,17 @@ priv fn AwkParser.parse_primary(mut p: AwkParser) -> Result<AwkExpr, str> {
             if name == "length" {
                 return .Ok(AwkExpr.Call { name: "length", args: [] })
             }
+            if name == "getline" {
+                let target_var: Option<str> = match p.peek() {
+                    AwkTok.Ident { name: vn } => { p.advance(); .Some(vn) }
+                    _ => .None
+                }
+                let args: Vec<AwkExpr> = match target_var {
+                    .Some(vn) => [AwkExpr.Str { text: vn }]
+                    .None => []
+                }
+                return .Ok(AwkExpr.Call { name: "getline", args })
+            }
             .Ok(AwkExpr.Var { name })
         }
         _ => .Err("awk: syntax error in expression")
@@ -1201,6 +1212,10 @@ priv struct AwkRuntime {
     steps: u64
     exited: bool
     exit_code: i32
+    pending_records: Vec<str>
+    rec_idx: u64
+    nr: u64
+    fnr: u64
 }
 
 priv fn AwkRuntime.new(funcs: Map<str, AwkFunc>) -> AwkRuntime {
@@ -1230,6 +1245,10 @@ priv fn AwkRuntime.new(funcs: Map<str, AwkFunc>) -> AwkRuntime {
         steps: 0
         exited: false
         exit_code: 0
+        pending_records: []
+        rec_idx: 0
+        nr: 0
+        fnr: 0
     }
 }
 
@@ -1584,15 +1603,34 @@ priv fn AwkRuntime.eval_call(mut rt: AwkRuntime, name: str, args: Vec<AwkExpr>) 
         }
         return .Ok(AwkVal.Num { val: pos })
     }
+    if name == "getline" {
+        if rt.rec_idx < rt.pending_records.len() {
+            let next_rec = rt.pending_records[rt.rec_idx].clone()
+            rt.rec_idx += 1
+            rt.nr += 1
+            rt.fnr += 1
+            rt.vars.insert("NR", AwkVal.Num { val: rt.nr.to_f64() })
+            rt.vars.insert("FNR", AwkVal.Num { val: rt.fnr.to_f64() })
+            if !args.is_empty() {
+                if args[0] is AwkExpr.Str { text: vn } {
+                    rt.vars.insert(vn.clone(), awk_val_from_field(next_rec))
+                }
+            } else {
+                rt.set_record(next_rec)
+            }
+            return .Ok(AwkVal.Num { val: 1.0 })
+        }
+        return .Ok(AwkVal.Num { val: 0.0 })
+    }
     if name == "tolower" {
         if args.is_empty() { return .Ok(AwkVal.Str { text: "" }) }
         let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
-        return .Ok(AwkVal.Str { text: to_ascii_lower(s) })
+        return .Ok(AwkVal.Str { text: awk_tolower_c_utf8(s) })
     }
     if name == "toupper" {
         if args.is_empty() { return .Ok(AwkVal.Str { text: "" }) }
         let s = awk_to_str(match rt.eval_expr(args[0]) { .Ok(x) => x, .Err(m) => return .Err(m) })
-        return .Ok(AwkVal.Str { text: to_ascii_upper(s) })
+        return .Ok(AwkVal.Str { text: awk_toupper_c_utf8(s) })
     }
     if name == "split" {
         if args.len() < 2 { return .Err("awk: split requires at least 2 arguments") }
@@ -2275,19 +2313,22 @@ priv fn builtin_awk(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
         }
 
         let range_active = Vec.filled<bool>(prog.rules.len(), false)
-        let nr: u64 = 0
+        rt.nr = 0
         for (fname, data) in inputs {
             if rt.exited { break }
             rt.vars.insert("FILENAME", AwkVal.Str { text: fname.clone() })
             let rs = rt.get_str_var("RS")
-            let records = awk_split_records(data, rs)
-            let fnr: u64 = 0
-            for rec in records {
+            rt.pending_records = awk_split_records(data, rs)
+            rt.rec_idx = 0
+            rt.fnr = 0
+            while rt.rec_idx < rt.pending_records.len() {
                 if rt.exited { break }
-                nr += 1
-                fnr += 1
-                rt.vars.insert("NR", AwkVal.Num { val: nr.to_f64() })
-                rt.vars.insert("FNR", AwkVal.Num { val: fnr.to_f64() })
+                let rec = rt.pending_records[rt.rec_idx].clone()
+                rt.rec_idx += 1
+                rt.nr += 1
+                rt.fnr += 1
+                rt.vars.insert("NR", AwkVal.Num { val: rt.nr.to_f64() })
+                rt.vars.insert("FNR", AwkVal.Num { val: rt.fnr.to_f64() })
                 rt.set_record(rec)
 
                 let skip_record = false

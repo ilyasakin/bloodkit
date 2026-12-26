@@ -10,6 +10,9 @@ pub fn dispatch_builtin(mut st: ShellState, name: str, args: Vec<str>, stdin: st
     // Dispatch filesystem & misc coreutils (find, ls, cat, head, tail, wc, cp, mv, rm, mkdir, touch, printf, xargs, seq, ...)
     if dispatch_fs_builtin(mut st, name, args, stdin) is .Some(res) { return res }
 
+    // Dispatch extended coreutils (rg, truncate, iconv, md5sum, sha1sum, sha512sum, hexdump, strings, file, fmt, column, join, bc, numfmt, envsubst, tsort)
+    if dispatch_ext_builtin(mut st, name, args, stdin) is .Some(res) { return res }
+
     match name {
         "echo" => builtin_echo(args)
         "pwd" => CmdResult { exit_code: 0, stdout: "${st.cwd}\n", stderr: "" }

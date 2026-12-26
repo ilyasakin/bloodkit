@@ -1,0 +1,555 @@
+namespace bloodkit
+
+// Binary-framed Gate runner API (pure Blood, caps: []).
+// Eliminates JSON/base64 overhead for snapshot files while enforcing
+// Gate's exact command allowlist, option-table checks, read-only & omitted
+// path tracking, and zero-copy unchanged-file diff emission.
+
+@derive(std.Json)
+pub struct GateCommandOptions {
+    flags: str = ""
+    values: str = ""
+    optional: str = ""
+    long_flags: Vec<str> = []
+    long_values: Vec<str> = []
+    stop_at_operand: bool = false
+    cancel: bool = false
+}
+
+@derive(std.Json)
+pub struct GateFindOptions {
+    predicates: Vec<str> = []
+    value_predicates: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct GateOptionEntry {
+    command: str
+    options: GateCommandOptions
+}
+
+@derive(std.Json)
+pub struct GateConfig {
+    cwd: str = "/project"
+    meta_dir: str = "/kuika"
+    allowed_commands: Vec<str> = []
+    read_only_paths: Vec<str> = []
+    read_only_prefixes: Vec<str> = []
+    omitted_paths: Vec<str> = []
+    virtual_epoch: i64 = 1767225600
+    limits: SandboxLimits = SandboxLimits {}
+    option_check: bool = true
+    option_entries: Vec<GateOptionEntry> = []
+    find_options: GateFindOptions = GateFindOptions {}
+}
+
+@derive(std.Json)
+pub struct GateOptionNote {
+    command: str
+    options: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct GateMeta {
+    exit_code: i32
+    reason: str
+    stdout_truncated: bool = false
+    stderr_truncated: bool = false
+    commands: Vec<str> = []
+    denied_commands: Vec<str> = []
+    refused_paths: Vec<str> = []
+    option_notes: Vec<GateOptionNote> = []
+}
+
+pub enum GateOptionVerdict {
+    Fine
+    Suspect { option: str }
+    Refuse { option: str }
+}
+
+pub const GATE_GUIDANCE: str = "This shell is simulated: no node/npm/dotnet/git/python/network. Use check_build to build and packages to add packages."
+
+pub fn gate_is_shell_internal(name: str) -> bool {
+    match name {
+        "[" | ":" | "set" | "unset" | "read" | "exit" | "return" | "shift" | "local" | "declare" | "break" | "continue" => true
+        _ => false
+    }
+}
+
+pub fn gate_is_interpreter_special(name: str) -> bool {
+    match name {
+        "." | "bash" | "command" | "declare" | "eval" | "exec" | "getopts" | "let" | "local" | "sh" | "source" | "typeset" | "unset" => true
+        _ => false
+    }
+}
+
+pub fn gate_denied_hint(name: str) -> Option<str> {
+    match name {
+        "perl" => .Some("Instead of perl: read the lines and use the file-editing tool (edit or apply_patch).")
+        "python" | "python3" | "ruby" => .Some("To change a file: read the lines and use the file-editing tool (edit or apply_patch), or write for a new file.")
+        "kuika" => .Some("kuika is not a shell command: when a kuika tool is in your tool list, call it directly.")
+        "ln" => .Some("Symlinks are not supported: copy the file with cp.")
+        "date" => .Some("The shell has no clock.")
+        _ => .None
+    }
+}
+
+pub fn gate_denied_message(name: str) -> str {
+    match gate_denied_hint(name) {
+        .Some(hint) => "bash: $name: command not available. $hint ${GATE_GUIDANCE}\n"
+        .None => "bash: $name: command not available. ${GATE_GUIDANCE}\n"
+    }
+}
+
+priv fn str_contains_byte(s: str, target: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_str(list: Vec<str>, target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn gate_takes_counts(flags: str) -> bool {
+    let d: u8 = '0'
+    while d <= '9' {
+        if !str_contains_byte(flags, d) {
+            return false
+        }
+        d += 1
+    }
+    true
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn all_ascii_digits(s: str, start: u64) -> bool {
+    if start >= s.len() { return false }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn gate_unsupported_option(opts: GateCommandOptions, args: Vec<str>) -> Option<str> {
+    let takes_counts = gate_takes_counts(opts.flags)
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if arg == "--" {
+            return .None
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            if opts.stop_at_operand {
+                return .None
+            }
+            continue
+        }
+        if arg.starts_with("--") {
+            let long_part = slice_str(arg, 2, arg.len())
+            let eq_pos: Option<u64> = try { .Some(long_part.find("=")?) } catch { NotFound {} => .None }
+            let (name, inline_val) = match eq_pos {
+                .Some(pos) => ("--${slice_str(long_part, 0, pos)}", true)
+                .None => ("--$long_part", false)
+            }
+            if vec_contains_str(opts.long_values, name) {
+                if !inline_val {
+                    index += 1
+                }
+                continue
+            }
+            if vec_contains_str(opts.long_flags, name) {
+                continue
+            }
+            return .Some(name)
+        }
+        if takes_counts && all_ascii_digits(arg, 1) {
+            continue
+        }
+        let at: u64 = 1
+        while at < arg.len() {
+            let c = arg.byte(at)
+            if !is_ascii_alnum_byte(c) {
+                break
+            }
+            if str_contains_byte(opts.optional, c) {
+                break
+            }
+            if str_contains_byte(opts.values, c) {
+                if at + 1 == arg.len() {
+                    index += 1
+                }
+                break
+            }
+            if str_contains_byte(opts.flags, c) {
+                at += 1
+                continue
+            }
+            return .Some("-${slice_str(arg, at, at + 1)}")
+        }
+    }
+    .None
+}
+
+priv fn gate_unsupported_find(opts: GateFindOptions, args: Vec<str>) -> Option<str> {
+    let index: u64 = 0
+    while index < args.len() {
+        let arg = args[index]
+        index += 1
+        if !arg.starts_with("-") || arg == "-" {
+            continue
+        }
+        if arg == "-exec" || arg == "-execdir" || arg == "-ok" || arg == "-okdir" {
+            while index < args.len() && args[index] != ";" && args[index] != "+" {
+                index += 1
+            }
+            index += 1
+            continue
+        }
+        if vec_contains_str(opts.value_predicates, arg) {
+            index += 1
+            continue
+        }
+        if vec_contains_str(opts.predicates, arg) {
+            continue
+        }
+        if arg.len() > 1 && arg.byte(1) >= '0' && arg.byte(1) <= '9' {
+            continue
+        }
+        return .Some(arg.clone())
+    }
+    .None
+}
+
+pub fn gate_check_options(st: ShellState, command: str, args: Vec<str>) -> GateOptionVerdict {
+    if !st.gate_option_check {
+        return GateOptionVerdict.Fine
+    }
+    if command == "find" {
+        return match gate_unsupported_find(st.gate_find_options, args) {
+            .None => GateOptionVerdict.Fine
+            .Some(opt) => GateOptionVerdict.Suspect { option: opt }
+        }
+    }
+    let .Some(opts) = st.gate_option_table.lookup(command) else {
+        return GateOptionVerdict.Fine
+    }
+    match gate_unsupported_option(opts, args) {
+        .None => GateOptionVerdict.Fine
+        .Some(opt) => {
+            if opts.cancel {
+                GateOptionVerdict.Refuse { option: opt }
+            } else {
+                GateOptionVerdict.Suspect { option: opt }
+            }
+        }
+    }
+}
+
+pub fn gate_record_option_note(mut st: ShellState, command: str, opt: str) -> () {
+    let set = st.gate_option_notes.lookup(command) ?? Set.new<str>()
+    set.insert(opt.clone())
+    st.gate_option_notes.insert(command.clone(), set)
+}
+
+priv fn read_u16_be(buf: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 2 > buf.len() { return .None }
+    let v = (buf[pos].to_u64() << 8) | buf[pos + 1].to_u64()
+    pos += 2
+    .Some(v)
+}
+
+priv fn read_u32_be(buf: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 4 > buf.len() { return .None }
+    let v = (buf[pos].to_u64() << 24)
+        | (buf[pos + 1].to_u64() << 16)
+        | (buf[pos + 2].to_u64() << 8)
+        | buf[pos + 3].to_u64()
+    pos += 4
+    .Some(v)
+}
+
+priv fn slice_bytes_vec(buf: [u8], start: u64, len: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(len)
+    b.push_bytes(buf[start..(start + len)])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn slice_bytes_str(buf: [u8], start: u64, len: u64) -> Option<str> {
+    if start + len > buf.len() { return .None }
+    try {
+        .Some(std.text.from_utf8_slice(buf[start..(start + len)])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn gate_project_relative(root: str, abs_path: str) -> Option<str> {
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if abs_path.starts_with(prefix) && abs_path.len() > prefix.len() {
+        .Some(slice_str(abs_path, prefix.len(), abs_path.len()))
+    } else {
+        .None
+    }
+}
+
+priv fn encode_gate_error(code: i32, reason: str, stderr_msg: str) -> Vec<u8> {
+    let meta = GateMeta { exit_code: code, reason: reason.clone() }
+    let meta_json = std.json.encode(meta)
+    let out = std.bytes.Bytes.with_capacity(meta_json.len() + stderr_msg.len() + 32)
+    out.push_u32_be(meta_json.len().to_u32())
+    out.push_str(meta_json)
+    out.push_u32_be(0u32)
+    out.push_u32_be(stderr_msg.len().to_u32())
+    out.push_str(stderr_msg)
+    out.push_u32_be(0u32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn gate_run_binary(input: [u8]) -> Vec<u8> {
+    let pos: u64 = 0
+    let .Some(cfg_len) = read_u32_be(input, mut pos) else {
+        return encode_gate_error(1, "error", "bash: truncated config header\n")
+    }
+    let .Some(cfg_str) = slice_bytes_str(input, pos, cfg_len) else {
+        return encode_gate_error(1, "error", "bash: invalid config UTF-8\n")
+    }
+    pos += cfg_len
+    let cfg = try {
+        std.json.decode<GateConfig>(cfg_str)?
+    } catch {
+        std.json.Bad { .. } => return encode_gate_error(1, "error", "bash: invalid gate config JSON\n")
+    }
+
+    let root = normalize_path("/", cfg.cwd)
+    let meta_dir = normalize_path("/", cfg.meta_dir)
+    let ro_abs_paths: Vec<str> = []
+    for p in cfg.read_only_paths {
+        ro_abs_paths.push(normalize_path(root, p))
+    }
+    let ro_abs_prefixes: Vec<str> = [meta_dir.clone()]
+    for pref in cfg.read_only_prefixes {
+        ro_abs_prefixes.push(normalize_path(root, pref))
+    }
+    let omitted_abs: Vec<str> = []
+    for p in cfg.omitted_paths {
+        omitted_abs.push(normalize_path(root, p))
+    }
+
+    let env: Vec<EnvEntry> = [
+        EnvEntry { key: "HOME", value: "/home/user" },
+        EnvEntry { key: "PATH", value: "/usr/bin:/bin" },
+        EnvEntry { key: "LANG", value: "C.UTF-8" },
+        EnvEntry { key: "LC_ALL", value: "C.UTF-8" },
+        EnvEntry { key: "PWD", value: root.clone() }
+    ]
+
+    let policy = GuardPolicy {
+        read_only_paths: ro_abs_paths.clone()
+        read_only_prefixes: ro_abs_prefixes.clone()
+    }
+    let st = ShellState.new_with_config(root, [], env, cfg.limits, policy, cfg.virtual_epoch)
+    let _ = st.vfs.dirs.insert("/home")
+    let _ = st.vfs.dirs.insert("/home/user")
+    let _ = st.vfs.dirs.insert("/tmp")
+
+    // Seed input files directly from binary frames (zero JSON escaping)
+    let .Some(file_count) = read_u32_be(input, mut pos) else {
+        return encode_gate_error(1, "error", "bash: truncated file count\n")
+    }
+    for _ in 0..file_count {
+        let .Some(plen) = read_u16_be(input, mut pos) else {
+            return encode_gate_error(1, "error", "bash: truncated file path length\n")
+        }
+        let .Some(rel_path) = slice_bytes_str(input, pos, plen) else {
+            return encode_gate_error(1, "error", "bash: invalid file path UTF-8\n")
+        }
+        pos += plen
+        let .Some(clen) = read_u32_be(input, mut pos) else {
+            return encode_gate_error(1, "error", "bash: truncated file content length\n")
+        }
+        if pos + clen > input.len() {
+            return encode_gate_error(1, "error", "bash: truncated file content\n")
+        }
+        let content = slice_bytes_vec(input, pos, clen)
+        pos += clen
+        st.vfs.seed_file_bytes(rel_path, content)
+    }
+
+    // Create parent dirs for omitted paths & mount <meta_dir>/omitted.txt
+    for om in cfg.omitted_paths {
+        let abs_om = normalize_path(root, om)
+        st.vfs.ensure_parent_dirs(abs_om)
+    }
+    let omitted_text = std.text.join(cfg.omitted_paths, "\n")
+    if !omitted_text.is_empty() {
+        omitted_text.push("\n")
+    }
+    st.vfs.seed_file("${meta_dir}/omitted.txt", omitted_text)
+    st.vfs.set_omitted(omitted_abs)
+
+    // Configure Gate mode on ShellState
+    st.gate_mode = true
+    for cmd in cfg.allowed_commands {
+        st.gate_allowed.insert(cmd.clone())
+    }
+    st.gate_option_check = cfg.option_check
+    for entry in cfg.option_entries {
+        st.gate_option_table.insert(entry.command.clone(), entry.options.clone())
+    }
+    st.gate_find_options = cfg.find_options.clone()
+
+    let .Some(script_len) = read_u32_be(input, mut pos) else {
+        return encode_gate_error(1, "error", "bash: truncated script length\n")
+    }
+    let .Some(script) = slice_bytes_str(input, pos, script_len) else {
+        return encode_gate_error(1, "error", "bash: invalid script UTF-8\n")
+    }
+
+    let tokens = try {
+        tokenize(script)?
+    } catch {
+        LexError { message } => {
+            return encode_gate_error(2, "parse", "bash: syntax error: $message\n")
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            return encode_gate_error(2, "parse", "bash: syntax error: $message\n")
+        }
+    }
+
+    let res = st.eval_program(prog, "")
+    let exit_code = res.exit_code
+    let reason = "script"
+    let stdout_str = res.stdout
+    let stderr_str = res.stderr
+    if st.gate_limit_hit is .Some(lim_msg) {
+        exit_code = 126
+        reason = "limit"
+        stdout_str = ""
+        stderr_str = "bash: limit hit ($lim_msg), nothing written\n"
+    }
+
+    let commands: Vec<str> = []
+    for c in st.gate_used_commands.items_view() {
+        commands.push(c.clone())
+    }
+    commands.sort()
+
+    let denied_commands: Vec<str> = []
+    for c in st.gate_denied_commands.items_view() {
+        denied_commands.push(c.clone())
+    }
+    denied_commands.sort()
+    if denied_commands.len() > 50 {
+        denied_commands.truncate(50)
+    }
+
+    let refused_paths: Vec<str> = []
+    for p in st.vfs.refused_paths.items_view() {
+        if gate_project_relative(root, p) is .Some(rel) {
+            refused_paths.push(rel)
+        }
+    }
+    refused_paths.sort()
+
+    let opt_keys: Vec<str> = []
+    for k in st.gate_option_notes.keys_view() {
+        opt_keys.push(k.clone())
+    }
+    opt_keys.sort()
+    let option_notes: Vec<GateOptionNote> = []
+    for k in opt_keys {
+        if st.gate_option_notes.lookup(k) is .Some(opt_set) {
+            let opts_list: Vec<str> = []
+            for o in opt_set.items_view() {
+                opts_list.push(o.clone())
+            }
+            opts_list.sort()
+            option_notes.push(GateOptionNote { command: k.clone(), options: opts_list })
+        }
+    }
+
+    let meta = GateMeta {
+        exit_code
+        reason
+        stdout_truncated: st.stdout_truncated
+        stderr_truncated: st.stderr_truncated
+        commands
+        denied_commands
+        refused_paths
+        option_notes
+    }
+    let meta_json = std.json.encode(meta)
+
+    // Collect final entries under /project (only emit bytes for modified/added files!)
+    let entries_buf = std.bytes.Bytes.with_capacity(4096)
+    let entry_count: u32 = 0
+
+    if st.gate_limit_hit.is_none() {
+        for abs_p in st.vfs.files.keys_view() {
+            let .Some(rel) = gate_project_relative(root, abs_p) else { continue }
+            let .Some(now_bytes) = st.vfs.files.get_view(abs_p) else { continue }
+            let unchanged = match st.vfs.initial.get_view(abs_p) {
+                .Some(init_bytes) => std.bytes.cmp(init_bytes.view_of(), now_bytes.view_of()) is Ordering.Equal
+                .None => false
+            }
+            if unchanged {
+                entries_buf.push_byte('U')
+                entries_buf.push_u16_be(rel.len().to_u16())
+                entries_buf.push_str(rel)
+            } else {
+                entries_buf.push_byte('F')
+                entries_buf.push_u16_be(rel.len().to_u16())
+                entries_buf.push_str(rel)
+                entries_buf.push_u32_be(now_bytes.len().to_u32())
+                entries_buf.push_bytes(now_bytes.view_of())
+            }
+            entry_count += 1
+        }
+        for abs_d in st.vfs.dirs.items_view() {
+            let .Some(rel) = gate_project_relative(root, abs_d) else { continue }
+            if st.vfs.files.contains(abs_d) || st.vfs.symlinks.contains(abs_d) { continue }
+            entries_buf.push_byte('D')
+            entries_buf.push_u16_be(rel.len().to_u16())
+            entries_buf.push_str(rel)
+            entry_count += 1
+        }
+        for abs_s in st.vfs.symlinks.keys_view() {
+            let .Some(rel) = gate_project_relative(root, abs_s) else { continue }
+            entries_buf.push_byte('S')
+            entries_buf.push_u16_be(rel.len().to_u16())
+            entries_buf.push_str(rel)
+            entry_count += 1
+        }
+    }
+
+    let entries_view = entries_buf.view_of()
+    let total_cap = 16 + meta_json.len() + stdout_str.len() + stderr_str.len() + entries_view.len()
+    let out = std.bytes.Bytes.with_capacity(total_cap)
+    out.push_u32_be(meta_json.len().to_u32())
+    out.push_str(meta_json)
+    out.push_u32_be(stdout_str.len().to_u32())
+    out.push_str(stdout_str)
+    out.push_u32_be(stderr_str.len().to_u32())
+    out.push_str(stderr_str)
+    out.push_u32_be(entry_count)
+    out.push_bytes(entries_view)
+    std.bytes.Bytes.into_vec(move out)
+}

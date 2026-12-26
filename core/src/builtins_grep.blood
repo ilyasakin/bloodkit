@@ -956,6 +956,7 @@ priv struct GrepOpts {
     no_filename: bool
     with_filename: bool
     recursive: bool
+    skip_binary: bool
     has_max_count: bool
     max_count: u64
     after_ctx: u64
@@ -1084,6 +1085,14 @@ priv fn find_fixed_from(line: str, needle: str, from: u64, ignore_case: bool, wo
     if m > n {
         return .None
     }
+    if !ignore_case && !word {
+        return try {
+            let hit = line.find_from(needle, from)?
+            .Some((hit, hit + m))
+        } catch {
+            NotFound {} => .None
+        }
+    }
     let pos = from
     while pos + m <= n {
         let matched = true
@@ -1135,6 +1144,7 @@ priv fn parse_grep_args(args: Vec<str>, default_ext: bool, default_fixed: bool) 
         no_filename: false
         with_filename: false
         recursive: false
+        skip_binary: false
         has_max_count: false
         max_count: 0
         after_ctx: 0
@@ -1194,6 +1204,8 @@ priv fn parse_grep_args(args: Vec<str>, default_ext: bool, default_fixed: bool) 
         if a == "--no-filename" { opts.no_filename = true; opts.with_filename = false; i += 1; continue }
         if a == "--with-filename" { opts.with_filename = true; opts.no_filename = false; i += 1; continue }
         if a == "--recursive" { opts.recursive = true; i += 1; continue }
+        if a == "--binary-files=without-match" { opts.skip_binary = true; i += 1; continue }
+        if a == "--text" || a == "--binary-files=text" { opts.skip_binary = false; i += 1; continue }
         if a.starts_with("--") {
             return .Err("grep: unrecognized option '$a'\n")
         }
@@ -1205,6 +1217,8 @@ priv fn parse_grep_args(args: Vec<str>, default_ext: bool, default_fixed: bool) 
             else if c == 'F' { opts.fixed = true; opts.extended = false }
             else if c == 'G' { opts.extended = false; opts.fixed = false }
             else if c == 'i' { opts.ignore_case = true }
+            else if c == 'I' { opts.skip_binary = true }
+            else if c == 'a' { opts.skip_binary = false }
             else if c == 'v' { opts.invert = true }
             else if c == 'n' { opts.line_number = true }
             else if c == 'c' { opts.count_only = true }
@@ -1261,6 +1275,19 @@ priv fn parse_grep_args(args: Vec<str>, default_ext: bool, default_fixed: bool) 
     .Ok(opts)
 }
 
+priv fn grep_is_plain_literal(pat: str, extended: bool) -> bool {
+    for i in 0..pat.len() {
+        let c = pat.byte(i)
+        if c == '.' || c == '*' || c == '[' || c == ']' || c == '^' || c == '$' || c == '\\' {
+            return false
+        }
+        if extended && (c == '+' || c == '?' || c == '(' || c == ')' || c == '{' || c == '}' || c == '|') {
+            return false
+        }
+    }
+    true
+}
+
 priv fn build_grep_matcher(opts: GrepOpts) -> Result<GrepMatcher, str> {
     // Expand newline-separated patterns inside each -e pattern (matching GNU grep)
     let flat_pats: Vec<str> = []
@@ -1270,7 +1297,14 @@ priv fn build_grep_matcher(opts: GrepOpts) -> Result<GrepMatcher, str> {
             flat_pats.push(part.clone())
         }
     }
-    if opts.fixed {
+    let all_literal = opts.fixed || for pat in flat_pats {
+        if !grep_is_plain_literal(pat, opts.extended) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_literal {
         return .Ok(GrepMatcher.Fixed {
             needles: flat_pats
             ignore_case: opts.ignore_case
@@ -1292,22 +1326,45 @@ priv fn build_grep_matcher(opts: GrepOpts) -> Result<GrepMatcher, str> {
     })
 }
 
+priv fn grep_path_glob_match(pat: str, display_path: str) -> bool {
+    if !pat.contains("/") {
+        return glob_match(pat, base_name(display_path))
+    }
+    // Strip leading "./" on display_path so "**/Engine/**" matches "./Backend/Auth/Engine/x.cs" and "Engine/x.cs"
+    let clean = if display_path.starts_with("./") {
+        slice_str(display_path, 2, display_path.len())
+    } else {
+        display_path.clone()
+    }
+    // Match against raw pattern, and if pattern starts with "**/", also match after stripping "**/"
+    // (so "**/Engine/**" matches top-level "Engine/a.cs" as well as "a/b/Engine/c.cs").
+    if glob_match(pat, clean) {
+        return true
+    }
+    if pat.starts_with("**/") {
+        let rest = slice_str(pat, 3, pat.len())
+        if glob_match(rest, clean) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn grep_passes_filters(display_path: str, includes: Vec<str>, excludes: Vec<str>) -> bool {
-    let bname = base_name(display_path)
     if !includes.is_empty() {
-        let ok = false
-        for inc in includes {
-            if glob_match(inc, bname) {
-                ok = true
-                break
+        let ok = for inc in includes {
+            if grep_path_glob_match(inc, display_path) {
+                break true
             }
+        } else {
+            false
         }
         if !ok {
             return false
         }
     }
     for exc in excludes {
-        if glob_match(exc, bname) {
+        if grep_path_glob_match(exc, display_path) {
             return false
         }
     }
@@ -1317,6 +1374,27 @@ priv fn grep_passes_filters(display_path: str, includes: Vec<str>, excludes: Vec
 priv struct GrepTarget {
     name: str
     data: str
+}
+
+priv fn grep_bytes_is_binary(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn grep_read_target(st: ShellState, abs: str, skip_binary: bool) -> Result<Option<str>, VfsError> {
+    let raw = try {
+        st.vfs.read_file_bytes(abs)?
+    } catch {
+        e => return .Err(e)
+    }
+    if skip_binary && grep_bytes_is_binary(raw.view_of()) {
+        return .Ok(.None)
+    }
+    .Ok(.Some(std.text.from_utf8_lossy(raw.view_of())))
 }
 
 priv fn grep_collect_targets(
@@ -1337,9 +1415,9 @@ priv fn grep_collect_targets(
                             continue
                         }
                         let abs = st.vfs.resolve(st.cwd, p)
-                        match read_vfs_file(st, abs) {
-                            .Ok(data) => targets.push(GrepTarget { name: disp, data })
-                            .Err(_) => {}
+                        match grep_read_target(st, abs, opts.skip_binary) {
+                            .Ok(.Some(data)) => targets.push(GrepTarget { name: disp, data })
+                            .Ok(.None) | .Err(_) => {}
                         }
                     }
                 }
@@ -1364,9 +1442,9 @@ priv fn grep_collect_targets(
                                     continue
                                 }
                                 let pabs = st.vfs.resolve(st.cwd, p)
-                                match read_vfs_file(st, pabs) {
-                                    .Ok(data) => targets.push(GrepTarget { name: p.clone(), data })
-                                    .Err(_) => {}
+                                match grep_read_target(st, pabs, opts.skip_binary) {
+                                    .Ok(.Some(data)) => targets.push(GrepTarget { name: p.clone(), data })
+                                    .Ok(.None) | .Err(_) => {}
                                 }
                             }
                         }
@@ -1378,8 +1456,14 @@ priv fn grep_collect_targets(
                 }
                 continue
             }
-            match read_vfs_file(st, abs) {
-                .Ok(data) => targets.push(GrepTarget { name: f.clone(), data })
+            if st.vfs.is_omitted(abs) {
+                err_out.push("grep: $f: not loaded into bash (large or binary file); read it with the read tool\n")
+                had_error = true
+                continue
+            }
+            match grep_read_target(st, abs, opts.skip_binary) {
+                .Ok(.Some(data)) => targets.push(GrepTarget { name: f.clone(), data })
+                .Ok(.None) => {}
                 .Err(e) => {
                     match e {
                         VfsError.IsDir { .. } => err_out.push("grep: $f: Is a directory\n")
@@ -1469,6 +1553,21 @@ priv fn grep_process_target(
     mut any_selected: bool,
     mut printed_any_group: bool,
 ) -> bool {
+    // Whole-file fast skip for literal case-sensitive non-inverted searches
+    if !opts.invert && !opts.count_only && !opts.files_without_match {
+        if matcher is GrepMatcher.Fixed { needles, ignore_case: false, .. } {
+            let may_match = for ndl in needles {
+                if ndl.is_empty() || data.contains(ndl) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !may_match {
+                return false
+            }
+        }
+    }
     let (lines, _) = split_lines_raw(data)
     let selected_count: u64 = 0
     let hit_max = false
