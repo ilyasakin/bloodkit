@@ -1,0 +1,91 @@
+{
+  "suite": "agent-loops",
+  "files": {
+    "repo/src/main.rs": "// TODO: add timeout\nfn main() {\n    let host = \"old.api.local\";\n    connect(host);\n}\n",
+    "repo/src/client.rs": "// FIXME: retry logic\nfn connect(h: &str) {\n    let fallback = \"old.api.local\";\n    send(h, fallback);\n}\n",
+    "repo/README.md": "# Demo\nUses old.api.local in examples.\n",
+    "logs/app.log": "2026-01-01 ERROR auth token_expired\n2026-01-01 INFO req ok\n2026-01-01 ERROR db conn_refused\n2026-01-01 ERROR auth token_expired\n2026-01-01 WARN cache miss\n2026-01-01 ERROR auth token_expired\n2026-01-01 ERROR db conn_refused\n2026-01-01 ERROR net timeout\n",
+    "config/settings.json": "{\"env\":\"staging\",\"retries\":2,\"features\":{\"cache\":false,\"metrics\":true},\"deps\":[{\"name\":\"core\",\"ver\":\"1.2\"},{\"name\":\"cli\",\"ver\":\"0.9\"},{\"name\":\"wasm\",\"ver\":\"1.0\"}]}\n",
+    "data/metrics.csv": "service,latency_ms,status\nauth,120,ok\nbilling,450,err\nsearch,85,ok\ncheckout,310,ok\ningest,520,err\n",
+    "config/app.env": "# Runtime config\nAPP_NAME=bloodkit\nAPP_PORT=9000\n# Commented out\nAPP_MODE=sandbox\n",
+    "data/allowlist.txt": "alpha\nbeta\ngamma\n",
+    "data/raw_tags.txt": "Gamma\nalpha\nDELTA\nalpha\nbeta\nepsilon\n"
+  },
+  "cases": [
+    {
+      "name": "agent: find + grep -l + sed -i codebase refactor",
+      "category": "refactor",
+      "script": "for f in $(find repo/src -name '*.rs' | sort); do\n  if grep -q 'old.api.local' \"$f\"; then\n    sed -i 's/old\\.api\\.local/new.api.prod/g' \"$f\"\n    echo \"updated:$f\"\n  fi\ndone\ngrep -rn 'new.api.prod' repo/src | sort"
+    },
+    {
+      "name": "agent: log analysis top errors pipeline",
+      "category": "analytics",
+      "script": "grep ERROR logs/app.log | awk '{ print $3 \":\" $4 }' | sort | uniq -c | sort -rn | head -n 3"
+    },
+    {
+      "name": "agent: JSON config mutation with jq and verification",
+      "category": "config",
+      "script": "jq '. + {env: \"production\", retries: 5, features: (.features + {cache: true})}' config/settings.json > config/settings.tmp\nmv config/settings.tmp config/settings.json\njq -r '\"\\(.env) retries=\\(.retries) cache=\\(.features.cache)\"' config/settings.json"
+    },
+    {
+      "name": "agent: shell function traversing files and aggregating stats",
+      "category": "analysis",
+      "script": "count_tree() {\n  local dir=$1\n  local total_lines=0\n  local total_files=0\n  for f in $(find \"$dir\" -type f | sort); do\n    local n\n    n=$(wc -l < \"$f\")\n    total_lines=$((total_lines + n))\n    total_files=$((total_files + 1))\n  done\n  echo \"files=$total_files lines=$total_lines\"\n}\ncount_tree repo"
+    },
+    {
+      "name": "agent: diff -u verifying patch before and after",
+      "category": "verify",
+      "script": "cp repo/src/main.rs repo/src/main.rs.bak\nsed -i 's/old\\.api\\.local/v2.api.prod/g' repo/src/main.rs\ndiff -q repo/src/main.rs.bak repo/src/main.rs >/dev/null; echo \"changed_rc=$?\"\ndiff -u repo/src/main.rs.bak repo/src/main.rs | tail -n +3\nrm -f repo/src/main.rs.bak"
+    },
+    {
+      "name": "agent: CSV ETL filter, sort by latency, and tee report",
+      "category": "analytics",
+      "script": "mkdir -p out\ntail -n +2 data/metrics.csv | awk -F, '$2 >= 100 { print $1 \",\" $2 \",\" $3 }' | sort -t, -k2,2nr | tee out/slow.csv | wc -l"
+    },
+    {
+      "name": "agent: batch generate modules with for + heredoc + grep check",
+      "category": "codegen",
+      "script": "mkdir -p gen\nfor mod in auth cache queue; do\n  cat <<EOF > \"gen/${mod}.txt\"\nmodule=${mod}\nstatus=ready\nEOF\ndone\ngrep -rn 'status=ready' gen | sort"
+    },
+    {
+      "name": "agent: dependency audit jq + while read + case classification",
+      "category": "audit",
+      "script": "jq -r '.deps[] | \"\\(.name) \\(.ver)\"' config/settings.json | while read -r name ver; do\n  case \"$ver\" in\n    0.*) echo \"pre-1.0:$name@$ver\" ;;\n    1.*) echo \"stable:$name@$ver\" ;;\n    *) echo \"other:$name@$ver\" ;;\n  esac\ndone"
+    },
+    {
+      "name": "agent: collect TODO/FIXME annotations formatted via sed",
+      "category": "audit",
+      "script": "grep -rnE '(TODO|FIXME)' repo/src | sort | sed -E 's|^([^:]+):([0-9]+):.*// (.*)$|[\\1:\\2] \\3|'"
+    },
+    {
+      "name": "agent: safe backup, conditional patch, and rollback on failure",
+      "category": "verify",
+      "script": "cp repo/README.md repo/README.md.orig\nsed -i 's/old\\.api\\.local/broken.host/g' repo/README.md\nif grep -q 'broken.host' repo/README.md; then\n  mv repo/README.md.orig repo/README.md\n  echo rolled_back\nfi\ngrep -c 'old.api.local' repo/README.md"
+    },
+    {
+      "name": "agent: multi-file report via brace redirect and awk totals",
+      "category": "reporting",
+      "script": "{ echo '=== SUMMARY ==='; awk -F, 'NR>1 { s+=$2; c++ } END { printf \"count=%d sum=%d\\n\", c, s }' data/metrics.csv; } > report.txt\ncat report.txt"
+    },
+    {
+      "name": "agent: env file parser skipping comments with parameter expansion",
+      "category": "config",
+      "script": "while IFS='=' read -r k v; do\n  case \"$k\" in\n    ''|\\#*) continue ;;\n  esac\n  echo \"${k,,}=${v}\"\ndone < config/app.env"
+    },
+    {
+      "name": "agent: normalize tags and diff against allowlist via comm",
+      "category": "analytics",
+      "script": "tr '[:upper:]' '[:lower:]' < data/raw_tags.txt | sort -u > norm.txt\nsort data/allowlist.txt > allow.txt\necho 'allowed:'\ncomm -12 norm.txt allow.txt\necho 'extra:'\ncomm -23 norm.txt allow.txt"
+    },
+    {
+      "name": "agent: base64 artifact encode/decode roundtrip via xargs",
+      "category": "pipeline",
+      "script": "mkdir -p artifacts\nprintf 'alpha\\nbeta\\ngamma\\n' | xargs -I {} echo 'tag:{}' > artifacts/tags.txt\nfor w in alpha beta gamma; do\n  enc=$(printf '%s' \"$w\" | base64)\n  dec=$(printf '%s' \"$enc\" | base64 -d)\n  echo \"$w -> $enc -> $dec\"\ndone\ncat artifacts/tags.txt"
+    },
+    {
+      "name": "agent: strict mode set -euo pipefail CI validation script",
+      "category": "verify",
+      "script": "set -euo pipefail\nrequired=(repo/src/main.rs repo/src/client.rs config/settings.json)\nfor f in \"${required[@]}\"; do\n  [[ -f $f ]] || exit 1\ndone\nerr_count=$(grep -c ERROR logs/app.log)\nif (( err_count > 0 )); then\n  echo \"verified files=${#required[@]} errors=${err_count}\"\nfi"
+    }
+  ]
+}

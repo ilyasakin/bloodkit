@@ -1,0 +1,193 @@
+{
+  "suite": "shell",
+  "files": {
+    "lines.txt": "alpha\nbeta\ngamma\n",
+    "kv.txt": "host:localhost\nport:8080\nmode:prod\n",
+    "lib.sh": "GREET_PREFIX=Hello\ngreet() {\n  echo \"$GREET_PREFIX, $1!\"\n}\n",
+    "sample.txt": "nonempty\n",
+    "empty.txt": ""
+  },
+  "cases": [
+    {
+      "name": "shell: if/elif/else/fi branching",
+      "category": "control-flow",
+      "script": "for n in 0 5 12; do\n  if [ \"$n\" -eq 0 ]; then\n    echo zero\n  elif [ \"$n\" -lt 10 ]; then\n    echo small\n  else\n    echo large\n  fi\ndone"
+    },
+    {
+      "name": "shell: nested if with pipeline condition",
+      "category": "control-flow",
+      "script": "if echo hello | grep -q ell; then\n  if false; then\n    echo wrong\n  else\n    echo matched\n  fi\nfi"
+    },
+    {
+      "name": "shell: for loop word list and empty list",
+      "category": "control-flow",
+      "script": "out=''\nfor w in red green blue; do\n  out=\"${out}${w},\"\ndone\necho \"$out\""
+    },
+    {
+      "name": "shell: C-style for loop",
+      "category": "control-flow",
+      "script": "sum=0\nfor ((i=1; i<=5; i++)); do\n  sum=$((sum + i))\ndone\necho \"$sum\""
+    },
+    {
+      "name": "shell: while loop with counter",
+      "category": "control-flow",
+      "script": "i=1\nwhile [ \"$i\" -le 4 ]; do\n  echo \"w=$i\"\n  i=$((i + 1))\ndone"
+    },
+    {
+      "name": "shell: until loop",
+      "category": "control-flow",
+      "script": "n=3\nuntil [ \"$n\" -eq 0 ]; do\n  echo \"u=$n\"\n  n=$((n - 1))\ndone"
+    },
+    {
+      "name": "shell: break and continue in loops",
+      "category": "control-flow",
+      "script": "for i in 1 2 3 4 5 6; do\n  if [ \"$i\" -eq 2 ]; then continue; fi\n  if [ \"$i\" -eq 5 ]; then break; fi\n  echo \"$i\"\ndone"
+    },
+    {
+      "name": "shell: nested loop break 2",
+      "category": "control-flow",
+      "script": "for a in 1 2 3; do\n  for b in x y z; do\n    echo \"$a$b\"\n    if [ \"$a$b\" = 2y ]; then break 2; fi\n  done\ndone"
+    },
+    {
+      "name": "shell: case statement patterns and alternation",
+      "category": "control-flow",
+      "script": "for x in foo.txt bar.md baz.sh other; do\n  case \"$x\" in\n    *.txt|*.md) echo \"doc:$x\" ;;\n    *.sh) echo \"script:$x\" ;;\n    *) echo \"other:$x\" ;;\n  esac\ndone"
+    },
+    {
+      "name": "shell: case with character class and ?",
+      "category": "control-flow",
+      "script": "for k in a1 b2 Z9 xy; do\n  case \"$k\" in\n    [a-z][0-9]) echo \"lower-digit:$k\" ;;\n    ?[0-9]) echo \"any-digit:$k\" ;;\n    *) echo \"none:$k\" ;;\n  esac\ndone"
+    },
+    {
+      "name": "shell: function declaration, args, and return code",
+      "category": "functions",
+      "script": "add_msg() {\n  echo \"argc=$# a1=$1 a2=$2\"\n  return 3\n}\nadd_msg hello world\necho \"rc=$?\""
+    },
+    {
+      "name": "shell: function keyword syntax and local scoping",
+      "category": "functions",
+      "script": "X=outer\nfunction demo {\n  local X=inner\n  echo \"in=$X\"\n}\ndemo\necho \"out=$X\""
+    },
+    {
+      "name": "shell: function positional args beyond $9 and shift",
+      "category": "functions",
+      "script": "show() {\n  echo \"1=$1 10=${10} count=$#\"\n  shift 2\n  echo \"after=$1 count=$#\"\n}\nshow a b c d e f g h i j k"
+    },
+    {
+      "name": "shell: recursive function factorial",
+      "category": "functions",
+      "script": "fact() {\n  local n=$1\n  if [ \"$n\" -le 1 ]; then\n    echo 1\n  else\n    local prev\n    prev=$(fact $((n - 1)))\n    echo $((n * prev))\n  fi\n}\nfact 6"
+    },
+    {
+      "name": "shell: subshell isolates variables and cwd",
+      "category": "subshell",
+      "script": "X=parent\nmkdir -p sub\n(X=child; cd sub; echo \"sub:$X:$(pwd)\")\necho \"parent:$X:$(pwd)\""
+    },
+    {
+      "name": "shell: subshell exit status propagation",
+      "category": "subshell",
+      "script": "(echo inside; exit 42)\necho \"rc=$?\""
+    },
+    {
+      "name": "shell: brace group shares state and redirects output",
+      "category": "subshell",
+      "script": "X=before\n{ X=after; echo one; echo two; } > grouped.txt\necho \"X=$X\"\ncat grouped.txt"
+    },
+    {
+      "name": "shell: [[ ]] glob matching and negation",
+      "category": "conditionals",
+      "script": "f=report_2026.csv\n[[ $f == report_*.csv ]] && echo glob-ok\n[[ $f != *.json ]] && echo neq-ok\n[[ ! -z $f && -n $f ]] && echo nonempty-ok"
+    },
+    {
+      "name": "shell: [[ ]] regex matching with =~",
+      "category": "conditionals",
+      "script": "s='err-404: not found'\nif [[ $s =~ ^err-[0-9]+: ]]; then echo regex-ok; fi\nif [[ $s =~ ^ok- ]]; then echo bad; else echo regex-miss; fi"
+    },
+    {
+      "name": "shell: [[ ]] numeric and string ordering",
+      "category": "conditionals",
+      "script": "[[ 10 -gt 2 && 3 -le 3 ]] && echo num-ok\n[[ apple < banana ]] && echo lt-ok\n[[ zebra > yak ]] && echo gt-ok"
+    },
+    {
+      "name": "shell: [ ] compound -a, -o, -s, and grouping",
+      "category": "conditionals",
+      "script": "[ -s sample.txt -a ! -s empty.txt ] && echo size-ok\n[ \\( 1 -eq 2 -o 2 -eq 2 \\) -a -f sample.txt ] && echo group-ok"
+    },
+    {
+      "name": "shell: read -r preserves backslashes",
+      "category": "builtins",
+      "stdin": "a\\nb\\tc\n",
+      "script": "read -r line\nprintf '%s\\n' \"$line\""
+    },
+    {
+      "name": "shell: while read -r loop from file",
+      "category": "builtins",
+      "script": "n=0\nwhile read -r line; do\n  n=$((n + 1))\n  echo \"$n:$line\"\ndone < lines.txt"
+    },
+    {
+      "name": "shell: read -r with custom IFS",
+      "category": "builtins",
+      "script": "while IFS=: read -r k v; do\n  echo \"$k=$v\"\ndone < kv.txt"
+    },
+    {
+      "name": "shell: set -e exits on unhandled failure",
+      "category": "options",
+      "script": "set -e\necho step1\nif false; then echo never; fi\nfalse || echo recovered\necho step2\nfalse\necho unreachable"
+    },
+    {
+      "name": "shell: set -o pipefail propagates failing stage",
+      "category": "options",
+      "script": "false | true\necho \"default=$?\"\nset -o pipefail\nfalse | true\necho \"pipefail=$?\""
+    },
+    {
+      "name": "shell: set -- replaces positional parameters",
+      "category": "options",
+      "script": "set -- one 'two three' four\necho \"count=$#\"\nfor a in \"$@\"; do\n  echo \"[$a]\"\ndone"
+    },
+    {
+      "name": "shell: eval constructs and executes command",
+      "category": "builtins",
+      "script": "var=TARGET\neval \"$var=hello_eval\"\necho \"$TARGET\""
+    },
+    {
+      "name": "shell: source and dot execute file in current shell",
+      "category": "builtins",
+      "script": "source ./lib.sh\ngreet world\nGREET_PREFIX=Hi\n. ./lib.sh\ngreet bloodkit"
+    },
+    {
+      "name": "shell: unquoted heredoc expands variables and commands",
+      "category": "heredoc",
+      "script": "NAME=bloodkit\ncat <<EOF\nhello $NAME\nsum=$((2 + 3))\nEOF"
+    },
+    {
+      "name": "shell: single-quoted heredoc suppresses expansion",
+      "category": "heredoc",
+      "script": "NAME=bloodkit\ncat <<'EOF'\nliteral $NAME $((1+1))\nEOF"
+    },
+    {
+      "name": "shell: <<-EOF heredoc strips leading tabs",
+      "category": "heredoc",
+      "script": "cat <<-EOF\n\tindented1\n\t\tindented2\n\tEOF"
+    },
+    {
+      "name": "shell: here-string <<< literal and expanded",
+      "category": "heredoc",
+      "script": "X='one two three'\nwc -w <<< \"$X\"\ncat <<< 'plain text'"
+    },
+    {
+      "name": "shell: redirections 2>&1, &>, and /dev/null",
+      "category": "redirect",
+      "script": "{ echo out1; echo err1 >&2; } > combined.txt 2>&1\ncat combined.txt\n{ echo out2; echo err2 >&2; } &> combined2.txt\ncat combined2.txt\ncat nonexistent.txt 2>/dev/null; echo \"rc=$?\""
+    },
+    {
+      "name": "shell: compound redirect on for loop",
+      "category": "redirect",
+      "script": "for x in a b c; do\n  echo \"item:$x\"\ndone > items.txt\ncat items.txt"
+    },
+    {
+      "name": "shell: pipeline into while read loop",
+      "category": "pipeline",
+      "script": "printf '10\\n20\\n30\\n' | while read -r v; do\n  echo \"val=$((v * 2))\"\ndone"
+    }
+  ]
+}

@@ -2,10 +2,10 @@
 """Runs differential parity cases inside Debian bookworm GNU Bash + coreutils.
 
 Reads JSON on stdin:
-  { "files": { "rel/path": "content" }, "cases": [ { "name", "script", "stdin", "env", "files" } ] }
+  { "files": { "rel/path": "content" }, "cases": [ { "name", "suite"?, "category"?, "script", "stdin", "env", "files" } ] }
 
 Writes JSON on stdout:
-  { "oracle": "gnu-bookworm", "versions": {...}, "results": [ { "name", "exit_code", "stdout", "stderr", "changes" } ] }
+  { "oracle": "gnu-bookworm", "versions": {...}, "results": [ { "name", "suite"?, "category"?, "exit_code", "stdout", "stderr", "changes" } ] }
 """
 import json
 import os
@@ -37,10 +37,24 @@ def compute_changes(before: dict[str, str], after: dict[str, str]) -> list[dict]
     return changes
 
 
-def run_case(shared_files: dict[str, str], case: dict) -> dict:
+def prepare_sandbox() -> tuple[str, str, bool]:
+    """Use deterministic /work and /home/sandbox inside container; fallback to tempdir outside."""
+    if os.geteuid() == 0 and os.path.isdir("/"):
+        work = "/work"
+        home = "/home/sandbox"
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(home, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        os.makedirs(home, exist_ok=True)
+        return work, home, False
     base = tempfile.mkdtemp(prefix="bloodkit-oracle-")
     work = os.path.join(base, "work")
     os.makedirs(work, exist_ok=True)
+    return work, base, True
+
+
+def run_case(shared_files: dict[str, str], case: dict) -> dict:
+    work, home, is_temp = prepare_sandbox()
     try:
         initial = dict(shared_files)
         for k, v in (case.get("files") or {}).items():
@@ -55,31 +69,53 @@ def run_case(shared_files: dict[str, str], case: dict) -> dict:
             "PATH": "/usr/bin:/bin",
             "LC_ALL": "C.UTF-8",
             "TZ": "UTC",
-            "HOME": base,
+            "HOME": home,
             "PWD": work,
         }
         for k, v in (case.get("env") or {}).items():
             env[k] = v
 
-        proc = subprocess.run(
-            ["bash", "-c", case["script"]],
-            input=(case.get("stdin") or "").encode("utf-8"),
-            cwd=work,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10,
-        )
+        try:
+            proc = subprocess.run(
+                ["bash", "-c", case["script"]],
+                input=(case.get("stdin") or "").encode("utf-8"),
+                cwd=work,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            exit_code = proc.returncode
+            stdout = proc.stdout.decode("utf-8", errors="replace")
+            stderr = proc.stderr.decode("utf-8", errors="replace")
+        except subprocess.TimeoutExpired as exc:
+            exit_code = 124
+            stdout = (exc.stdout or b"").decode("utf-8", errors="replace")
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace") + "\n[oracle timeout]"
+
         after = walk_files(work)
-        return {
+        result: dict = {
             "name": case["name"],
-            "exit_code": proc.returncode,
-            "stdout": proc.stdout.decode("utf-8", errors="replace"),
-            "stderr": proc.stderr.decode("utf-8", errors="replace"),
-            "changes": compute_changes(initial, after),
         }
+        if case.get("suite"):
+            result["suite"] = case["suite"]
+        if case.get("category"):
+            result["category"] = case["category"]
+        result.update(
+            {
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "changes": compute_changes(initial, after),
+            }
+        )
+        return result
     finally:
-        shutil.rmtree(base, ignore_errors=True)
+        if is_temp:
+            shutil.rmtree(home, ignore_errors=True)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(home, ignore_errors=True)
 
 
 def tool_version(cmd: list[str]) -> str:
@@ -100,8 +136,10 @@ def main() -> None:
         "versions": {
             "bash": tool_version(["bash", "--version"]),
             "coreutils": tool_version(["cat", "--version"]),
-            "sed": tool_version(["sed", "--version"]),
+            "diff": tool_version(["diff", "--version"]),
+            "find": tool_version(["find", "--version"]),
             "grep": tool_version(["grep", "--version"]),
+            "sed": tool_version(["sed", "--version"]),
             "awk": tool_version(["awk", "--version"]),
             "jq": tool_version(["jq", "--version"]),
         },

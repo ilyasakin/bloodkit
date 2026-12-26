@@ -1,0 +1,126 @@
+{
+  "suite": "vfs",
+  "files": {
+    "tree/a.txt": "line1\nline2\n",
+    "tree/sub/b.txt": "hello\n",
+    "tree/sub/c.log": "log entry\n",
+    "tree/sub/deep/d.txt": "deep1\ndeep2\ndeep3\n",
+    "blanks.txt": "first\n\n\nsecond\n\nthird\n",
+    "five.txt": "one\ntwo\nthree\nfour\nfive\n",
+    "two.txt": "alpha\nbeta\n",
+    "hidden/.secret": "shh\n",
+    "hidden/visible.txt": "hi\n"
+  },
+  "cases": [
+    {
+      "name": "find: -name and -type f|d sorted",
+      "category": "find",
+      "script": "find tree -name '*.txt' | sort\necho '---'\nfind tree -type d | sort"
+    },
+    {
+      "name": "find: -maxdepth and -not -name",
+      "category": "find",
+      "script": "find tree -maxdepth 2 -type f | sort\necho '---'\nfind tree -type f -not -name '*.log' | sort"
+    },
+    {
+      "name": "find: -path glob filter",
+      "category": "find",
+      "script": "find tree -path '*/sub/*' -type f | sort"
+    },
+    {
+      "name": "find: -exec runs command per file",
+      "category": "find",
+      "script": "find tree -name '*.txt' -exec wc -l {} \\; | sort"
+    },
+    {
+      "name": "xargs: default echo and -n batching",
+      "category": "xargs",
+      "script": "printf 'a b c d e\\n' | xargs\nprintf '1 2 3 4 5\\n' | xargs -n 2"
+    },
+    {
+      "name": "xargs: -I placeholder and -r skip empty",
+      "category": "xargs",
+      "script": "printf 'foo\\nbar\\n' | xargs -I {} echo 'item={}'\nprintf '' | xargs -r echo should_not_print"
+    },
+    {
+      "name": "tee: write and -a append preserving stdout",
+      "category": "vfs",
+      "script": "printf 'hello\\n' | tee out.txt\nprintf 'world\\n' | tee -a out.txt\ncat out.txt"
+    },
+    {
+      "name": "seq: basic, step, -s separator, and -w zero-pad",
+      "category": "misc",
+      "script": "seq 4\necho '---'\nseq -s ',' 2 2 8\necho '---'\nseq -w 8 11"
+    },
+    {
+      "name": "path: basename with suffix and dirname",
+      "category": "path",
+      "script": "basename /a/b/file.tar.gz .gz\nbasename /a/b/c/\ndirname /a/b/file.txt\ndirname plain.txt"
+    },
+    {
+      "name": "path: realpath resolves relative segments",
+      "category": "path",
+      "script": "realpath tree/sub/../a.txt\ncd tree/sub && realpath ../a.txt"
+    },
+    {
+      "name": "stat: -c %s and %F on file and directory",
+      "category": "vfs",
+      "script": "stat -c '%s %F' two.txt\nstat -c '%F' tree"
+    },
+    {
+      "name": "ls: -a, -1, -r, and -R",
+      "category": "ls",
+      "script": "ls -a hidden\necho '---'\nls -1r tree\necho '---'\nls -R tree"
+    },
+    {
+      "name": "cat: -n, -b, and -s squeeze blank lines",
+      "category": "cat",
+      "script": "cat -b blanks.txt\necho '---'\ncat -s blanks.txt"
+    },
+    {
+      "name": "head and tail: -n +2 and multiple file headers",
+      "category": "head-tail",
+      "script": "tail -n +3 five.txt\necho '---'\nhead -n 1 five.txt two.txt"
+    },
+    {
+      "name": "wc: -l, -w, -c across multiple files with total",
+      "category": "wc",
+      "script": "wc -l five.txt two.txt\nwc -w five.txt two.txt\nwc -c five.txt two.txt"
+    },
+    {
+      "name": "vfs: cp -r directory tree",
+      "category": "vfs",
+      "script": "cp -r tree/sub copied_sub\nfind copied_sub -type f | sort"
+    },
+    {
+      "name": "vfs: mv directory and rm -rf",
+      "category": "vfs",
+      "script": "mkdir -p workdir/inner\necho ok > workdir/inner/f.txt\nmv workdir moved_dir\ncat moved_dir/inner/f.txt\nrm -rf moved_dir\n[ ! -e moved_dir ] && echo gone"
+    },
+    {
+      "name": "base64: encode and -d decode roundtrip",
+      "category": "misc",
+      "script": "printf 'bloodkit v0.5!' | base64\nprintf 'Ymxvb2RraXQgdjAuNSE=' | base64 -d; echo ''"
+    },
+    {
+      "name": "printf: width, zero-pad, precision, and format reuse",
+      "category": "misc",
+      "script": "printf '%-6s %04d %x\\n' a 7 255 b 42 16"
+    },
+    {
+      "name": "expr: arithmetic, length, substr, and comparison",
+      "category": "misc",
+      "script": "expr 6 '*' 7\nexpr length bloodkit\nexpr substr bloodkit 1 5\nexpr 10 '>' 3"
+    },
+    {
+      "name": "tac: reverse line order",
+      "category": "misc",
+      "script": "tac five.txt"
+    },
+    {
+      "name": "vfs: mkdir -p idempotent and touch creates empty files",
+      "category": "vfs",
+      "script": "mkdir -p p/q/r && mkdir -p p/q/r && touch p/q/r/empty.txt && stat -c '%s' p/q/r/empty.txt"
+    }
+  ]
+}

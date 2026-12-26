@@ -1,0 +1,173 @@
+{
+  "suite": "expansions",
+  "files": {
+    "a.txt": "a\n",
+    "b.txt": "b\n",
+    "c.txt": "c\n",
+    "file1.log": "1\n",
+    "file2.log": "2\n",
+    "file10.log": "10\n"
+  },
+  "cases": [
+    {
+      "name": "expansions: arithmetic precedence, parens, and modulo",
+      "category": "arithmetic",
+      "script": "echo $((2 + 3 * 4)) $(((2 + 3) * 4)) $((17 / 5)) $((17 % 5)) $((2 ** 5))"
+    },
+    {
+      "name": "expansions: arithmetic ternary and comparisons",
+      "category": "arithmetic",
+      "script": "x=7; y=10\necho $((x < y ? 100 : 200)) $((x == 7 && y > 5)) $((x > 10 || y == 10)) $((!0))"
+    },
+    {
+      "name": "expansions: arithmetic bitwise operators",
+      "category": "arithmetic",
+      "script": "echo $((6 & 3)) $((6 | 3)) $((6 ^ 3)) $((1 << 4)) $((32 >> 2))"
+    },
+    {
+      "name": "expansions: arithmetic assignments and pre/post inc/dec",
+      "category": "arithmetic",
+      "script": "a=5\necho $((a += 3)) $a\necho $((a++)) $a\necho $((++a)) $a\necho $((--a)) $a"
+    },
+    {
+      "name": "expansions: arithmetic hex, octal, and negative numbers",
+      "category": "arithmetic",
+      "script": "echo $((0x10 + 010)) $((-5 * 3)) $((-(2 + 3)))"
+    },
+    {
+      "name": "expansions: (( ... )) command exit status",
+      "category": "arithmetic",
+      "script": "x=0\n(( x )) && echo nonzero || echo zero\n(( x += 4 ))\n(( x == 4 )) && echo four"
+    },
+    {
+      "name": "expansions: nested command substitution $(...)",
+      "category": "cmdsub",
+      "script": "echo \"$(echo \"inner:$(echo deep)\")\""
+    },
+    {
+      "name": "expansions: command substitution strips trailing newlines",
+      "category": "cmdsub",
+      "script": "x=$(printf 'hi\\n\\n\\n')\nprintf '[%s]\\n' \"$x\""
+    },
+    {
+      "name": "expansions: backtick command substitution",
+      "category": "cmdsub",
+      "script": "res=`printf 'a b c' | wc -w`\necho \"words=$res\""
+    },
+    {
+      "name": "expansions: ${var:-def} vs ${var-def}",
+      "category": "param-exp",
+      "script": "EMPTY=''\necho \"${UNSET:-d1}|${EMPTY:-d2}|${UNSET-d3}|${EMPTY-d4}\""
+    },
+    {
+      "name": "expansions: ${var:=def} assigns when unset or empty",
+      "category": "param-exp",
+      "script": "echo \"${A:=init}\"\necho \"A=$A\"\necho \"${A:=ignored}\""
+    },
+    {
+      "name": "expansions: ${var:+alt} and ${var+alt}",
+      "category": "param-exp",
+      "script": "SET=yes; EMPTY=''\necho \"${SET:+alt1}|${EMPTY:+alt2}|${UNSET:+alt3}|${EMPTY+alt4}\""
+    },
+    {
+      "name": "expansions: ${#var} string length",
+      "category": "param-exp",
+      "script": "S='bloodkit'\nE=''\necho \"${#S} ${#E} ${#UNSET}\""
+    },
+    {
+      "name": "expansions: prefix strip ${var#p} and ${var##p}",
+      "category": "param-exp",
+      "script": "p='/usr/local/bin/bloodkit'\necho \"${p#*/}\"\necho \"${p##*/}\""
+    },
+    {
+      "name": "expansions: suffix strip ${var%p} and ${var%%p}",
+      "category": "param-exp",
+      "script": "f='archive.tar.gz'\necho \"${f%.*}\"\necho \"${f%%.*}\""
+    },
+    {
+      "name": "expansions: pattern replace ${var/a/b} and ${var//a/b}",
+      "category": "param-exp",
+      "script": "s='banana'\necho \"${s/a/o}\"\necho \"${s//a/o}\"\necho \"${s//a/}\""
+    },
+    {
+      "name": "expansions: anchored replace ${var/#p/r} and ${var/%p/r}",
+      "category": "param-exp",
+      "script": "s='foo_bar_foo'\necho \"${s/#foo/HEAD}\"\necho \"${s/%foo/TAIL}\""
+    },
+    {
+      "name": "expansions: substring slicing ${var:off:len}",
+      "category": "param-exp",
+      "script": "s='abcdefghij'\necho \"${s:2}\"\necho \"${s:2:4}\"\necho \"${s: -3}\"\necho \"${s:1:-2}\""
+    },
+    {
+      "name": "expansions: case conversion ^ ^^ , ,,",
+      "category": "param-exp",
+      "script": "s='hello World'\necho \"${s^}\"\necho \"${s^^}\"\nU='HELLO World'\necho \"${U,}\"\necho \"${U,,}\""
+    },
+    {
+      "name": "expansions: indexed array init, index, length, append",
+      "category": "arrays",
+      "script": "arr=(alpha beta gamma)\necho \"len=${#arr[@]} idx1=${arr[1]}\"\narr+=(delta epsilon)\narr[1]=BETA\necho \"len=${#arr[@]} all=${arr[*]}\""
+    },
+    {
+      "name": "expansions: quoted \"${arr[@]}\" preserves whitespace",
+      "category": "arrays",
+      "script": "arr=('one two' 'three' 'four  five')\nfor item in \"${arr[@]}\"; do\n  echo \"<$item>\"\ndone"
+    },
+    {
+      "name": "expansions: array indices ${!arr[@]}",
+      "category": "arrays",
+      "script": "arr=(x y z)\necho \"${!arr[@]}\""
+    },
+    {
+      "name": "expansions: brace expansion comma list with affix",
+      "category": "braces",
+      "script": "echo pre_{a,b,c}_post"
+    },
+    {
+      "name": "expansions: brace expansion numeric and char ranges",
+      "category": "braces",
+      "script": "echo {1..5}\necho {1..9..2}\necho {a..e}"
+    },
+    {
+      "name": "expansions: cartesian brace expansion",
+      "category": "braces",
+      "script": "echo {x,y}{1,2}"
+    },
+    {
+      "name": "expansions: glob * matches sorted filenames",
+      "category": "glob",
+      "script": "echo *.txt"
+    },
+    {
+      "name": "expansions: glob ? matches single character",
+      "category": "glob",
+      "script": "echo file?.log"
+    },
+    {
+      "name": "expansions: glob character class [ab] and negation [!a]",
+      "category": "glob",
+      "script": "echo [ab].txt\necho [!a].txt"
+    },
+    {
+      "name": "expansions: unmatched glob stays literal and quoted glob does not expand",
+      "category": "glob",
+      "script": "echo *.nomatch\necho '*.txt'\necho \"*.txt\""
+    },
+    {
+      "name": "expansions: ANSI-C quoting $'...'",
+      "category": "quoting",
+      "script": "printf '%s' $'line1\\tcol2\\nline2\\n'"
+    },
+    {
+      "name": "expansions: \"$@\" preserves empty and spaced arguments",
+      "category": "quoting",
+      "script": "dump() {\n  echo \"n=$#\"\n  for a in \"$@\"; do\n    printf '[%s]\\n' \"$a\"\n  done\n}\ndump 'a b' '' 'c'"
+    },
+    {
+      "name": "expansions: IFS word splitting on unquoted variable",
+      "category": "quoting",
+      "script": "IFS=,\ndata='red,green,blue'\nfor c in $data; do\n  echo \"color=$c\"\ndone"
+    }
+  ]
+}

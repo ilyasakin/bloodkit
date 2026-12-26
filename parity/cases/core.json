@@ -107,6 +107,32 @@
       "name": "errors: unknown command exits 127",
       "category": "shell",
       "script": "definitely_not_a_cmd_xyz"
+    },
+    {
+      "name": "core: cd and pwd relative navigation",
+      "category": "vfs",
+      "script": "pwd && cd src && pwd && cd .. && pwd"
+    },
+    {
+      "name": "core: export, unset, and empty var",
+      "category": "shell",
+      "script": "export K=val; echo \"1:$K\"; unset K; echo \"2:$K\""
+    },
+    {
+      "name": "core: comments, colon noop, and multiline script",
+      "category": "shell",
+      "script": "# leading comment\n: ignored arg\necho first # inline comment\necho second"
+    },
+    {
+      "name": "core: printf basic strings and integers",
+      "category": "builtins",
+      "script": "printf '%s=%d\\n' count 42"
+    },
+    {
+      "name": "core: multi-stage pipeline with stdin and exit code",
+      "category": "pipeline",
+      "stdin": "l1\nl2\nl3\nl4\nl5\n",
+      "script": "head -n 4 | tail -n 3 | head -n 2"
     }
   ]
 }
