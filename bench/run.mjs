@@ -29,15 +29,25 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { BloodkitWasm } from '../sdk/js/lib/wasm.js';
+import { runWasmtimeAotProbe } from './wasmtime-aot/probe.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const rootDir = resolve(__dirname, '..');
 const nativeBin = join(rootDir, 'dist', 'bloodkit');
 const wasmPath = join(rootDir, 'dist', 'bloodkit.wasm');
+const cwasmPath = join(rootDir, 'dist', 'bloodkit.cwasm');
 const napiAddonPath = join(rootDir, 'dist', 'bloodkit_napi.node');
 const sdkNativeEntryPath = join(rootDir, 'sdk', 'native', 'index.mjs');
 const defaultOutPath = join(__dirname, 'results.json');
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function getWasmLinearMemoryBytes(runtime) {
+  if (!runtime) return 0;
+  if (typeof runtime.linearMemoryBytes === 'function') return runtime.linearMemoryBytes();
+  return runtime.e?.memory?.buffer?.byteLength ?? runtime.memory?.buffer?.byteLength ?? 0;
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -591,12 +601,13 @@ async function createNdjsonSessionClient() {
 function measureBinaryFootprint(sys) {
   const cLib = os.platform() === 'darwin' ? 'dist/libbloodkit.dylib' : 'dist/libbloodkit.so';
   const files = ['dist/bloodkit', 'dist/bloodkit.wasm'];
+  if (existsSync(cwasmPath)) files.push('dist/bloodkit.cwasm');
   if (existsSync(join(rootDir, cLib))) files.push(cLib);
   if (existsSync(napiAddonPath)) files.push('dist/bloodkit_napi.node');
 
   const artifacts = {};
   for (const rel of files) {
-    artifacts[rel] = compressMetrics(join(rootDir, rel), 11);
+    artifacts[rel] = compressMetrics(join(rootDir, rel), rel.endsWith('.cwasm') ? 9 : 11);
   }
 
   const wasmBytes = readFileSync(wasmPath);
@@ -606,7 +617,16 @@ function measureBinaryFootprint(sys) {
   if (imports.length !== 0) {
     throw new Error(`Expected 0 Wasm host imports, found ${imports.length}`);
   }
-  const wasmBinaryAbi = exportsList.some((ex) => ex.name === 'bloodkit_session_exec_raw');
+  const exportNames = new Set(exportsList.map((ex) => ex.name));
+  const wasmBinaryAbi = exportNames.has('bloodkit_session_exec_raw');
+  const wasmU32Abi =
+    exportNames.has('bloodkit_session_create32') &&
+    exportNames.has('bloodkit_session_exec_raw32') &&
+    exportNames.has('bloodkit_session_read_raw_output32');
+  const wasmBatchAbi =
+    exportNames.has('bloodkit_session_exec_batch_raw32') ||
+    exportNames.has('bloodkit_session_exec_batch_raw');
+  const wasmPrewarmMem = exportNames.has('bloodkit_prewarm_mem');
 
   const competitors = {};
 
@@ -681,6 +701,9 @@ function measureBinaryFootprint(sys) {
     wasmImports: imports.length,
     wasmExports: exportsList.length,
     wasmBinaryAbi,
+    wasmU32Abi,
+    wasmBatchAbi,
+    wasmPrewarmMem,
     competitors,
   };
 }
@@ -1086,7 +1109,7 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     bloodkitNativeNapi = stats(samples);
   }
 
-  // 1. bloodkit Wasm Session (persistent stateful WasmBloodkitSession; uses Binary ABI when exported)
+  // 1. bloodkit Wasm Session (Cold Liftoff / light 5-run warmup baseline)
   const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
   const bkWasmSess = bkWasmRuntime.createSession({ cwd: '/work', files: [], env: [] });
   for (let i = 0; i < 5; i++) bkWasmSess.execSync(req.script);
@@ -1101,6 +1124,25 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     wasmSessionSamples.push(t1 - t0);
   }
   bkWasmSess.closeSync();
+
+  // 1b. bloodkit Wasm Session (V8 TurboFan Pre-Warmed: 500 warmup ops + 60ms tier-up settle)
+  const bkWasmWarmThrowaway = bkWasmRuntime.createSession({ cwd: '/work', files: [], env: [] });
+  for (let i = 0; i < 500; i++) bkWasmWarmThrowaway.execSync(req.script);
+  bkWasmWarmThrowaway.closeSync();
+  await sleepMs(60);
+  const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: [], env: [] });
+  for (let i = 0; i < 50; i++) bkWasmWarmSess.execSync(req.script);
+  const wasmSessionWarmSamples = [];
+  for (let i = 0; i < warmRuns; i++) {
+    const t0 = performance.now();
+    const out = bkWasmWarmSess.execSync(req.script);
+    const t1 = performance.now();
+    if (out.exit_code !== 0 || out.stdout !== '42\n') {
+      throw new Error(`wasm session TurboFan warm run failed: ${JSON.stringify(out)}`);
+    }
+    wasmSessionWarmSamples.push(t1 - t0);
+  }
+  bkWasmWarmSess.closeSync();
 
   // 2. bloodkit Wasm stateless one-shot in-process
   const wasm = makeWasmInstance(wasmBytes);
@@ -1184,8 +1226,9 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     bashkitNapiWarm = stats(samples);
   }
 
-  // 7. @everruns/bashkit-wasm (warm in-process)
+  // 7. @everruns/bashkit-wasm (warm in-process: 5-run baseline + apples-to-apples TurboFan pre-warmed)
   let bashkitWasmWarm = null;
+  let bashkitWasmTurboFan = null;
   if (loaded.bashkitWasm) {
     const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work' });
     for (let i = 0; i < 5; i++) bkw.executeSync(req.script);
@@ -1200,6 +1243,24 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
       samples.push(t1 - t0);
     }
     bashkitWasmWarm = stats(samples);
+
+    // Apples-to-apples V8 TurboFan pre-warm (500 warmup ops + 60ms settle + fresh instance)
+    const bkwWarmup = new loaded.bashkitWasm.Bash({ cwd: '/work' });
+    for (let i = 0; i < 500; i++) bkwWarmup.executeSync(req.script);
+    await sleepMs(60);
+    const bkwHot = new loaded.bashkitWasm.Bash({ cwd: '/work' });
+    for (let i = 0; i < 50; i++) bkwHot.executeSync(req.script);
+    const hotSamples = [];
+    for (let i = 0; i < warmRuns; i++) {
+      const t0 = performance.now();
+      const out = bkwHot.executeSync(req.script);
+      const t1 = performance.now();
+      if (out.exitCode !== 0 || out.stdout !== '42\n') {
+        throw new Error(`@everruns/bashkit-wasm TurboFan warm failed: ${JSON.stringify(out)}`);
+      }
+      hotSamples.push(t1 - t0);
+    }
+    bashkitWasmTurboFan = stats(hotSamples);
   }
 
   // 8. System bash -c
@@ -1215,12 +1276,14 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
   return {
     bloodkitNativeNapi,
     bloodkitWasmSession: stats(wasmSessionSamples),
+    bloodkitWasmSessionWarm: stats(wasmSessionWarmSamples),
     bloodkitWasmInProcess: stats(wasmSamples),
     bloodkitNativeSessionNdjson: nativeNdjson,
     bloodkitNativeJsonStdio: stats(nativeJsonSamples),
     justBashInProcess: justBashWarm,
     bashkitNapiInProcess: bashkitNapiWarm,
     bashkitWasmInProcess: bashkitWasmWarm,
+    bashkitWasmInProcessWarm: bashkitWasmTurboFan,
     systemBashCli: stats(bashSamples),
   };
 }
@@ -1367,7 +1430,7 @@ function workspaceToAbsoluteMap(workspace, rootPrefix = '/work') {
   return out;
 }
 
-async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
+async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, footprint) {
   const workspace = buildAgentWorkspace();
   const commands = buildAgentCommands(10); // 100 commands total
   const absWorkspace = workspaceToAbsoluteMap(workspace, '/work');
@@ -1394,9 +1457,9 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
     };
   }
 
-  // 1. bloodkit Wasm Persistent Session (WasmBloodkitSession — apples-to-apples with just-bash & bashkit)
+  // 1a. bloodkit Wasm Persistent Session — Cold Liftoff (fresh module load, zero warmup)
   const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
-  const wasmSessionMemBefore = bkWasmRuntime.e.memory.buffer.byteLength;
+  const wasmSessionMemBefore = getWasmLinearMemoryBytes(bkWasmRuntime);
   const bkWasmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
   const tWasmSess0 = performance.now();
   for (let i = 0; i < commands.length; i++) {
@@ -1407,8 +1470,79 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
     assertAgentOutput('bloodkit-wasm-session', i, out.stdout);
   }
   const wasmSessTotalMs = performance.now() - tWasmSess0;
-  const wasmSessionMemAfter = bkWasmRuntime.e.memory.buffer.byteLength;
+  const wasmSessionMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
   bkWasmSess.closeSync();
+
+  // 1b. bloodkit Wasm Persistent Session — V8 TurboFan Pre-Warmed (3 total warmup passes + 60ms tier-up settle)
+  for (let pass = 0; pass < 2; pass++) {
+    const warmupSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    for (let i = 0; i < commands.length; i++) {
+      const out = warmupSess.execSync(commands[i]);
+      if (out.exit_code !== 0) {
+        throw new Error(`Wasm warmup pass ${pass} failed: ${commands[i]}\n${out.stderr}`);
+      }
+    }
+    warmupSess.closeSync();
+  }
+  await sleepMs(60);
+  const wasmWarmMemBefore = getWasmLinearMemoryBytes(bkWasmRuntime);
+  const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+  const tWasmWarm0 = performance.now();
+  for (let i = 0; i < commands.length; i++) {
+    const out = bkWasmWarmSess.execSync(commands[i]);
+    if (out.exit_code !== 0) {
+      throw new Error(`Wasm TurboFan warm agent command failed: ${commands[i]}\n${out.stderr}`);
+    }
+    assertAgentOutput('bloodkit-wasm-session-warm', i, out.stdout);
+  }
+  const wasmWarmTotalMs = performance.now() - tWasmWarm0;
+  const wasmWarmMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
+  const hasExecBatchSync = typeof bkWasmWarmSess.execBatchSync === 'function';
+  const hasNativeBatchAbi = Boolean(
+    bkWasmRuntime.supportsBatchAbi || bkWasmWarmSess.supportsBatchAbi || footprint.wasmBatchAbi
+  );
+  bkWasmWarmSess.closeSync();
+
+  // 1c. bloodkit Wasm Batch (`execBatchSync`, 1 Wasm boundary crossing when native Batch ABI is exported)
+  let bloodkitWasmBatch = null;
+  if (hasExecBatchSync) {
+    // Warm up the batch codepath itself so V8 TurboFan compiles execBatchSync & batch Wasm export
+    for (let pass = 0; pass < 2; pass++) {
+      const batchWarmup = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const warmOuts = batchWarmup.execBatchSync(commands);
+      batchWarmup.closeSync();
+      if (!Array.isArray(warmOuts) || warmOuts.length !== commands.length) {
+        throw new Error(`bloodkit Wasm batch warmup returned ${warmOuts?.length} results, expected ${commands.length}`);
+      }
+    }
+    await sleepMs(30);
+    const wasmBatchMemBefore = getWasmLinearMemoryBytes(bkWasmRuntime);
+    const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const tBatch0 = performance.now();
+    const batchOuts = batchSess.execBatchSync(commands);
+    const wasmBatchTotalMs = performance.now() - tBatch0;
+    const wasmBatchMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
+    batchSess.closeSync();
+    if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
+      throw new Error(`bloodkit Wasm batch returned ${batchOuts?.length} results, expected ${commands.length}`);
+    }
+    for (let i = 0; i < commands.length; i++) {
+      const out = batchOuts[i];
+      if (out.exit_code !== 0) {
+        throw new Error(`Wasm batch agent command ${i} failed: ${commands[i]}\n${out.stderr}`);
+      }
+      assertAgentOutput('bloodkit-wasm-batch', i, out.stdout);
+    }
+    bloodkitWasmBatch = {
+      commands: commands.length,
+      boundaryCrossings: hasNativeBatchAbi ? 1 : commands.length,
+      nativeBatchAbi: hasNativeBatchAbi,
+      totalMs: Number(wasmBatchTotalMs.toFixed(2)),
+      opsPerSec: Number((commands.length / (wasmBatchTotalMs / 1000)).toFixed(1)),
+      wasmLinearMemoryBeforeBytes: wasmBatchMemBefore,
+      wasmLinearMemoryAfterBytes: wasmBatchMemAfter,
+    };
+  }
 
   // 2. bloodkit Wasm Stateless One-Shot (re-hydrates VFS per call)
   const wasm = makeWasmInstance(wasmBytes);
@@ -1517,32 +1651,53 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
     };
   }
 
-  // 7. @everruns/bashkit-wasm (Rust wasm-bindgen; uses executeSync where sync, async execute where needed)
+  // 7. @everruns/bashkit-wasm (Rust wasm-bindgen: initial Cold Liftoff + apples-to-apples V8 TurboFan pre-warmed)
   let bashkitWasm = null;
+  let bashkitWasmWarm = null;
   if (loaded.bashkitWasm) {
-    const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work', files: absWorkspace });
-    let asyncFallbacks = 0;
-    const t0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      let out;
-      try {
-        out = bkw.executeSync(commands[i]);
-      } catch {
-        asyncFallbacks++;
-        out = await bkw.execute(commands[i]);
+    const runBashkitWasmPass = async (engineTag) => {
+      const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work', files: absWorkspace });
+      let asyncFallbacks = 0;
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        let out;
+        try {
+          out = bkw.executeSync(commands[i]);
+        } catch {
+          asyncFallbacks++;
+          out = await bkw.execute(commands[i]);
+        }
+        if (out.exitCode !== 0) {
+          throw new Error(`@everruns/bashkit-wasm agent command failed: ${commands[i]}\n${out.stderr}`);
+        }
+        assertAgentOutput(engineTag, i, out.stdout);
       }
-      if (out.exitCode !== 0) {
-        throw new Error(`@everruns/bashkit-wasm agent command failed: ${commands[i]}\n${out.stderr}`);
-      }
-      assertAgentOutput('bashkit-wasm', i, out.stdout);
-    }
-    const ms = performance.now() - t0;
+      return { ms: performance.now() - t0, asyncFallbacks };
+    };
+
+    const coldRes = await runBashkitWasmPass('bashkit-wasm');
     bashkitWasm = {
       version: loaded.bashkitWasm.version,
       commands: commands.length,
-      asyncFallbacks,
-      totalMs: Number(ms.toFixed(2)),
-      opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
+      asyncFallbacks: coldRes.asyncFallbacks,
+      totalMs: Number(coldRes.ms.toFixed(2)),
+      opsPerSec: Number((commands.length / (coldRes.ms / 1000)).toFixed(1)),
+    };
+
+    // Apples-to-apples V8 TurboFan warmup (2 more passes = 3 total passes + 60ms settle + fresh instance)
+    for (let pass = 0; pass < 2; pass++) {
+      await runBashkitWasmPass('bashkit-wasm-warmup');
+    }
+    await sleepMs(60);
+    const warmRes = await runBashkitWasmPass('bashkit-wasm-warm');
+    bashkitWasmWarm = {
+      version: loaded.bashkitWasm.version,
+      commands: commands.length,
+      warmupPasses: 3,
+      asyncFallbacks: warmRes.asyncFallbacks,
+      totalMs: Number(warmRes.ms.toFixed(2)),
+      opsPerSec: Number((commands.length / (warmRes.ms / 1000)).toFixed(1)),
+      liftoffToTurboFanSpeedup: Number((coldRes.ms / warmRes.ms).toFixed(2)),
     };
   }
 
@@ -1597,6 +1752,16 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
       wasmLinearMemoryBeforeBytes: wasmSessionMemBefore,
       wasmLinearMemoryAfterBytes: wasmSessionMemAfter,
     },
+    bloodkitWasmSessionWarm: {
+      commands: commands.length,
+      warmupPasses: 3,
+      totalMs: Number(wasmWarmTotalMs.toFixed(2)),
+      opsPerSec: Number((commands.length / (wasmWarmTotalMs / 1000)).toFixed(1)),
+      liftoffToTurboFanSpeedup: Number((wasmSessTotalMs / wasmWarmTotalMs).toFixed(2)),
+      wasmLinearMemoryBeforeBytes: wasmWarmMemBefore,
+      wasmLinearMemoryAfterBytes: wasmWarmMemAfter,
+    },
+    bloodkitWasmBatch,
     bloodkitWasmStateless: {
       commands: commands.length,
       totalMs: Number(wasmTotalMs.toFixed(2)),
@@ -1612,6 +1777,7 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
     justBash,
     bashkitNapi,
     bashkitWasm,
+    bashkitWasmWarm,
     systemBash: {
       commands: commands.length,
       totalMs: Number(bashTotalMs.toFixed(2)),
@@ -1799,9 +1965,10 @@ function summarizeLargeVfsRun(seedMs, totalMs, commands, sampleMsByCmd, extra = 
   };
 }
 
-async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
+async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
   const spec = buildLargeVfsWorkspace();
   const commands = buildLargeVfsCommands(5); // 50 commands total
+  const commandStrings = commands.map((c) => c.cmd);
   const absWorkspace = workspaceToAbsoluteMap(spec.workspace, '/work');
   const fileArray = filesMapToArray(new Map(Object.entries(spec.workspace)));
 
@@ -1850,7 +2017,7 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
     bloodkitNativeSessionNdjson = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd);
   }
 
-  // 3. bloodkit Wasm Persistent Session
+  // 3a. bloodkit Wasm Persistent Session — Cold Liftoff (fresh module load)
   const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
   const tWasmSeed0 = performance.now();
   const bkWasmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
@@ -1867,11 +2034,97 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
     assertLargeVfsOutput('bloodkit-wasm-session', i, out.stdout, spec.targetLineCount);
   }
   const wasmTotalMs = performance.now() - tWasm0;
-  const wasmLinearAfterBytes = bkWasmRuntime.e.memory.buffer.byteLength;
+  const wasmLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
+  const hasLargeVfsBatch = typeof bkWasmSess.execBatchSync === 'function';
+  const hasNativeBatchAbi = Boolean(
+    bkWasmRuntime.supportsBatchAbi || bkWasmSess.supportsBatchAbi || footprint.wasmBatchAbi
+  );
   bkWasmSess.closeSync();
   const bloodkitWasmSession = summarizeLargeVfsRun(wasmSeedMs, wasmTotalMs, commands, wasmPerCmd, {
     wasmLinearMemoryAfterBytes: wasmLinearAfterBytes,
   });
+
+  // 3b. bloodkit Wasm Persistent Session — V8 TurboFan Pre-Warmed (3 total warmup passes + 60ms settle)
+  for (let pass = 0; pass < 2; pass++) {
+    const warmupSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    for (let i = 0; i < commands.length; i++) {
+      const out = warmupSess.execSync(commands[i].cmd);
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit Wasm largeVfs warmup pass ${pass} failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+    }
+    warmupSess.closeSync();
+  }
+  await sleepMs(60);
+  const tWasmWarmSeed0 = performance.now();
+  const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+  const wasmWarmSeedMs = performance.now() - tWasmWarmSeed0;
+  const wasmWarmPerCmd = [];
+  const tWasmWarm0 = performance.now();
+  for (let i = 0; i < commands.length; i++) {
+    const c0 = performance.now();
+    const out = bkWasmWarmSess.execSync(commands[i].cmd);
+    wasmWarmPerCmd.push(performance.now() - c0);
+    if (out.exit_code !== 0) {
+      throw new Error(`bloodkit Wasm TurboFan largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+    }
+    assertLargeVfsOutput('bloodkit-wasm-session-warm', i, out.stdout, spec.targetLineCount);
+  }
+  const wasmWarmTotalMs = performance.now() - tWasmWarm0;
+  const wasmWarmLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
+  bkWasmWarmSess.closeSync();
+  const bloodkitWasmSessionWarm = summarizeLargeVfsRun(
+    wasmWarmSeedMs,
+    wasmWarmTotalMs,
+    commands,
+    wasmWarmPerCmd,
+    {
+      warmupPasses: 3,
+      liftoffToTurboFanSpeedup: Number((wasmTotalMs / wasmWarmTotalMs).toFixed(2)),
+      wasmLinearMemoryAfterBytes: wasmWarmLinearAfterBytes,
+    }
+  );
+
+  // 3c. bloodkit Wasm Batch (`execBatchSync`, 1 Wasm boundary crossing for all 50 commands)
+  let bloodkitWasmBatch = null;
+  if (hasLargeVfsBatch) {
+    for (let pass = 0; pass < 2; pass++) {
+      const batchWarmup = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const warmOuts = batchWarmup.execBatchSync(commandStrings);
+      batchWarmup.closeSync();
+      if (!Array.isArray(warmOuts) || warmOuts.length !== commands.length) {
+        throw new Error(`bloodkit Wasm largeVfs batch warmup returned ${warmOuts?.length} results`);
+      }
+    }
+    await sleepMs(30);
+    const tBatchSeed0 = performance.now();
+    const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const batchSeedMs = performance.now() - tBatchSeed0;
+    const tBatch0 = performance.now();
+    const batchOuts = batchSess.execBatchSync(commandStrings);
+    const batchTotalMs = performance.now() - tBatch0;
+    const batchLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
+    batchSess.closeSync();
+    if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
+      throw new Error(`bloodkit Wasm largeVfs batch returned ${batchOuts?.length} results, expected ${commands.length}`);
+    }
+    for (let i = 0; i < commands.length; i++) {
+      const out = batchOuts[i];
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit Wasm largeVfs batch cmd ${i} failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bloodkit-wasm-batch', i, out.stdout, spec.targetLineCount);
+    }
+    bloodkitWasmBatch = {
+      commands: commands.length,
+      boundaryCrossings: hasNativeBatchAbi ? 1 : commands.length,
+      nativeBatchAbi: hasNativeBatchAbi,
+      seedMs: Number(batchSeedMs.toFixed(2)),
+      totalMs: Number(batchTotalMs.toFixed(2)),
+      opsPerSec: Number((commands.length / (batchTotalMs / 1000)).toFixed(1)),
+      wasmLinearMemoryAfterBytes: batchLinearAfterBytes,
+    };
+  }
 
   // 4. @everruns/bashkit (Native Rust NAPI-RS)
   let bashkitNapi = null;
@@ -1896,34 +2149,53 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
     });
   }
 
-  // 5. @everruns/bashkit-wasm (Rust Wasm)
+  // 5. @everruns/bashkit-wasm (Rust Wasm: initial + apples-to-apples V8 TurboFan pre-warmed)
   let bashkitWasm = null;
+  let bashkitWasmWarm = null;
   if (loaded.bashkitWasm) {
-    const tSeed0 = performance.now();
-    const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work', files: absWorkspace });
-    const seedMs = performance.now() - tSeed0;
-    let asyncFallbacks = 0;
-    const perCmd = [];
-    const t0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      const c0 = performance.now();
-      let out;
-      try {
-        out = bkw.executeSync(commands[i].cmd);
-      } catch {
-        asyncFallbacks++;
-        out = await bkw.execute(commands[i].cmd);
+    const runBashkitWasmLargeVfsPass = async (engineTag) => {
+      const tSeed0 = performance.now();
+      const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work', files: absWorkspace });
+      const seedMs = performance.now() - tSeed0;
+      let asyncFallbacks = 0;
+      const perCmd = [];
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const c0 = performance.now();
+        let out;
+        try {
+          out = bkw.executeSync(commands[i].cmd);
+        } catch {
+          asyncFallbacks++;
+          out = await bkw.execute(commands[i].cmd);
+        }
+        perCmd.push(performance.now() - c0);
+        if (out.exitCode !== 0) {
+          throw new Error(`@everruns/bashkit-wasm largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+        }
+        assertLargeVfsOutput(engineTag, i, out.stdout, spec.targetLineCount);
       }
-      perCmd.push(performance.now() - c0);
-      if (out.exitCode !== 0) {
-        throw new Error(`@everruns/bashkit-wasm largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
-      }
-      assertLargeVfsOutput('bashkit-wasm', i, out.stdout, spec.targetLineCount);
-    }
-    const totalMs = performance.now() - t0;
-    bashkitWasm = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd, {
+      const totalMs = performance.now() - t0;
+      return { seedMs, totalMs, perCmd, asyncFallbacks };
+    };
+
+    const coldRes = await runBashkitWasmLargeVfsPass('bashkit-wasm');
+    bashkitWasm = summarizeLargeVfsRun(coldRes.seedMs, coldRes.totalMs, commands, coldRes.perCmd, {
       version: loaded.bashkitWasm.version,
-      asyncFallbacks,
+      asyncFallbacks: coldRes.asyncFallbacks,
+    });
+
+    // Apples-to-apples V8 TurboFan warmup (2 more passes = 3 total passes + 60ms settle + fresh instance)
+    for (let pass = 0; pass < 2; pass++) {
+      await runBashkitWasmLargeVfsPass('bashkit-wasm-warmup');
+    }
+    await sleepMs(60);
+    const warmRes = await runBashkitWasmLargeVfsPass('bashkit-wasm-warm');
+    bashkitWasmWarm = summarizeLargeVfsRun(warmRes.seedMs, warmRes.totalMs, commands, warmRes.perCmd, {
+      version: loaded.bashkitWasm.version,
+      warmupPasses: 3,
+      asyncFallbacks: warmRes.asyncFallbacks,
+      liftoffToTurboFanSpeedup: Number((coldRes.totalMs / warmRes.totalMs).toFixed(2)),
     });
   }
 
@@ -1959,8 +2231,11 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
     bloodkitNativeNapi,
     bloodkitNativeSessionNdjson,
     bloodkitWasmSession,
+    bloodkitWasmSessionWarm,
+    bloodkitWasmBatch,
     bashkitNapi,
     bashkitWasm,
+    bashkitWasmWarm,
     justBash,
   };
 }
@@ -2182,11 +2457,71 @@ function measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop) {
   };
 }
 
+function computeWasmToNativeRatios(warmLatency, agentLoop, largeVfs) {
+  const safeRatio = (wasmVal, nativeVal) => {
+    if (!wasmVal || !nativeVal || nativeVal <= 0) return null;
+    return Number((wasmVal / nativeVal).toFixed(2));
+  };
+  return {
+    warmSingleCmd: {
+      coldLiftoffVsNativeNapi: safeRatio(
+        warmLatency.bloodkitWasmSession?.medianMs,
+        warmLatency.bloodkitNativeNapi?.medianMs
+      ),
+      warmTurboFanVsNativeNapi: safeRatio(
+        warmLatency.bloodkitWasmSessionWarm?.medianMs,
+        warmLatency.bloodkitNativeNapi?.medianMs
+      ),
+      liftoffToTurboFanSpeedup: safeRatio(
+        warmLatency.bloodkitWasmSession?.medianMs,
+        warmLatency.bloodkitWasmSessionWarm?.medianMs
+      ),
+    },
+    agentLoop100: {
+      coldLiftoffVsNativeNapi: safeRatio(
+        agentLoop.bloodkitWasmSession?.totalMs,
+        agentLoop.bloodkitNativeNapi?.totalMs
+      ),
+      warmTurboFanVsNativeNapi: safeRatio(
+        agentLoop.bloodkitWasmSessionWarm?.totalMs,
+        agentLoop.bloodkitNativeNapi?.totalMs
+      ),
+      batchVsNativeNapi: safeRatio(
+        agentLoop.bloodkitWasmBatch?.totalMs,
+        agentLoop.bloodkitNativeNapi?.totalMs
+      ),
+      liftoffToTurboFanSpeedup: agentLoop.bloodkitWasmSessionWarm?.liftoffToTurboFanSpeedup ?? null,
+    },
+    largeVfs500: {
+      coldLiftoffVsNativeNapi: safeRatio(
+        largeVfs.bloodkitWasmSession?.totalMs,
+        largeVfs.bloodkitNativeNapi?.totalMs
+      ),
+      warmTurboFanVsNativeNapi: safeRatio(
+        largeVfs.bloodkitWasmSessionWarm?.totalMs,
+        largeVfs.bloodkitNativeNapi?.totalMs
+      ),
+      batchVsNativeNapi: safeRatio(
+        largeVfs.bloodkitWasmBatch?.totalMs,
+        largeVfs.bloodkitNativeNapi?.totalMs
+      ),
+      liftoffToTurboFanSpeedup: largeVfs.bloodkitWasmSessionWarm?.liftoffToTurboFanSpeedup ?? null,
+    },
+  };
+}
+
 function renderMarkdown(results) {
-  const { system, config, footprint, coldStart, warmLatency, agentLoop, largeVfs, memory } = results;
-  const wasmSessionLabel = config.wasmBinaryAbiDetected
-    ? '**bloodkit Wasm** (Session Binary ABI, 0 imports)'
-    : '**bloodkit Wasm** (`WasmBloodkitSession` JSON, 0 imports)';
+  const { system, config, footprint, coldStart, warmLatency, agentLoop, largeVfs, memory, wasmtimeAot, wasmToNativeRatios } = results;
+  const wasmAbiTags = [
+    config.wasmBinaryAbiDetected ? 'Binary' : 'JSON',
+    config.wasmU32AbiDetected ? 'u32' : null,
+    config.wasmBatchAbiDetected ? 'Batch' : null,
+  ].filter(Boolean).join('+');
+  const wasmSessionLabel = `**bloodkit Wasm** (Cold Liftoff, ${wasmAbiTags}, 0 imports)`;
+  const wasmSessionWarmLabel = `**bloodkit Wasm** (Warm V8 TurboFan, ${wasmAbiTags}, 0 imports)`;
+  const wasmBatchLabel = agentLoop.bloodkitWasmBatch?.nativeBatchAbi
+    ? `**bloodkit Wasm** (Warm TurboFan Batch ABI, 1 call, 0 imports)`
+    : `**bloodkit Wasm** (Warm TurboFan \`execBatchSync\` fallback, 0 imports)`;
 
   const lines = [];
   lines.push('### bloodkit Head-to-Head Benchmark Results');
@@ -2194,8 +2529,9 @@ function renderMarkdown(results) {
   const verTags = [
     `bloodkit v${system.bloodkitVersion}`,
     `profile: ${config.buildProfile}`,
-    config.wasmBinaryAbiDetected ? 'Wasm Binary ABI: active' : 'Wasm Binary ABI: fallback JSON',
+    `Wasm ABIs: ${wasmAbiTags}`,
     config.nativeNapiDetected ? 'Native N-API: active' : null,
+    wasmtimeAot ? `Wasmtime AOT: ${wasmtimeAot.wasmtimeVersion.split(' ')[1] || 'active'}` : null,
     system.competitors.justBash ? `just-bash@${system.competitors.justBash.version}` : null,
     system.competitors.bashkitNapi ? `@everruns/bashkit@${system.competitors.bashkitNapi.version}` : null,
     system.competitors.bashkitWasm ? `@everruns/bashkit-wasm@${system.competitors.bashkitWasm.version}` : null,
@@ -2215,8 +2551,9 @@ function renderMarkdown(results) {
   for (const [name, info] of Object.entries(footprint.artifacts)) {
     let imp = '—';
     if (name.endsWith('.wasm')) {
-      const abiTag = footprint.wasmBinaryAbi ? ', Binary ABI' : '';
-      imp = `**${footprint.wasmImports}** (${footprint.wasmExports} exports${abiTag})`;
+      imp = `**${footprint.wasmImports}** (${footprint.wasmExports} exports, ${wasmAbiTags})`;
+    } else if (name.endsWith('.cwasm')) {
+      imp = 'Wasmtime AOT (Cranelift -O opt-level=2)';
     } else if (name.endsWith('.node')) {
       imp = 'Native N-API addon';
     }
@@ -2261,8 +2598,13 @@ function renderMarkdown(results) {
       `| **bloodkit Native** (\`--session-ndjson\`) | ${fmtMs(coldStart.bloodkitNativeJsonStdio.medianMs)} | ${fmtMs(coldStart.bloodkitNativeJsonStdio.medianMs)} | **${fmtMs(warmLatency.bloodkitNativeSessionNdjson.medianMs)}** | **${fmtMs(warmLatency.bloodkitNativeSessionNdjson.p95Ms)}** |`
     );
   }
+  if (warmLatency.bloodkitWasmSessionWarm) {
+    lines.push(
+      `| ${wasmSessionWarmLabel} | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSessionWarm.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSessionWarm.p95Ms)}** |`
+    );
+  }
   lines.push(
-    `| ${wasmSessionLabel} | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.p95Ms)}** |`
+    `| ${wasmSessionLabel} | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | ${fmtMs(warmLatency.bloodkitWasmSession.medianMs)} | ${fmtMs(warmLatency.bloodkitWasmSession.p95Ms)} |`
   );
   lines.push(
     `| **bloodkit Wasm** (stateless \`run_json\`) | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | ${fmtMs(warmLatency.bloodkitWasmInProcess.medianMs)} | ${fmtMs(warmLatency.bloodkitWasmInProcess.p95Ms)} |`
@@ -2275,9 +2617,14 @@ function renderMarkdown(results) {
       `| \`@everruns/bashkit\` (Native Rust NAPI-RS) | ${fmtMs(coldStart.bashkitNapiFreshInstance.medianMs)} | ${fmtMs(coldStart.bashkitNapiColdImportAndRun.medianMs)} | ${fmtMs(warmLatency.bashkitNapiInProcess.medianMs)} | ${fmtMs(warmLatency.bashkitNapiInProcess.p95Ms)} |`
     );
   }
+  if (coldStart.bashkitWasmFreshInstance && warmLatency.bashkitWasmInProcessWarm) {
+    lines.push(
+      `| \`@everruns/bashkit-wasm\` (Warm V8 TurboFan) | ${fmtMs(coldStart.bashkitWasmFreshInstance.medianMs)} | ${fmtMs(coldStart.bashkitWasmColdInitAndRun.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcessWarm.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcessWarm.p95Ms)} |`
+    );
+  }
   if (coldStart.bashkitWasmFreshInstance && warmLatency.bashkitWasmInProcess) {
     lines.push(
-      `| \`@everruns/bashkit-wasm\` (Rust Wasm) | ${fmtMs(coldStart.bashkitWasmFreshInstance.medianMs)} | ${fmtMs(coldStart.bashkitWasmColdInitAndRun.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcess.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcess.p95Ms)} |`
+      `| \`@everruns/bashkit-wasm\` (Cold Liftoff) | ${fmtMs(coldStart.bashkitWasmFreshInstance.medianMs)} | ${fmtMs(coldStart.bashkitWasmColdInitAndRun.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcess.medianMs)} | ${fmtMs(warmLatency.bashkitWasmInProcess.p95Ms)} |`
     );
   }
   if (coldStart.justBashFreshInstance && warmLatency.justBashInProcess) {
@@ -2297,66 +2644,97 @@ function renderMarkdown(results) {
 
   lines.push('#### 3. 100-Command AI Agent Edit Loop (`find`, `grep`, `sed -i`, `awk`, `jq`, `sort|uniq`, `diff -u`)');
   lines.push('');
-  lines.push('| Engine | Total (100 cmds) | Throughput | Speedup vs System `bash` |');
-  lines.push('|---|---:|---:|---:|');
+  lines.push('| Engine | Total (100 cmds) | Throughput | Speedup vs System `bash` | Wasm / Native Ratio |');
+  lines.push('|---|---:|---:|---:|---:|');
   const bashMs = agentLoop.systemBash.totalMs;
+  const nativeNapiLoopMs = agentLoop.bloodkitNativeNapi?.totalMs ?? null;
   const ratio = (ms) => `${(bashMs / ms).toFixed(2)}×`;
+  const vsNative = (ms) => (nativeNapiLoopMs ? `${(ms / nativeNapiLoopMs).toFixed(2)}×` : '—');
   if (agentLoop.bloodkitNativeNapi) {
     lines.push(
-      `| **bloodkit Native** (In-Process N-API) | **${fmtMs(agentLoop.bloodkitNativeNapi.totalMs)}** | **${agentLoop.bloodkitNativeNapi.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeNapi.totalMs)}** |`
+      `| **bloodkit Native** (In-Process N-API) | **${fmtMs(agentLoop.bloodkitNativeNapi.totalMs)}** | **${agentLoop.bloodkitNativeNapi.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeNapi.totalMs)}** | **1.00×** |`
+    );
+  }
+  if (agentLoop.bloodkitWasmBatch) {
+    lines.push(
+      `| ${wasmBatchLabel} | **${fmtMs(agentLoop.bloodkitWasmBatch.totalMs)}** | **${agentLoop.bloodkitWasmBatch.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitWasmBatch.totalMs)}** | **${vsNative(agentLoop.bloodkitWasmBatch.totalMs)}** |`
+    );
+  }
+  if (agentLoop.bloodkitWasmSessionWarm) {
+    lines.push(
+      `| ${wasmSessionWarmLabel} | **${fmtMs(agentLoop.bloodkitWasmSessionWarm.totalMs)}** | **${agentLoop.bloodkitWasmSessionWarm.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitWasmSessionWarm.totalMs)}** | **${vsNative(agentLoop.bloodkitWasmSessionWarm.totalMs)}** |`
     );
   }
   if (agentLoop.bloodkitNativeSessionNdjson) {
     lines.push(
-      `| **bloodkit Native** (\`--session-ndjson\`) | **${fmtMs(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** | **${agentLoop.bloodkitNativeSessionNdjson.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** |`
+      `| **bloodkit Native** (\`--session-ndjson\`) | **${fmtMs(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** | **${agentLoop.bloodkitNativeSessionNdjson.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** | ${vsNative(agentLoop.bloodkitNativeSessionNdjson.totalMs)} |`
     );
   }
   lines.push(
-    `| ${wasmSessionLabel} | **${fmtMs(agentLoop.bloodkitWasmSession.totalMs)}** | **${agentLoop.bloodkitWasmSession.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitWasmSession.totalMs)}** |`
+    `| ${wasmSessionLabel} | ${fmtMs(agentLoop.bloodkitWasmSession.totalMs)} | ${agentLoop.bloodkitWasmSession.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitWasmSession.totalMs)} | ${vsNative(agentLoop.bloodkitWasmSession.totalMs)} |`
   );
   lines.push(
-    `| **bloodkit Wasm** (stateless \`run_json\`) | ${fmtMs(agentLoop.bloodkitWasmStateless.totalMs)} | ${agentLoop.bloodkitWasmStateless.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitWasmStateless.totalMs)} |`
+    `| **bloodkit Wasm** (stateless \`run_json\`) | ${fmtMs(agentLoop.bloodkitWasmStateless.totalMs)} | ${agentLoop.bloodkitWasmStateless.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitWasmStateless.totalMs)} | ${vsNative(agentLoop.bloodkitWasmStateless.totalMs)} |`
   );
   if (agentLoop.bashkitNapi) {
     lines.push(
-      `| \`@everruns/bashkit\` (Native Rust NAPI-RS) | ${fmtMs(agentLoop.bashkitNapi.totalMs)} | ${agentLoop.bashkitNapi.opsPerSec} ops/s | ${ratio(agentLoop.bashkitNapi.totalMs)} |`
+      `| \`@everruns/bashkit\` (Native Rust NAPI-RS) | ${fmtMs(agentLoop.bashkitNapi.totalMs)} | ${agentLoop.bashkitNapi.opsPerSec} ops/s | ${ratio(agentLoop.bashkitNapi.totalMs)} | — |`
+    );
+  }
+  if (agentLoop.bashkitWasmWarm) {
+    lines.push(
+      `| \`@everruns/bashkit-wasm\` (Warm V8 TurboFan) | ${fmtMs(agentLoop.bashkitWasmWarm.totalMs)} | ${agentLoop.bashkitWasmWarm.opsPerSec} ops/s | ${ratio(agentLoop.bashkitWasmWarm.totalMs)} | — |`
     );
   }
   if (agentLoop.bashkitWasm) {
     lines.push(
-      `| \`@everruns/bashkit-wasm\` (Rust Wasm) | ${fmtMs(agentLoop.bashkitWasm.totalMs)} | ${agentLoop.bashkitWasm.opsPerSec} ops/s | ${ratio(agentLoop.bashkitWasm.totalMs)} |`
+      `| \`@everruns/bashkit-wasm\` (Cold Liftoff) | ${fmtMs(agentLoop.bashkitWasm.totalMs)} | ${agentLoop.bashkitWasm.opsPerSec} ops/s | ${ratio(agentLoop.bashkitWasm.totalMs)} | — |`
     );
   }
   if (agentLoop.justBash) {
     lines.push(
-      `| \`just-bash\` (TypeScript / Node) | ${fmtMs(agentLoop.justBash.totalMs)} | ${agentLoop.justBash.opsPerSec} ops/s | ${ratio(agentLoop.justBash.totalMs)} |`
+      `| \`just-bash\` (TypeScript / Node) | ${fmtMs(agentLoop.justBash.totalMs)} | ${agentLoop.justBash.opsPerSec} ops/s | ${ratio(agentLoop.justBash.totalMs)} | — |`
     );
   }
   lines.push(
-    `| **bloodkit Native** (\`--json-stdio\`, process/cmd) | ${fmtMs(agentLoop.bloodkitNativeJsonStdio.totalMs)} | ${agentLoop.bloodkitNativeJsonStdio.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitNativeJsonStdio.totalMs)} |`
+    `| **bloodkit Native** (\`--json-stdio\`, process/cmd) | ${fmtMs(agentLoop.bloodkitNativeJsonStdio.totalMs)} | ${agentLoop.bloodkitNativeJsonStdio.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitNativeJsonStdio.totalMs)} | — |`
   );
   lines.push(
-    `| System \`GNU bash\` (disk temp workspace) | ${fmtMs(agentLoop.systemBash.totalMs)} | ${agentLoop.systemBash.opsPerSec} ops/s | 1.00× |`
+    `| System \`GNU bash\` (disk temp workspace) | ${fmtMs(agentLoop.systemBash.totalMs)} | ${agentLoop.systemBash.opsPerSec} ops/s | 1.00× | — |`
   );
   lines.push('');
 
   lines.push(`#### 4. Large-VFS Scaling (${largeVfs.fileCount} files, ${largeVfs.totalHuman} virtual repo, ${largeVfs.commandsCount} cmds)`);
   lines.push('');
-  lines.push('| Engine | Read-Only `echo` Median | Read-Only Mix Median | Single-File `sed -i` Median | Total (50 cmds) | Throughput |');
-  lines.push('|---|---:|---:|---:|---:|---:|');
-  const pushLargeVfsRow = (label, r, bold = false) => {
+  lines.push('| Engine | Read-Only `echo` Median | Read-Only Mix Median | Single-File `sed -i` Median | Total (50 cmds) | Throughput | Wasm / Native |');
+  lines.push('|---|---:|---:|---:|---:|---:|---:|');
+  const nativeNapiLargeMs = largeVfs.bloodkitNativeNapi?.totalMs ?? null;
+  const vsNativeLarge = (ms) => (nativeNapiLargeMs ? `${(ms / nativeNapiLargeMs).toFixed(2)}×` : '—');
+  const pushLargeVfsRow = (label, r, bold = false, showRatio = false) => {
     if (!r) return;
     const b = (s) => (bold ? `**${s}**` : s);
+    const echoStr = r.echoOnlyMedianUs != null ? b(fmtUs(r.echoOnlyMedianUs)) : '— (batch)';
+    const roStr = r.readOnlyMedianUs != null ? b(fmtUs(r.readOnlyMedianUs)) : '— (batch)';
+    const editStr = r.singleFileEditMedianUs != null ? b(fmtUs(r.singleFileEditMedianUs)) : '— (batch)';
+    const ratioStr = showRatio ? b(vsNativeLarge(r.totalMs)) : '—';
     lines.push(
-      `| ${label} | ${b(fmtUs(r.echoOnlyMedianUs))} | ${b(fmtUs(r.readOnlyMedianUs))} | ${b(fmtUs(r.singleFileEditMedianUs))} | ${b(fmtMs(r.totalMs))} | ${b(`${r.opsPerSec} ops/s`)} |`
+      `| ${label} | ${echoStr} | ${roStr} | ${editStr} | ${b(fmtMs(r.totalMs))} | ${b(`${r.opsPerSec} ops/s`)} | ${ratioStr} |`
     );
   };
-  pushLargeVfsRow('**bloodkit Native** (In-Process N-API)', largeVfs.bloodkitNativeNapi, true);
-  pushLargeVfsRow('**bloodkit Native** (`--session-ndjson`)', largeVfs.bloodkitNativeSessionNdjson, true);
-  pushLargeVfsRow(wasmSessionLabel, largeVfs.bloodkitWasmSession, true);
-  pushLargeVfsRow('`@everruns/bashkit` (Native Rust NAPI-RS)', largeVfs.bashkitNapi, false);
-  pushLargeVfsRow('`@everruns/bashkit-wasm` (Rust Wasm)', largeVfs.bashkitWasm, false);
-  pushLargeVfsRow('`just-bash` (TypeScript / Node)', largeVfs.justBash, false);
+  pushLargeVfsRow('**bloodkit Native** (In-Process N-API)', largeVfs.bloodkitNativeNapi, true, true);
+  pushLargeVfsRow('**bloodkit Native** (`--session-ndjson`)', largeVfs.bloodkitNativeSessionNdjson, true, true);
+  if (largeVfs.bloodkitWasmBatch) {
+    const lvBatchLabel = largeVfs.bloodkitWasmBatch.nativeBatchAbi
+      ? '**bloodkit Wasm** (Warm TurboFan Batch ABI, 1 call)'
+      : '**bloodkit Wasm** (Warm TurboFan `execBatchSync` fallback)';
+    pushLargeVfsRow(lvBatchLabel, largeVfs.bloodkitWasmBatch, true, true);
+  }
+  pushLargeVfsRow(wasmSessionWarmLabel, largeVfs.bloodkitWasmSessionWarm, true, true);
+  pushLargeVfsRow(wasmSessionLabel, largeVfs.bloodkitWasmSession, false, true);
+  pushLargeVfsRow('`@everruns/bashkit` (Native Rust NAPI-RS)', largeVfs.bashkitNapi, false, false);
+  pushLargeVfsRow('`@everruns/bashkit-wasm` (Warm V8 TurboFan)', largeVfs.bashkitWasmWarm, false, false);
+  pushLargeVfsRow('`@everruns/bashkit-wasm` (Cold Liftoff)', largeVfs.bashkitWasm, false, false);
+  pushLargeVfsRow('`just-bash` (TypeScript / Node)', largeVfs.justBash, false, false);
   lines.push('');
 
   lines.push('#### 5. Peak Memory Footprint');
@@ -2397,6 +2775,50 @@ function renderMarkdown(results) {
     lines.push(`| \`just-bash\` inside Node.js (fresh isolate) | Peak RSS | ${memory.justBashNodePeakRss.mib} MiB |`);
   }
   lines.push('');
+
+  if (wasmToNativeRatios) {
+    const fmtR = (r) => (r != null ? `${r.toFixed(2)}×` : '—');
+    const fmtRB = (r) => (r != null ? `**${r.toFixed(2)}×**` : '—');
+    lines.push('#### 6. Wasm / Native Ratio & Liftoff → TurboFan Tier-Up Summary');
+    lines.push('');
+    lines.push('| Workload | Cold Liftoff Wasm / Native | Warm TurboFan Wasm / Native | Batch Wasm / Native | Liftoff → TurboFan Speedup |');
+    lines.push('|---|---:|---:|---:|---:|');
+    lines.push(
+      `| Warm Single-Cmd Latency | ${fmtR(wasmToNativeRatios.warmSingleCmd.coldLiftoffVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.warmSingleCmd.warmTurboFanVsNativeNapi)} | — | ${fmtRB(wasmToNativeRatios.warmSingleCmd.liftoffToTurboFanSpeedup)} |`
+    );
+    lines.push(
+      `| 100-Cmd AI Agent Edit Loop | ${fmtR(wasmToNativeRatios.agentLoop100.coldLiftoffVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.agentLoop100.warmTurboFanVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.agentLoop100.batchVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.agentLoop100.liftoffToTurboFanSpeedup)} |`
+    );
+    lines.push(
+      `| 500-File Large-VFS (50 cmds) | ${fmtR(wasmToNativeRatios.largeVfs500.coldLiftoffVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.largeVfs500.warmTurboFanVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.largeVfs500.batchVsNativeNapi)} | ${fmtRB(wasmToNativeRatios.largeVfs500.liftoffToTurboFanSpeedup)} |`
+    );
+    lines.push('');
+  }
+
+  if (wasmtimeAot) {
+    lines.push(`#### 7. Wasmtime AOT (\`.cwasm\`) — ${wasmtimeAot.wasmtimeVersion}`);
+    lines.push('');
+    lines.push('| Metric | Value |');
+    lines.push('|---|---:|');
+    lines.push(
+      `| \`.cwasm\` AOT Artifact (\`-O ${wasmtimeAot.optLevel}\`) | **${wasmtimeAot.cwasmArtifact.rawHuman}** raw / ${wasmtimeAot.cwasmArtifact.gzipHuman} gzip / ${wasmtimeAot.cwasmArtifact.brotliHuman} br (${wasmtimeAot.cwasmArtifact.expansionRatio}× of \`.wasm\`) |`
+    );
+    lines.push(
+      `| \`wasmtime compile -O ${wasmtimeAot.optLevel}\` Median | **${fmtMs(wasmtimeAot.compileMs.medianMs)}** (${wasmtimeAot.compileMs.runs} runs) |`
+    );
+    lines.push(
+      `| Cold AOT CLI Invoke (\`--allow-precompiled --invoke ${wasmtimeAot.invokeExport}\`) | **${fmtMs(wasmtimeAot.aotColdInvokeMs.medianMs)}** median / ${fmtMs(wasmtimeAot.aotColdInvokeMs.p95Ms)} p95 |`
+    );
+    lines.push(
+      `| Uncached Cold JIT CLI Invoke (\`-C cache=n --invoke ${wasmtimeAot.invokeExport}\`) | ${fmtMs(wasmtimeAot.jitColdInvokeMs.medianMs)} median (**${wasmtimeAot.aotVsJitColdSpeedup}×** faster with AOT) |`
+    );
+    if (wasmtimeAot.aotPeakRss) {
+      lines.push(`| Wasmtime AOT Cold Invoke Peak RSS | **${wasmtimeAot.aotPeakRss.mib} MiB** |`);
+    }
+    lines.push('');
+    lines.push(`_${wasmtimeAot.note}_`);
+    lines.push('');
+  }
   return lines.join('\n');
 }
 
@@ -2435,12 +2857,19 @@ async function main() {
   const footprint = measureBinaryFootprint(sys);
   const coldStart = await measureColdStart(wasmBytes, sys, loaded, nativeNapi, opts.coldRuns);
   const warmLatency = await measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, opts.warmRuns, hasNdjson);
-  const agentLoop = await measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson);
-  const largeVfs = await measureLargeVfs(loaded, nativeNapi, hasNdjson);
+  const agentLoop = await measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, footprint);
+  const largeVfs = await measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint);
   const memory = measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop);
+  const wasmtimeAot = runWasmtimeAotProbe({
+    wasmPath,
+    cwasmPath,
+    compileRuns: 3,
+    invokeRuns: Math.min(10, opts.coldRuns),
+  });
+  const wasmToNativeRatios = computeWasmToNativeRatios(warmLatency, agentLoop, largeVfs);
 
   const results = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     system: sys,
     config: {
       coldRuns: opts.coldRuns,
@@ -2450,6 +2879,10 @@ async function main() {
       nativeNapiDetected: Boolean(nativeNapi),
       nativeNapiSource: nativeNapi ? nativeNapi.source : null,
       wasmBinaryAbiDetected: footprint.wasmBinaryAbi,
+      wasmU32AbiDetected: footprint.wasmU32Abi,
+      wasmBatchAbiDetected: footprint.wasmBatchAbi,
+      wasmPrewarmMemDetected: footprint.wasmPrewarmMem,
+      wasmtimeAotDetected: Boolean(wasmtimeAot),
     },
     footprint,
     coldStart,
@@ -2457,6 +2890,8 @@ async function main() {
     agentLoop,
     largeVfs,
     memory,
+    wasmToNativeRatios,
+    wasmtimeAot,
   };
 
   if (!opts.noWrite) {

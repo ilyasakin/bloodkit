@@ -9,6 +9,7 @@ USE_PGO=0
 EMIT_C=0
 BUILD_NATIVE=1
 BUILD_WASM=1
+BUILD_AOT=0
 UPDATE_WEB=""
 
 usage() {
@@ -17,11 +18,12 @@ Usage: ./scripts/build.sh [options]
 
 Options:
   --dev           Fast development build (default, backwards-compatible)
-  --release       Size-optimized release build (--release --opt z --lto full; updates web/bloodkit.wasm)
-  --speed         Speed-optimized build (--release --opt 3 --lto full; preserves web/bloodkit.wasm unless --update-web)
+  --release       Size-optimized release build (--release --opt z --lto full; runs wasm-opt -Oz if on PATH; updates web/bloodkit.wasm)
+  --speed         Speed-optimized build (--release --opt 3 --lto full; runs wasm-opt -O4 if on PATH; preserves web/bloodkit.wasm unless --update-web)
   --pgo           Profile-Guided Optimization for native & C ABI targets (implies --speed unless --release is set)
   --emit-c        Also build C ABI shared library (dist/libbloodkit.{dylib,so}) + dist/bloodkit.h
                   and N-API addon (dist/bloodkit_napi.node) if sdk/native/build.sh exists
+  --aot           Also AOT-compile dist/bloodkit.wasm -> dist/bloodkit.cwasm via wasmtime compile -O opt-level=2 (if wasmtime is on PATH)
   --update-web    Copy dist/bloodkit.wasm to web/bloodkit.wasm (default on for --dev/--release, off for --speed)
   --wasm-only     Build only dist/bloodkit.wasm
   --native-only   Build only dist/bloodkit
@@ -45,6 +47,9 @@ for arg in "$@"; do
       ;;
     --emit-c)
       EMIT_C=1
+      ;;
+    --aot)
+      BUILD_AOT=1
       ;;
     --update-web)
       UPDATE_WEB=1
@@ -275,6 +280,7 @@ if [ "$BUILD_NATIVE" -eq 1 ]; then
   fi
 fi
 
+WASM_OPT_APPLIED="none"
 if [ "$BUILD_WASM" -eq 1 ]; then
   echo "Building wasm module -> dist/bloodkit.wasm"
   if [ "$MODE" = "dev" ]; then
@@ -286,9 +292,48 @@ if [ "$BUILD_WASM" -eq 1 ]; then
     BLOOD_WASM_LD="$ROOT/scripts/wasm-ld" blood build bloodkit.wasm \
       --target wasm32-unknown-unknown --emit cdylib --release --opt "$OPT_LEVEL" --lto full \
       -o dist/bloodkit.wasm
+    WASM_OPT_LEVEL="-Oz"
+    if [ "$MODE" = "speed" ]; then
+      WASM_OPT_LEVEL="-O4"
+    fi
+    if command -v wasm-opt >/dev/null 2>&1; then
+      echo "Optimizing dist/bloodkit.wasm with wasm-opt ($WASM_OPT_LEVEL)"
+      wasm-opt "$WASM_OPT_LEVEL" \
+        --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-simd \
+        dist/bloodkit.wasm -o dist/bloodkit.wasm.opt
+      mv dist/bloodkit.wasm.opt dist/bloodkit.wasm
+      WASM_OPT_APPLIED="$WASM_OPT_LEVEL"
+      if command -v node >/dev/null 2>&1; then
+        node -e '
+          const fs = require("node:fs");
+          const mod = new WebAssembly.Module(fs.readFileSync("dist/bloodkit.wasm"));
+          const imports = WebAssembly.Module.imports(mod);
+          if (imports.length !== 0) {
+            console.error(`ERROR: post-wasm-opt dist/bloodkit.wasm has ${imports.length} host import(s):`, imports);
+            process.exit(1);
+          }
+        '
+      fi
+    else
+      echo "Note: wasm-opt (Binaryen) not found on PATH; skipping post-link Wasm optimization (install Binaryen for optional $WASM_OPT_LEVEL pass)."
+    fi
   fi
   if [ "$UPDATE_WEB" -eq 1 ]; then
     cp dist/bloodkit.wasm web/bloodkit.wasm
+  fi
+fi
+
+AOT_BUILT=0
+if [ "$BUILD_AOT" -eq 1 ]; then
+  if [ ! -f dist/bloodkit.wasm ]; then
+    echo "Warning: dist/bloodkit.wasm not found; skipping --aot compilation." >&2
+  elif command -v wasmtime >/dev/null 2>&1; then
+    WT_VER="$(wasmtime --version 2>/dev/null | head -n 1 || echo wasmtime)"
+    echo "Compiling Wasm AOT artifact -> dist/bloodkit.cwasm ($WT_VER, -O opt-level=2)"
+    wasmtime compile -O opt-level=2 dist/bloodkit.wasm -o dist/bloodkit.cwasm
+    AOT_BUILT=1
+  else
+    echo "Note: wasmtime not found on PATH; skipping --aot compilation to dist/bloodkit.cwasm."
   fi
 fi
 
@@ -318,14 +363,15 @@ fi
 
 # Size telemetry table (raw / gzip -9 / brotli) + 0 Wasm host imports verification
 if command -v node >/dev/null 2>&1; then
-  node - "$PROFILE_LABEL" "$BUILD_NATIVE" "$BUILD_WASM" "$EMIT_C" "$C_LIB_PATH" "$UPDATE_WEB" <<'EOF'
+  node - "$PROFILE_LABEL" "$BUILD_NATIVE" "$BUILD_WASM" "$EMIT_C" "$C_LIB_PATH" "$UPDATE_WEB" "$WASM_OPT_APPLIED" "$AOT_BUILT" <<'EOF'
 const fs = require('node:fs');
 const zlib = require('node:zlib');
 
-const [mode, buildNative, buildWasm, emitC, cLibPath, updateWeb] = process.argv.slice(2);
+const [mode, buildNative, buildWasm, emitC, cLibPath, updateWeb, wasmOptApplied, aotBuilt] = process.argv.slice(2);
 const targets = [];
 if (buildNative === '1' && fs.existsSync('dist/bloodkit')) targets.push('dist/bloodkit');
 if (buildWasm === '1' && fs.existsSync('dist/bloodkit.wasm')) targets.push('dist/bloodkit.wasm');
+if (aotBuilt === '1' && fs.existsSync('dist/bloodkit.cwasm')) targets.push('dist/bloodkit.cwasm');
 if (emitC === '1' && fs.existsSync(cLibPath)) targets.push(cLibPath);
 if (emitC === '1' && fs.existsSync('dist/bloodkit_napi.node')) targets.push('dist/bloodkit_napi.node');
 
@@ -340,8 +386,9 @@ console.log('  ------------------------  -----------  -----------  ------------'
 for (const file of targets) {
   const buf = fs.readFileSync(file);
   const gz = zlib.gzipSync(buf, { level: 9 });
+  const brQ = buf.length > 4 * 1024 * 1024 ? 9 : 11;
   const br = zlib.brotliCompressSync(buf, {
-    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: brQ },
   });
   console.log(
     `  ${file.padEnd(24)}  ${fmt(buf.length).padStart(11)}  ${fmt(gz.length).padStart(11)}  ${fmt(br.length).padStart(12)}`
@@ -357,12 +404,22 @@ if (buildWasm === '1' && fs.existsSync('dist/bloodkit.wasm')) {
     console.error(`\nERROR: dist/bloodkit.wasm has ${imports.length} host import(s):`, imports);
     process.exit(1);
   }
+  const hasBinary = exportsList.some((e) => e.name === 'bloodkit_session_exec_raw');
+  const hasU32 = exportsList.some((e) => e.name === 'bloodkit_session_exec_raw32');
+  const hasBatch = exportsList.some((e) => e.name === 'bloodkit_session_exec_batch_raw32' || e.name === 'bloodkit_session_exec_batch_raw');
+  const abis = [hasBinary ? 'Binary' : null, hasU32 ? 'u32' : null, hasBatch ? 'Batch' : null].filter(Boolean);
+  const abiNote = abis.length > 0 ? `, ABIs: ${abis.join('+')}` : '';
+  const optNote = wasmOptApplied !== 'none' ? `, wasm-opt: ${wasmOptApplied}` : '';
   const webNote = updateWeb === '1'
     ? 'copied to web/bloodkit.wasm'
     : 'web/bloodkit.wasm preserved (pass --update-web to overwrite)';
   console.log(
-    `\n  Wasm Sandbox Check: PASS — 0 host imports verified (${exportsList.length} exports, ${webNote})`
+    `\n  Wasm Sandbox Check: PASS — 0 host imports verified (${exportsList.length} exports${abiNote}${optNote}, ${webNote})`
   );
+}
+if (aotBuilt === '1' && fs.existsSync('dist/bloodkit.cwasm')) {
+  const st = fs.statSync('dist/bloodkit.cwasm');
+  console.log(`  Wasm AOT Artifact:  PASS — dist/bloodkit.cwasm (${fmt(st.size)}, wasmtime Cranelift -O opt-level=2)`);
 }
 EOF
 else
