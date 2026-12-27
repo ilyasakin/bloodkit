@@ -1,4 +1,5 @@
 import {
+  type BatchCommandInput,
   type BloodkitSession,
   type ExecOptions,
   type SessionConfig,
@@ -130,6 +131,23 @@ export class NativeNapiSession implements BloodkitSession {
 
   async exec(script: string, options?: ExecOptions): Promise<SessionExecResult> {
     return this.execSync(script, options);
+  }
+
+  execBatchSync(commands: ReadonlyArray<BatchCommandInput>): SessionExecResult[] {
+    this.assertOpen();
+    const results = new Array<SessionExecResult>(commands.length);
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i];
+      results[i] =
+        typeof cmd === 'string'
+          ? this.addon.execRaw(this.handle, cmd, '')
+          : this.addon.execRaw(this.handle, cmd.script, cmd.stdin ?? '');
+    }
+    return results;
+  }
+
+  async execBatch(commands: ReadonlyArray<BatchCommandInput>): Promise<SessionExecResult[]> {
+    return this.execBatchSync(commands);
   }
 
   snapshotSync(): SessionSnapshot {

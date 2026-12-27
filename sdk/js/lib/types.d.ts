@@ -74,6 +74,10 @@ export interface SessionConfig {
 export interface ExecOptions {
     stdin?: string;
 }
+export type BatchCommandInput = string | {
+    script: string;
+    stdin?: string;
+};
 export interface SessionExecResult extends RunResponse {
     cwd: string;
 }
@@ -96,6 +100,7 @@ export interface WasmMeta {
 export interface BloodkitSession {
     readonly backend: 'wasm' | 'native' | 'napi';
     exec(script: string, options?: ExecOptions): Promise<SessionExecResult>;
+    execBatch(commands: ReadonlyArray<BatchCommandInput>): Promise<SessionExecResult[]>;
     snapshot(): Promise<SessionSnapshot>;
     reset(): Promise<{
         cwd: string;

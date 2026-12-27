@@ -1,4 +1,5 @@
 import {
+  type BatchCommandInput,
   type BloodkitSession,
   type ExecOptions,
   type RunRequest,
@@ -242,6 +243,21 @@ export class NativeBloodkitSession implements BloodkitSession {
       stdout_truncated: Boolean(reply.stdout_truncated),
       stderr_truncated: Boolean(reply.stderr_truncated),
     };
+  }
+
+  async execBatch(commands: ReadonlyArray<BatchCommandInput>): Promise<SessionExecResult[]> {
+    if (this.closed || this.exited) {
+      throw new Error('bloodkit session is closed');
+    }
+    const results = new Array<SessionExecResult>(commands.length);
+    for (let i = 0; i < commands.length; i++) {
+      const cmd = commands[i];
+      results[i] =
+        typeof cmd === 'string'
+          ? await this.exec(cmd)
+          : await this.exec(cmd.script, cmd.stdin !== undefined ? { stdin: cmd.stdin } : undefined);
+    }
+    return results;
   }
 
   async snapshot(): Promise<SessionSnapshot> {
