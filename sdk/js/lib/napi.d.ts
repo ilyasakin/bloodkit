@@ -1,4 +1,4 @@
-import { type BloodkitSession, type ExecOptions, type SessionConfig, type SessionExecResult, type SessionSnapshot } from './types.js';
+import { type BatchCommandInput, type BloodkitSession, type ExecOptions, type SessionConfig, type SessionExecResult, type SessionSnapshot } from './types.js';
 export interface NativeNapiOptions {
     /**
      * Path to the compiled Node N-API addon (`bloodkit_napi.node`).
@@ -34,6 +34,8 @@ export declare class NativeNapiSession implements BloodkitSession {
     private assertOpen;
     execSync(script: string, options?: ExecOptions): SessionExecResult;
     exec(script: string, options?: ExecOptions): Promise<SessionExecResult>;
+    execBatchSync(commands: ReadonlyArray<BatchCommandInput>): SessionExecResult[];
+    execBatch(commands: ReadonlyArray<BatchCommandInput>): Promise<SessionExecResult[]>;
     snapshotSync(): SessionSnapshot;
     snapshot(): Promise<SessionSnapshot>;
     resetSync(): {

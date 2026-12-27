@@ -169,6 +169,20 @@ export class NativeBloodkitSession {
             stderr_truncated: Boolean(reply.stderr_truncated),
         };
     }
+    async execBatch(commands) {
+        if (this.closed || this.exited) {
+            throw new Error('bloodkit session is closed');
+        }
+        const results = new Array(commands.length);
+        for (let i = 0; i < commands.length; i++) {
+            const cmd = commands[i];
+            results[i] =
+                typeof cmd === 'string'
+                    ? await this.exec(cmd)
+                    : await this.exec(cmd.script, cmd.stdin !== undefined ? { stdin: cmd.stdin } : undefined);
+        }
+        return results;
+    }
     async snapshot() {
         const reply = await this.send({ op: 'snapshot' });
         if (!reply.ok) {

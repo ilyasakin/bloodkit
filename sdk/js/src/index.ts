@@ -4,8 +4,16 @@ export {
   BINARY_FLAG_STDOUT_TRUNCATED,
   BINARY_FLAG_STDERR_TRUNCATED,
   BINARY_FLAG_ERROR,
+  UTF8_FAST_THRESHOLD,
+  encodeUtf8Fast,
+  decodeUtf8Fast,
   decodeRawExecResponse,
+  decodeRawExecResponseAt,
+  decodeBatchRawExecResponse,
+  decodeBatchRawExecResponseAt,
   writeRawExecRequestBytes,
+  writeRawExecRequestBytesAt,
+  writeBatchRawExecRequestBytesAt,
 } from './binary.js';
 export { BloodkitWasm, WasmBloodkitSession, type WasmLoadOptions, type WasmSource } from './wasm.js';
 export {

@@ -1,4 +1,4 @@
-import { type BloodkitSession, type ExecOptions, type RunRequest, type RunResponse, type SessionConfig, type SessionExecResult, type SessionSnapshot } from './types.js';
+import { type BatchCommandInput, type BloodkitSession, type ExecOptions, type RunRequest, type RunResponse, type SessionConfig, type SessionExecResult, type SessionSnapshot } from './types.js';
 export interface NativeBackendOptions {
     /**
      * Path to the native `bloodkit` CLI binary. Defaults to `<repo>/dist/bloodkit`.
@@ -28,6 +28,7 @@ export declare class NativeBloodkitSession implements BloodkitSession {
     private rejectAll;
     private send;
     exec(script: string, options?: ExecOptions): Promise<SessionExecResult>;
+    execBatch(commands: ReadonlyArray<BatchCommandInput>): Promise<SessionExecResult[]>;
     snapshot(): Promise<SessionSnapshot>;
     reset(): Promise<{
         cwd: string;

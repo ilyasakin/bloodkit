@@ -2,7 +2,7 @@
 
 Zero-dependency TypeScript/ESM SDK for **bloodkit** — a pure-Blood (`caps: []`) sandboxed Bash interpreter and in-memory VFS that runs identically in:
 
-- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`) — defaults to the **Zero-JSON Binary ABI** (`bloodkit_session_exec_raw`) with persistent reusable Wasm scratch buffers (zero per-call alloc/free, automatic fallback to JSON on older `.wasm` builds)
+- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`) — uses cached linear-memory `Uint8Array`/`DataView` views, ASCII fast-path UTF-8 marshaling, persistent reusable Wasm scratch buffers, and auto-detects the zero-BigInt `u32` Binary ABI (`bloodkit_session_exec_raw32`) and single-crossing Batch ABI (`execBatchSync` / `execBatch`), with automatic fallback on older `.wasm` builds
 - **Node.js via In-Process Native N-API Addon** (`backend: 'napi'`, `dist/bloodkit_napi.node`) — zero subprocesses, zero pipe syscalls, zero JSON on `exec()`
 - **Node.js via Native CLI NDJSON sessions** (`backend: 'native'`, `dist/bloodkit --session-ndjson`)
 
@@ -47,6 +47,12 @@ try {
   const turn2 = await session.exec('pwd && echo "$MODE" && cat app.txt');
   // turn2.stdout === '/work/src\nprod\nok\n'
   // turn2.changes === [] (only changes made in turn2)
+
+  // Execute multiple commands in a single batch (1 JS↔Wasm call when batch ABI is exported)
+  const batch = await session.execBatch([
+    'echo step1 >> app.txt',
+    { script: 'tr a-z A-Z', stdin: 'hello\n' },
+  ]);
 
   const snap = await session.snapshot();
   // snap.files -> all current VFS files

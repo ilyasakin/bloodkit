@@ -73,6 +73,21 @@ export class NativeNapiSession {
     async exec(script, options) {
         return this.execSync(script, options);
     }
+    execBatchSync(commands) {
+        this.assertOpen();
+        const results = new Array(commands.length);
+        for (let i = 0; i < commands.length; i++) {
+            const cmd = commands[i];
+            results[i] =
+                typeof cmd === 'string'
+                    ? this.addon.execRaw(this.handle, cmd, '')
+                    : this.addon.execRaw(this.handle, cmd.script, cmd.stdin ?? '');
+        }
+        return results;
+    }
+    async execBatch(commands) {
+        return this.execBatchSync(commands);
+    }
     snapshotSync() {
         this.assertOpen();
         const raw = this.addon.snapshot(this.handle);

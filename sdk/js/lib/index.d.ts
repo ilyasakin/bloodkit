@@ -1,5 +1,5 @@
 export * from './types.js';
-export { BINARY_HEADER_SIZE, BINARY_FLAG_STDOUT_TRUNCATED, BINARY_FLAG_STDERR_TRUNCATED, BINARY_FLAG_ERROR, decodeRawExecResponse, writeRawExecRequestBytes, } from './binary.js';
+export { BINARY_HEADER_SIZE, BINARY_FLAG_STDOUT_TRUNCATED, BINARY_FLAG_STDERR_TRUNCATED, BINARY_FLAG_ERROR, UTF8_FAST_THRESHOLD, encodeUtf8Fast, decodeUtf8Fast, decodeRawExecResponse, decodeRawExecResponseAt, decodeBatchRawExecResponse, decodeBatchRawExecResponseAt, writeRawExecRequestBytes, writeRawExecRequestBytesAt, writeBatchRawExecRequestBytesAt, } from './binary.js';
 export { BloodkitWasm, WasmBloodkitSession, type WasmLoadOptions, type WasmSource } from './wasm.js';
 export { NativeBloodkitSession, createNativeSession, runOnceNative, defaultBinaryPath, defaultWasmPath, type NativeBackendOptions, } from './node.js';
 export { NativeNapiSession, createNapiSession, defaultNapiAddonPath, isNapiAvailable, loadNapiAddon, type BloodkitNapiAddon, type NativeNapiOptions, } from './napi.js';
