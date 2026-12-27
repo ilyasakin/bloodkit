@@ -2273,6 +2273,16 @@ priv fn fs_cat(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
                 continue
             }
             let abs = st.vfs.resolve(st.cwd, f)
+            if st.vfs.read_bytes_view(abs) is .Some(raw_view) {
+                let rv = raw_view.view_of()
+                let data = try {
+                    std.text.from_utf8_slice(rv)?
+                } catch {
+                    std.Malformed { .. } => std.text.from_utf8_lossy(rv)
+                }
+                raw.push(data)
+                continue
+            }
             let raw_bytes = try {
                 st.vfs.read_file_bytes_checked(abs)?
             } catch {
@@ -2558,20 +2568,70 @@ priv fn fs_parse_ht_args(cmd: str, args: Vec<str>) -> Result<HtSpec, str> {
     .Ok(spec)
 }
 
-priv fn fs_ht_read(st: ShellState, cmd: str, f: str, stdin: str) -> Result<str, str> {
-    if f == "-" {
-        return .Ok(fs_copy_str(stdin))
-    }
-    let abs = st.vfs.resolve(st.cwd, f)
-    let data = try {
-        st.vfs.read_file(abs)?
+priv fn fs_ht_read_err(st: ShellState, cmd: str, f: str, abs: str) -> str {
+    let _ = try {
+        let _ = st.vfs.read_file_bytes(abs)?
     } catch {
-        VfsError.IsDir { .. } => return .Err("$cmd: error reading '$f': Is a directory\n")
+        VfsError.IsDir { .. } => return "$cmd: error reading '$f': Is a directory\n"
         VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-            return .Err("$cmd: cannot open '$f' for reading: No such file or directory\n")
+            return "$cmd: cannot open '$f' for reading: No such file or directory\n"
         }
     }
-    .Ok(data)
+    "$cmd: cannot open '$f' for reading: No such file or directory\n"
+}
+
+priv fn fs_ht_emit_header(mut out: std.bytes.Bytes, f: str, first: bool) -> () {
+    if !first { out.push_byte('\n') }
+    out.push_str("==> ")
+    if f == "-" { out.push_str("standard input") } else { out.push_str(f) }
+    out.push_str(" <==\n")
+}
+
+priv fn fs_head_emit_bytes(mut out: std.bytes.Bytes, b: [u8], mode: HtMode, sign: HtSign, count: u64) -> () {
+    match mode {
+        HtMode.Lines => {
+            let end = match sign {
+                HtSign.Minus => fs_find_tail_start_byte(b, count)
+                HtSign.Default | HtSign.Plus => fs_find_head_end_byte(b, count)
+            }
+            if end > 0 {
+                out.push_bytes(b[0..end])
+            }
+        }
+        HtMode.Bytes => {
+            let take = match sign {
+                HtSign.Minus => if b.len() > count { b.len() - count } else { 0 }
+                HtSign.Default | HtSign.Plus => if count < b.len() { count } else { b.len() }
+            }
+            if take > 0 {
+                out.push_bytes(b[0..take])
+            }
+        }
+    }
+}
+
+priv fn fs_tail_emit_bytes(mut out: std.bytes.Bytes, b: [u8], mode: HtMode, sign: HtSign, count: u64) -> () {
+    let n = b.len()
+    match mode {
+        HtMode.Lines => {
+            let start = match sign {
+                HtSign.Plus => if count <= 1 { 0 } else { fs_find_head_end_byte(b, count - 1) }
+                HtSign.Default | HtSign.Minus => fs_find_tail_start_byte(b, count)
+            }
+            if start < n {
+                out.push_bytes(b[start..n])
+            }
+        }
+        HtMode.Bytes => {
+            let start = match sign {
+                HtSign.Plus => if count <= 1 { 0 } else if count - 1 < n { count - 1 } else { n }
+                HtSign.Default | HtSign.Minus => if n > count { n - count } else { 0 }
+            }
+            if start < n {
+                out.push_bytes(b[start..n])
+            }
+        }
+    }
 }
 
 priv fn fs_find_head_end_byte(b: [u8], take_lines: u64) -> u64 {
@@ -2632,41 +2692,20 @@ priv fn fs_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let code: i32 = 0
     let first = true
     for f in targets {
-        let data = match fs_ht_read(st, "head", f, stdin) {
-            .Ok(d) => d
-            .Err(msg) => {
-                err.push(msg)
-                code = 1
-                continue
-            }
+        if f == "-" {
+            if show_headers { fs_ht_emit_header(mut out, f, first) }
+            first = false
+            fs_head_emit_bytes(mut out, stdin, spec.mode, spec.sign, spec.count)
+            continue
         }
-        if show_headers {
-            if !first { out.push_byte('\n') }
-            out.push_str("==> ")
-            if f == "-" { out.push_str("standard input") } else { out.push_str(f) }
-            out.push_str(" <==\n")
-        }
-        first = false
-        let b: [u8] = data
-        match spec.mode {
-            HtMode.Lines => {
-                let end = match spec.sign {
-                    HtSign.Minus => fs_find_tail_start_byte(b, spec.count)
-                    HtSign.Default | HtSign.Plus => fs_find_head_end_byte(b, spec.count)
-                }
-                if end > 0 {
-                    out.push_bytes(b[0..end])
-                }
-            }
-            HtMode.Bytes => {
-                let take = match spec.sign {
-                    HtSign.Minus => if b.len() > spec.count { b.len() - spec.count } else { 0 }
-                    HtSign.Default | HtSign.Plus => if spec.count < b.len() { spec.count } else { b.len() }
-                }
-                if take > 0 {
-                    out.push_bytes(b[0..take])
-                }
-            }
+        let abs = st.vfs.resolve(st.cwd, f)
+        if st.vfs.read_bytes_view(abs) is .Some(raw_view) {
+            if show_headers { fs_ht_emit_header(mut out, f, first) }
+            first = false
+            fs_head_emit_bytes(mut out, raw_view.view_of(), spec.mode, spec.sign, spec.count)
+        } else {
+            err.push(fs_ht_read_err(st, "head", f, abs))
+            code = 1
         }
     }
     CmdResult { exit_code: code, stdout: out.into_str_lossy(), stderr: err }
@@ -2687,42 +2726,20 @@ priv fn fs_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let code: i32 = 0
     let first = true
     for f in targets {
-        let data = match fs_ht_read(st, "tail", f, stdin) {
-            .Ok(d) => d
-            .Err(msg) => {
-                err.push(msg)
-                code = 1
-                continue
-            }
+        if f == "-" {
+            if show_headers { fs_ht_emit_header(mut out, f, first) }
+            first = false
+            fs_tail_emit_bytes(mut out, stdin, spec.mode, spec.sign, spec.count)
+            continue
         }
-        if show_headers {
-            if !first { out.push_byte('\n') }
-            out.push_str("==> ")
-            if f == "-" { out.push_str("standard input") } else { out.push_str(f) }
-            out.push_str(" <==\n")
-        }
-        first = false
-        let b: [u8] = data
-        let n = b.len()
-        match spec.mode {
-            HtMode.Lines => {
-                let start = match spec.sign {
-                    HtSign.Plus => if spec.count <= 1 { 0 } else { fs_find_head_end_byte(b, spec.count - 1) }
-                    HtSign.Default | HtSign.Minus => fs_find_tail_start_byte(b, spec.count)
-                }
-                if start < n {
-                    out.push_bytes(b[start..n])
-                }
-            }
-            HtMode.Bytes => {
-                let start = match spec.sign {
-                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < n { spec.count - 1 } else { n }
-                    HtSign.Default | HtSign.Minus => if n > spec.count { n - spec.count } else { 0 }
-                }
-                if start < n {
-                    out.push_bytes(b[start..n])
-                }
-            }
+        let abs = st.vfs.resolve(st.cwd, f)
+        if st.vfs.read_bytes_view(abs) is .Some(raw_view) {
+            if show_headers { fs_ht_emit_header(mut out, f, first) }
+            first = false
+            fs_tail_emit_bytes(mut out, raw_view.view_of(), spec.mode, spec.sign, spec.count)
+        } else {
+            err.push(fs_ht_read_err(st, "tail", f, abs))
+            code = 1
         }
     }
     CmdResult { exit_code: code, stdout: out.into_str_lossy(), stderr: err }
@@ -2750,8 +2767,7 @@ priv struct WcFlags {
     max_line: bool
 }
 
-priv fn fs_wc_count_fast(data: str, flags: WcFlags) -> WcCounts {
-    let b: [u8] = data
+priv fn fs_wc_count_fast(b: [u8], flags: WcFlags) -> WcCounts {
     let n = b.len()
     // O(1) bytes-only fast path (`wc -c`)
     if flags.bytes && !flags.lines && !flags.words && !flags.chars && !flags.max_line {
@@ -2771,11 +2787,10 @@ priv fn fs_wc_count_fast(data: str, flags: WcFlags) -> WcCounts {
         }
         return WcCounts { lines, words: 0, chars: 0, bytes: n, max_line: 0 }
     }
-    fs_wc_count(data)
+    fs_wc_count(b)
 }
 
-priv fn fs_wc_count(data: str) -> WcCounts {
-    let b: [u8] = data
+priv fn fs_wc_count(b: [u8]) -> WcCounts {
     let n = b.len()
     let lines: u64 = 0
     let words: u64 = 0
@@ -2907,23 +2922,27 @@ priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
             continue
         }
         let abs = st.vfs.resolve(st.cwd, f)
-        let data = try {
-            st.vfs.read_file(abs)?
-        } catch {
-            VfsError.IsDir { .. } => {
-                err.push("wc: $f: Is a directory\n")
-                code = 1
-                rows.push((f.clone(), .Some(WcCounts { lines: 0, words: 0, chars: 0, bytes: 0, max_line: 0 })))
-                continue
+        let c = if st.vfs.read_bytes_view(abs) is .Some(raw_view) {
+            fs_wc_count_fast(raw_view.view_of(), flags)
+        } else {
+            let data = try {
+                st.vfs.read_file(abs)?
+            } catch {
+                VfsError.IsDir { .. } => {
+                    err.push("wc: $f: Is a directory\n")
+                    code = 1
+                    rows.push((f.clone(), .Some(WcCounts { lines: 0, words: 0, chars: 0, bytes: 0, max_line: 0 })))
+                    continue
+                }
+                VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
+                    err.push("wc: $f: No such file or directory\n")
+                    code = 1
+                    rows.push((f.clone(), .None))
+                    continue
+                }
             }
-            VfsError.NotFound { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
-                err.push("wc: $f: No such file or directory\n")
-                code = 1
-                rows.push((f.clone(), .None))
-                continue
-            }
+            fs_wc_count_fast(data, flags)
         }
-        let c = fs_wc_count_fast(data, flags)
         total.lines += c.lines
         total.words += c.words
         total.chars += c.chars

@@ -136,33 +136,8 @@ pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
     s.state.call_depth = 0
     s.state.loop_depth = 0
 
-    let tokens = try {
-        tokenize(req.script)?
-    } catch {
-        LexError { message } => {
-            s.state.last_status = 2
-            return RunResponse {
-                exit_code: 2
-                stdout: ""
-                stderr: "bloodkit: syntax error: $message\n"
-            }
-        }
-    }
-    let prog = try {
-        parse(tokens)?
-    } catch {
-        ParseError { message } => {
-            s.state.last_status = 2
-            return RunResponse {
-                exit_code: 2
-                stdout: ""
-                stderr: "bloodkit: $message\n"
-            }
-        }
-    }
-
     s.state.vfs.begin_journal()
-    let res = s.state.eval_program(prog, req.stdin)
+    let res = s.state.eval_script_cached(req.script, req.stdin)
     let changes = s.state.vfs.finish_journal_changes()
     RunResponse {
         exit_code: res.exit_code

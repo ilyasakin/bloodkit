@@ -2105,34 +2105,17 @@ priv fn grep_passes_filters(display_path: str, includes: Vec<str>, excludes: Vec
 
 priv struct GrepTarget {
     name: str
-    data: str
+    abs_path: Option<str>
 }
 
 priv fn grep_bytes_is_binary(bytes: [u8]) -> bool {
-    for b in bytes {
-        if b == 0u8 {
-            return true
-        }
-    }
-    false
-}
-
-priv fn grep_read_target(st: ShellState, abs: str, skip_binary: bool) -> Result<Option<str>, VfsError> {
-    let raw = try {
-        st.vfs.read_file_bytes(abs)?
-    } catch {
-        e => return .Err(e)
-    }
-    if skip_binary && grep_bytes_is_binary(raw.view_of()) {
-        return .Ok(.None)
-    }
-    .Ok(.Some(std.text.from_utf8_lossy(raw.view_of())))
+    let n = bytes.len()
+    std.bytes.find_byte(bytes, 0, n, 0u8) < n
 }
 
 priv fn grep_collect_targets(
     st: ShellState,
     opts: GrepOpts,
-    stdin: str,
     mut err_out: str,
     mut had_error: bool,
 ) -> Vec<GrepTarget> {
@@ -2147,21 +2130,18 @@ priv fn grep_collect_targets(
                             continue
                         }
                         let abs = st.vfs.resolve(st.cwd, p)
-                        match grep_read_target(st, abs, opts.skip_binary) {
-                            .Ok(.Some(data)) => targets.push(GrepTarget { name: disp, data })
-                            .Ok(.None) | .Err(_) => {}
-                        }
+                        targets.push(GrepTarget { name: disp, abs_path: .Some(abs) })
                     }
                 }
                 .Err(_) => {}
             }
         } else {
-            targets.push(GrepTarget { name: "(standard input)", data: stdin.clone() })
+            targets.push(GrepTarget { name: "(standard input)", abs_path: .None })
         }
     } else {
         for f in opts.files {
             if f == "-" {
-                targets.push(GrepTarget { name: "(standard input)", data: stdin.clone() })
+                targets.push(GrepTarget { name: "(standard input)", abs_path: .None })
                 continue
             }
             let abs = st.vfs.resolve(st.cwd, f)
@@ -2174,10 +2154,7 @@ priv fn grep_collect_targets(
                                     continue
                                 }
                                 let pabs = st.vfs.resolve(st.cwd, p)
-                                match grep_read_target(st, pabs, opts.skip_binary) {
-                                    .Ok(.Some(data)) => targets.push(GrepTarget { name: p.clone(), data })
-                                    .Ok(.None) | .Err(_) => {}
-                                }
+                                targets.push(GrepTarget { name: p.clone(), abs_path: .Some(pabs) })
                             }
                         }
                         .Err(_) => {}
@@ -2193,18 +2170,24 @@ priv fn grep_collect_targets(
                 had_error = true
                 continue
             }
-            match grep_read_target(st, abs, opts.skip_binary) {
-                .Ok(.Some(data)) => targets.push(GrepTarget { name: f.clone(), data })
-                .Ok(.None) => {}
-                .Err(e) => {
-                    match e {
-                        VfsError.IsDir { .. } => err_out.push("grep: $f: Is a directory\n")
-                        VfsError.NotFound { .. }
-                        | VfsError.NotDir { .. }
-                        | VfsError.AlreadyExists { .. }
-                        | VfsError.NotEmpty { .. } => err_out.push("grep: $f: No such file or directory\n")
+            if st.vfs.read_bytes_view(abs) is .Some(_) {
+                targets.push(GrepTarget { name: f.clone(), abs_path: .Some(abs) })
+            } else {
+                let _ = try {
+                    let _ = st.vfs.read_file_bytes(abs)?
+                    targets.push(GrepTarget { name: f.clone(), abs_path: .Some(abs) })
+                } catch {
+                    VfsError.IsDir { .. } => {
+                        err_out.push("grep: $f: Is a directory\n")
+                        had_error = true
                     }
-                    had_error = true
+                    VfsError.NotFound { .. }
+                    | VfsError.NotDir { .. }
+                    | VfsError.AlreadyExists { .. }
+                    | VfsError.NotEmpty { .. } => {
+                        err_out.push("grep: $f: No such file or directory\n")
+                        had_error = true
+                    }
                 }
             }
         }
@@ -2224,7 +2207,7 @@ priv fn builtin_grep(st: ShellState, args: Vec<str>, stdin: str, default_ext: bo
 
     let had_error = false
     let err_out = ""
-    let targets = grep_collect_targets(st, opts, stdin, mut err_out, mut had_error)
+    let targets = grep_collect_targets(st, opts, mut err_out, mut had_error)
 
     let show_filename = if opts.no_filename {
         false
@@ -2244,19 +2227,45 @@ priv fn builtin_grep(st: ShellState, args: Vec<str>, stdin: str, default_ext: bo
     let max_val = opts.max_count
 
     for ti in 0..targets.len() {
-        let hit_quiet = grep_process_target(
-            targets[ti].name,
-            targets[ti].data,
-            matcher,
-            opts,
-            show_filename,
-            need_ctx,
-            has_max,
-            max_val,
-            mut out,
-            mut any_selected,
-            mut printed_any_group,
-        )
+        let hit_quiet = match targets[ti].abs_path {
+            .None => grep_process_target(
+                targets[ti].name,
+                stdin,
+                matcher,
+                opts,
+                show_filename,
+                need_ctx,
+                has_max,
+                max_val,
+                mut out,
+                mut any_selected,
+                mut printed_any_group,
+            )
+            .Some(abs) => {
+                if st.vfs.read_bytes_view(abs) is .Some(raw_view) {
+                    let raw_bytes = raw_view.view_of()
+                    if opts.skip_binary && grep_bytes_is_binary(raw_bytes) {
+                        false
+                    } else {
+                        grep_process_target(
+                            targets[ti].name,
+                            raw_bytes,
+                            matcher,
+                            opts,
+                            show_filename,
+                            need_ctx,
+                            has_max,
+                            max_val,
+                            mut out,
+                            mut any_selected,
+                            mut printed_any_group,
+                        )
+                    }
+                } else {
+                    false
+                }
+            }
+        }
         if hit_quiet {
             return CmdResult { exit_code: 0, stdout: "", stderr: "" }
         }
@@ -2285,7 +2294,7 @@ priv fn grep_emit_prefix(mut out: std.bytes.Bytes, fname: str, show_filename: bo
 
 priv fn grep_process_target(
     fname: str,
-    data: str,
+    bytes: [u8],
     matcher: GrepMatcher,
     opts: GrepOpts,
     show_filename: bool,
@@ -2296,7 +2305,6 @@ priv fn grep_process_target(
     mut any_selected: bool,
     mut printed_any_group: bool,
 ) -> bool {
-    let bytes: [u8] = data
     let n = bytes.len()
 
     // Whole-file fast skip for non-inverted searches (works for Fixed AND Regex with required literal!)
