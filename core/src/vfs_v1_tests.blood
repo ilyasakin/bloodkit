@@ -438,3 +438,250 @@ test "vfs read-only guard: read_only_paths and read_only_prefixes" {
     v.write_file("/work/writable.txt", "updated\n")?
     assert v.read_file("/work/writable.txt")? == "updated\n"
 }
+
+// ---------------------------------------------------------------------------
+// 7. VFS Turbo: CoW dirty journal, dir_children index, zero-copy read helpers
+// ---------------------------------------------------------------------------
+
+test "vfs turbo journal: read-only O(1) fast path on 500 seeded files and zero-copy read_bytes_view" {
+    let v = Vfs.new("/work")
+    for d in 0..10 {
+        for f in 0..50 {
+            v.seed_file("dir$d/file$f.txt", "content-$d-$f\n")
+        }
+    }
+    assert v.file_count() == 500
+    v.set_read_only(["/work/dir0/file0.txt"], [])
+    v.make_symlink("/work/dir3/file7.txt", "/work/sym_file")?
+    v.make_symlink("/work/dir3/nonexistent.txt", "/work/sym_dangling")?
+
+    // Zero-copy read_bytes_view on regular file, symlink, dir, missing, dangling
+    let .Some(bv) = v.read_bytes_view("/work/dir3/file7.txt") else {
+        assert false
+        return
+    }
+    assert bytes_to_str_safe(bv.view_of()) == "content-3-7\n"
+    let .Some(sv) = v.read_bytes_view("/work/sym_file") else {
+        assert false
+        return
+    }
+    assert bytes_to_str_safe(sv.view_of()) == "content-3-7\n"
+    assert v.read_bytes_view("/work/dir3").is_none()
+    assert v.read_bytes_view("/work/does_not_exist").is_none()
+    assert v.read_bytes_view("/work/sym_dangling").is_none()
+
+    // Read-only journal returns empty without scanning or mutating
+    v.begin_journal()
+    assert !v.has_journal_changes()
+    assert v.exists("/work/dir9/file49.txt")
+    assert v.list_dir("/work/dir5", false)?.len() == 50
+    // Failed read-only write and failed remove must not dirty the journal
+    let ro_failed = try {
+        v.write_file("/work/dir0/file0.txt", "blocked")?
+        false
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
+    }
+    assert ro_failed
+    let rm_failed = try {
+        v.remove("/work/no_such_file.txt", false, false)?
+        false
+    } catch {
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
+    }
+    assert rm_failed
+    assert !v.has_journal_changes()
+    let ro_changes = v.finish_journal_changes()
+    assert ro_changes.is_empty()
+    assert !v.journal_active
+
+    // Same fast path for binary journal
+    v.begin_journal()
+    assert !v.has_journal_changes()
+    assert v.finish_journal_binary_changes().is_empty()
+    assert !v.journal_active
+}
+
+test "vfs turbo journal: matches diff_changes on create, modify, delete, no-op, binary, symlinks" {
+    let v = Vfs.new("/work")
+    v.seed_file("keep.txt", "unchanged\n")
+    v.seed_file("modify.txt", "v1\n")
+    v.seed_file("revert.txt", "original\n")
+    v.seed_file("delete.txt", "bye\n")
+    v.seed_file("target.txt", "before_sym\n")
+    v.seed_file("olddir/x.txt", "x\n")
+    v.seed_file("olddir/sub/y.txt", "y\n")
+    let raw_bin: Vec<u8> = [0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF]
+    v.seed_file_bytes("bin.dat", raw_bin)
+    v.make_symlink("target.txt", "/work/sym")?
+    v.make_symlink("keep.txt", "/work/sym_del")?
+
+    v.begin_journal()
+    // Create new file
+    v.write_file("/work/created.txt", "hello\n")?
+    // Create then delete -> must produce NO change entry
+    v.write_file("/work/ephemeral.txt", "temp\n")?
+    v.remove("/work/ephemeral.txt", false, false)?
+    // Modify multiple times -> single change with final content
+    v.write_file("/work/modify.txt", "v2\n")?
+    v.append_file("/work/modify.txt", "v3\n")?
+    // Modify then revert to original -> must produce NO change entry
+    v.write_file("/work/revert.txt", "changed\n")?
+    v.write_file("/work/revert.txt", "original\n")?
+    // Delete existing file
+    v.remove("/work/delete.txt", false, false)?
+    // Write through symlink -> records resolved target.txt
+    v.write_file("/work/sym", "via_sym\n")?
+    // Remove symlink -> must NOT delete keep.txt
+    v.remove("/work/sym_del", false, false)?
+    // Append binary bytes
+    let extra: Vec<u8> = [0xDE, 0xAD]
+    v.append_file_bytes("/work/bin.dat", extra)?
+    // Recursive delete of seeded directory + create+delete inside subdir
+    v.write_file("/work/olddir/ephem_in_dir.txt", "gone\n")?
+    v.remove("/work/olddir", true, false)?
+
+    assert v.has_journal_changes()
+    let j_changes = v.finish_journal_changes()
+    let full_changes = v.diff_changes()
+
+    assert j_changes.len() == full_changes.len()
+    assert j_changes.len() == 7
+    for i in 0..full_changes.len() {
+        assert j_changes[i].path == full_changes[i].path
+        assert j_changes[i].deleted == full_changes[i].deleted
+        assert j_changes[i].content == full_changes[i].content
+    }
+    // Verify journal cleared and inactive
+    assert !v.journal_active
+    assert !v.has_journal_changes()
+
+    // Sequential multi-turn journal + outside-root path + binary journal
+    v.begin_journal()
+    let bin_new: Vec<u8> = [0x00, 0xFE, 0xED]
+    v.write_file_bytes("/work/new_bin.dat", bin_new)?
+    v.write_file("/tmp/outside.txt", "tmp_val\n")?
+    v.remove("/work/created.txt", false, false)?
+    let b_changes = v.finish_journal_binary_changes()
+    assert b_changes.len() == 3
+    assert b_changes[0].path == "/tmp/outside.txt"
+    assert !b_changes[0].deleted
+    assert b_changes[0].encoding == "utf8"
+    assert b_changes[0].content == "tmp_val\n"
+    assert b_changes[1].path == "created.txt"
+    assert b_changes[1].deleted
+    assert b_changes[2].path == "new_bin.dat"
+    assert !b_changes[2].deleted
+    assert b_changes[2].encoding == "base64"
+    assert decode_base64(b_changes[2].content).len() == 3
+
+    // Next read-only turn returns empty
+    v.begin_journal()
+    assert v.finish_journal_changes().is_empty()
+}
+
+test "vfs turbo dir_children: root, nested dirs, trailing slashes, hidden, symlinks, mkdir, rm, rm -r" {
+    let v = Vfs.new("/work")
+    let root_entries = v.list_dir("/", false)?
+    assert root_entries.len() == 2
+    assert root_entries[0] == "tmp"
+    assert root_entries[1] == "work"
+    assert v.list_dir("///", false)?.len() == 2
+
+    // Nested mkdir -p, files, dotfiles, symlinks
+    v.mkdir("/work/a/b/c", true)?
+    v.mkdir("/work/.hiddendir", false)?
+    v.seed_file("a/b/c/deep.txt", "deep\n")
+    v.seed_file("a/.dotfile", "secret\n")
+    v.write_file("/work/top.txt", "top\n")?
+    v.make_symlink("a/b", "/work/dirlink")?
+    v.make_symlink("top.txt", "/work/filelink")?
+    v.make_symlink("missing", "/work/dangling")?
+
+    // Visible vs hidden listing + trailing slash normalization
+    let vis = v.list_dir("/work/", false)?
+    assert vis.len() == 5
+    assert vis[0] == "a"
+    assert vis[1] == "dangling"
+    assert vis[2] == "dirlink"
+    assert vis[3] == "filelink"
+    assert vis[4] == "top.txt"
+
+    let all_work = v.list_dir("/work", true)?
+    assert all_work.len() == 6
+    assert all_work[0] == ".hiddendir"
+
+    // List through symlink pointing to dir
+    let via_link = v.list_dir("/work/dirlink", false)?
+    assert via_link.len() == 1
+    assert via_link[0] == "c"
+    assert v.list_dir("/work/dirlink/c", false)?[0] == "deep.txt"
+
+    // Hidden file inside nested dir
+    let a_vis = v.list_dir("/work/a", false)?
+    assert a_vis.len() == 1 && a_vis[0] == "b"
+    let a_all = v.list_dir("/work/a", true)?
+    assert a_all.len() == 2 && a_all[0] == ".dotfile" && a_all[1] == "b"
+
+    // Error cases: file, symlink-to-file, dangling symlink, missing
+    let not_dir_file = try {
+        let _ = v.list_dir("/work/top.txt", false)?
+        false
+    } catch {
+        VfsError.NotDir { .. } => true
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert not_dir_file
+
+    let not_dir_sym = try {
+        let _ = v.list_dir("/work/filelink", false)?
+        false
+    } catch {
+        VfsError.NotDir { .. } => true
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert not_dir_sym
+
+    let not_found_dang = try {
+        let _ = v.list_dir("/work/dangling", false)?
+        false
+    } catch {
+        VfsError.NotFound { .. } => true
+        VfsError.NotDir { .. } | VfsError.IsDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert not_found_dang
+
+    // Remove file, symlink, and recreate at same path
+    v.remove("/work/top.txt", false, false)?
+    v.remove("/work/dangling", false, false)?
+    let after_rm = v.list_dir("/work", false)?
+    assert after_rm.len() == 3
+    assert after_rm[0] == "a" && after_rm[1] == "dirlink" && after_rm[2] == "filelink"
+    v.write_file("/work/top.txt", "reborn\n")?
+    assert v.list_dir("/work", false)?.len() == 4
+
+    // Partial rm -r with a read-only file inside preserves ONLY the read-only branch
+    v.seed_file("tree/keep/ro.txt", "locked\n")
+    v.seed_file("tree/keep/rw.txt", "del\n")
+    v.seed_file("tree/gone/f.txt", "del\n")
+    v.set_read_only(["/work/tree/keep/ro.txt"], [])
+    let ro_hit = try {
+        v.remove_checked("/work/tree", true, false)?
+        false
+    } catch {
+        VfsGuardError.ReadOnly { .. } => true
+        VfsGuardError.LimitExceeded { .. } | VfsGuardError.TooManyLinks { .. } => false
+        VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
+    }
+    assert ro_hit
+    let tree_kids = v.list_dir("/work/tree", false)?
+    assert tree_kids.len() == 1 && tree_kids[0] == "keep"
+    let keep_kids = v.list_dir("/work/tree/keep", false)?
+    assert keep_kids.len() == 1 && keep_kids[0] == "ro.txt"
+
+    // Full rm -r cleanly removes subtree from parent index
+    v.remove("/work/a", true, false)?
+    let final_work = v.list_dir("/work", false)?
+    assert !final_work.contains("a")
+    assert v.file_count() == 2
+}
