@@ -8,6 +8,8 @@ Package {
             "bloodkit_session_create",
             "bloodkit_session_exec",
             "bloodkit_session_read_output",
+            "bloodkit_session_exec_raw",
+            "bloodkit_session_read_raw_output",
             "bloodkit_session_snapshot",
             "bloodkit_session_reset",
             "bloodkit_session_destroy",

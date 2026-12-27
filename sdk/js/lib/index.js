@@ -1,8 +1,11 @@
 export * from './types.js';
+export { BINARY_HEADER_SIZE, BINARY_FLAG_STDOUT_TRUNCATED, BINARY_FLAG_STDERR_TRUNCATED, BINARY_FLAG_ERROR, decodeRawExecResponse, writeRawExecRequestBytes, } from './binary.js';
 export { BloodkitWasm, WasmBloodkitSession } from './wasm.js';
 export { NativeBloodkitSession, createNativeSession, runOnceNative, defaultBinaryPath, defaultWasmPath, } from './node.js';
+export { NativeNapiSession, createNapiSession, defaultNapiAddonPath, isNapiAvailable, loadNapiAddon, } from './napi.js';
 import { BloodkitWasm } from './wasm.js';
 import { createNativeSession, defaultWasmPath, runOnceNative } from './node.js';
+import { createNapiSession } from './napi.js';
 const wasmCache = new Map();
 async function resolveWasm(options = {}) {
     if (options.wasm)
@@ -31,11 +34,16 @@ export async function runOnce(request, options = {}) {
     return wasm.run(request);
 }
 /**
- * Creates a persistent stateful Bash session using either the zero-import Wasm
- * runtime (default) or the native `--session-ndjson` CLI subprocess.
+ * Creates a persistent stateful Bash session using the zero-import Wasm
+ * runtime (default, Zero-JSON Binary ABI), the in-process Native N-API addon
+ * (`backend: 'napi'`), or the native `--session-ndjson` CLI subprocess
+ * (`backend: 'native'`).
  */
 export async function createSession(config, options = {}) {
-    const backend = options.backend ?? (options.binaryPath ? 'native' : 'wasm');
+    const backend = options.backend ?? (options.addonPath ? 'napi' : options.binaryPath ? 'native' : 'wasm');
+    if (backend === 'napi') {
+        return createNapiSession(config, { addonPath: options.addonPath });
+    }
     if (backend === 'native') {
         return createNativeSession(config, { binaryPath: options.binaryPath });
     }

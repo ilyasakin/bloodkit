@@ -209,3 +209,4 @@ export class NativeBloodkitSession {
 export async function createNativeSession(config, options) {
     return NativeBloodkitSession.create(config, options);
 }
+export { NativeNapiSession, createNapiSession, defaultNapiAddonPath, isNapiAvailable, loadNapiAddon, } from './napi.js';

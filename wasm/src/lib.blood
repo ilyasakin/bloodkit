@@ -84,6 +84,52 @@ pub fn bloodkit_session_read_output(handle: u64, mut out: [u8]) -> i64 {
     }
 }
 
+@export("bloodkit_session_exec_raw")
+pub fn bloodkit_session_exec_raw(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<Vec<u8>, i64>>(handle) { mut sess =>
+        let resp = sess.exec_raw_binary(input)
+        let n = resp.len()
+        if n > cap {
+            sess.set_pending_raw_output(move resp)
+            .Err(-(n.to_i64()))
+        } else {
+            sess.clear_pending_raw_output()
+            .Ok(resp)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_bytes_out(payload.view_of(), mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => {
+            let err_frame = bloodkit.encode_raw_exec_error(2, "bloodkit: invalid session handle", "")
+            copy_bytes_out(err_frame.view_of(), mut out)
+        }
+    }
+}
+
+@export("bloodkit_session_read_raw_output")
+pub fn bloodkit_session_read_raw_output(handle: u64, mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<Vec<u8>, i64>>(handle) { mut sess =>
+        let pending_len = sess.pending_raw_output_len()
+        if pending_len > cap {
+            .Err(-(pending_len.to_i64()))
+        } else {
+            let payload = sess.take_pending_raw_output()
+            .Ok(payload)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_bytes_out(payload.view_of(), mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => {
+            let err_frame = bloodkit.encode_raw_exec_error(2, "bloodkit: invalid session handle", "")
+            copy_bytes_out(err_frame.view_of(), mut out)
+        }
+    }
+}
+
 @export("bloodkit_session_snapshot")
 pub fn bloodkit_session_snapshot(handle: u64, mut out: [u8]) -> i64 {
     let cap = out.len()
@@ -128,9 +174,7 @@ pub fn bloodkit_gate_run(input: [u8], mut out: [u8], mut pending_handle_out: [u6
     let result = bloodkit.gate_run_binary(input)
     let n = result.len()
     if n <= out.len() {
-        for i in 0..n {
-            out[i] = result[i]
-        }
+        let _ = std.slice.copy_bytes(mut out, result.view_of())
         if !pending_handle_out.is_empty() {
             pending_handle_out[0] = 0u64
         }
@@ -151,21 +195,24 @@ pub fn bloodkit_gate_run(input: [u8], mut out: [u8], mut pending_handle_out: [u6
 @export("bloodkit_gate_read_output")
 pub fn bloodkit_gate_read_output(handle: u64, mut out: [u8]) -> i64 {
     let cap = out.len()
-    let copied = std.hot.try_with_box_mut<GatePendingOutput, i64>(handle) { mut p =>
+    let res = std.hot.try_with_box_mut<GatePendingOutput, Result<Vec<u8>, i64>>(handle) { mut p =>
         let n = p.bytes.len()
         if n > cap {
-            return -(n.to_i64())
+            .Err(-(n.to_i64()))
+        } else {
+            let bytes = std.mem.replace<Vec<u8>>(mut p.bytes, [])
+            .Ok(bytes)
         }
-        for i in 0..n {
-            out[i] = p.bytes[i]
+    }
+    match res {
+        .Some(.Ok(bytes)) => {
+            let n = copy_bytes_out(bytes.view_of(), mut out)
+            let _ = std.hot.try_box_drop<GatePendingOutput>(handle)
+            n
         }
-        n.to_i64()
+        .Some(.Err(neg_need)) => neg_need
+        .None => 0i64
     }
-    let n = copied ?? 0i64
-    if n >= 0 {
-        let _ = std.hot.try_box_drop<GatePendingOutput>(handle)
-    }
-    n
 }
 
 @export("bloodkit_gate_drop_output")
@@ -173,13 +220,34 @@ pub fn bloodkit_gate_drop_output(handle: u64) -> i32 {
     if std.hot.try_box_drop<GatePendingOutput>(handle) { 1 } else { 0 }
 }
 
+priv fn copy_bytes_out(src: [u8], mut out: [u8]) -> i64 {
+    let n = src.len()
+    if n > out.len() {
+        return -(n.to_i64())
+    }
+    let _ = std.slice.copy_bytes(mut out, src)
+    n.to_i64()
+}
+
 priv fn copy_out(s: str, mut out: [u8]) -> i64 {
     let n = s.len()
     if n > out.len() {
         return -(n.to_i64())
     }
-    for i in 0..n {
+    let i: u64 = 0
+    if n >= 4 {
+        let end4 = n - 4
+        while i <= end4 {
+            out[i] = s.byte(i)
+            out[i + 1] = s.byte(i + 1)
+            out[i + 2] = s.byte(i + 2)
+            out[i + 3] = s.byte(i + 3)
+            i += 4
+        }
+    }
+    while i < n {
         out[i] = s.byte(i)
+        i += 1
     }
     n.to_i64()
 }

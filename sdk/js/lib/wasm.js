@@ -1,4 +1,7 @@
 import { toWireRunRequest, toWireSessionConfig, } from './types.js';
+import { decodeRawExecResponse, writeRawExecRequestBytes } from './binary.js';
+const DEFAULT_IN_SCRATCH_BYTES = 64 * 1024;
+const DEFAULT_OUT_SCRATCH_BYTES = 256 * 1024;
 function nowMs() {
     return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
@@ -84,6 +87,13 @@ export class BloodkitWasm {
         });
     }
     /**
+     * Returns true if the loaded Wasm module exports the Zero-JSON Binary ABI.
+     */
+    get supportsBinaryAbi() {
+        return (typeof this.e.bloodkit_session_exec_raw === 'function' &&
+            typeof this.e.bloodkit_session_read_raw_output === 'function');
+    }
+    /**
      * Executes a stateless one-shot RunRequest synchronously against the Wasm module.
      */
     run(request) {
@@ -91,7 +101,7 @@ export class BloodkitWasm {
         const reqBytes = this.enc.encode(JSON.stringify(wire));
         const inAllocLen = Math.max(1, reqBytes.length);
         const inPtr = this.e.blood_alloc(inAllocLen, 16) >>> 0;
-        let outCap = 256 * 1024;
+        let outCap = DEFAULT_OUT_SCRATCH_BYTES;
         let outPtr = this.e.blood_alloc(outCap, 16) >>> 0;
         try {
             new Uint8Array(this.e.memory.buffer, inPtr, reqBytes.length).set(reqBytes);
@@ -163,101 +173,164 @@ export class BloodkitWasm {
 }
 /**
  * Persistent stateful session backed by a zero-import bloodkit Wasm module.
+ *
+ * Uses persistent reusable Wasm scratch buffers (allocated once per session and
+ * freed on `close()`) and defaults to the Zero-JSON Binary ABI (`bloodkit_session_exec_raw`)
+ * when exported by the Wasm module, with automatic fallback to `bloodkit_session_exec`.
  */
 export class WasmBloodkitSession {
     e;
     enc;
     dec;
     backend = 'wasm';
+    usesBinaryAbi;
     handle;
     initialCwd;
     closed = false;
+    inCap = DEFAULT_IN_SCRATCH_BYTES;
+    inPtr;
+    outCap = DEFAULT_OUT_SCRATCH_BYTES;
+    outPtr;
     constructor(e, enc, dec, handle, initialCwd) {
         this.e = e;
         this.enc = enc;
         this.dec = dec;
         this.handle = handle;
         this.initialCwd = initialCwd;
+        this.usesBinaryAbi =
+            typeof e.bloodkit_session_exec_raw === 'function' &&
+                typeof e.bloodkit_session_read_raw_output === 'function';
+        this.inPtr = e.blood_alloc(this.inCap, 16) >>> 0;
+        this.outPtr = e.blood_alloc(this.outCap, 16) >>> 0;
+        if (this.inPtr === 0 || this.outPtr === 0) {
+            if (this.inPtr !== 0)
+                e.blood_free(this.inPtr, this.inCap);
+            if (this.outPtr !== 0)
+                e.blood_free(this.outPtr, this.outCap);
+            e.bloodkit_session_destroy(handle);
+            throw new Error('bloodkit Wasm scratch buffer allocation failed');
+        }
     }
     assertOpen() {
         if (this.closed || this.handle === 0n) {
             throw new Error('bloodkit session is closed');
         }
     }
-    readBufferedOutput(initialResult, outPtr, outCap) {
-        let ptr = outPtr;
-        let cap = outCap;
+    ensureInCap(needed) {
+        if (needed <= this.inCap)
+            return;
+        const nextCap = Math.max(needed, this.inCap * 2);
+        const nextPtr = this.e.blood_alloc(nextCap, 16) >>> 0;
+        if (nextPtr === 0) {
+            throw new Error(`bloodkit Wasm input scratch growth failed (${nextCap} bytes)`);
+        }
+        this.e.blood_free(this.inPtr, this.inCap);
+        this.inPtr = nextPtr;
+        this.inCap = nextCap;
+    }
+    ensureOutCap(needed) {
+        if (needed <= this.outCap)
+            return;
+        const nextCap = Math.max(needed + 1024, this.outCap * 2);
+        const nextPtr = this.e.blood_alloc(nextCap, 16) >>> 0;
+        if (nextPtr === 0) {
+            throw new Error(`bloodkit Wasm output scratch growth failed (${nextCap} bytes)`);
+        }
+        this.e.blood_free(this.outPtr, this.outCap);
+        this.outPtr = nextPtr;
+        this.outCap = nextCap;
+    }
+    readBufferedJsonOutput(initialResult) {
         let n = initialResult;
         if (n < 0) {
-            this.e.blood_free(ptr, cap);
-            cap = -n + 1024;
-            ptr = this.e.blood_alloc(cap, 16) >>> 0;
-            n = Number(this.e.bloodkit_session_read_output(this.handle, ptr, cap));
+            this.ensureOutCap(-n);
+            n = Number(this.e.bloodkit_session_read_output(this.handle, this.outPtr, this.outCap));
         }
         if (n < 0) {
             throw new Error(`bloodkit Wasm session output read failed (code ${n})`);
         }
-        const raw = this.dec.decode(new Uint8Array(this.e.memory.buffer, ptr, n));
-        return { raw, ptr, cap };
+        return this.dec.decode(new Uint8Array(this.e.memory.buffer, this.outPtr, n));
+    }
+    execBinarySync(script, stdin) {
+        // Fast path: UTF-8 encode directly into persistent Wasm linear memory without
+        // intermediate Uint8Array allocations when worst-case UTF-8 size fits in inCap.
+        const maxWorstBytes = 8 + (script.length + stdin.length) * 3;
+        let reqLen;
+        if (maxWorstBytes <= this.inCap) {
+            const buf = new Uint8Array(this.e.memory.buffer, this.inPtr, this.inCap);
+            const sRes = script.length === 0 ? { written: 0 } : this.enc.encodeInto(script, buf.subarray(8));
+            const scriptLen = sRes.written;
+            const iRes = stdin.length === 0 ? { written: 0 } : this.enc.encodeInto(stdin, buf.subarray(8 + scriptLen));
+            const stdinLen = iRes.written;
+            const dv = new DataView(this.e.memory.buffer, this.inPtr, 8);
+            dv.setUint32(0, scriptLen, true);
+            dv.setUint32(4, stdinLen, true);
+            reqLen = 8 + scriptLen + stdinLen;
+        }
+        else {
+            const scriptBytes = this.enc.encode(script);
+            const stdinBytes = stdin.length === 0 ? new Uint8Array(0) : this.enc.encode(stdin);
+            const total = 8 + scriptBytes.length + stdinBytes.length;
+            this.ensureInCap(total);
+            const dst = new Uint8Array(this.e.memory.buffer, this.inPtr, total);
+            reqLen = writeRawExecRequestBytes(dst, scriptBytes, stdinBytes);
+        }
+        let n = Number(this.e.bloodkit_session_exec_raw(this.handle, this.inPtr, reqLen, this.outPtr, this.outCap));
+        if (n < 0) {
+            this.ensureOutCap(-n);
+            n = Number(this.e.bloodkit_session_read_raw_output(this.handle, this.outPtr, this.outCap));
+        }
+        if (n < 0) {
+            throw new Error(`bloodkit Wasm binary session output read failed (code ${n})`);
+        }
+        const outView = new Uint8Array(this.e.memory.buffer, this.outPtr, n);
+        return decodeRawExecResponse(outView, this.dec, this.initialCwd);
+    }
+    execJsonFallbackSync(script, stdin) {
+        const reqBytes = this.enc.encode(JSON.stringify({ script, stdin }));
+        this.ensureInCap(Math.max(1, reqBytes.length));
+        new Uint8Array(this.e.memory.buffer, this.inPtr, reqBytes.length).set(reqBytes);
+        const first = Number(this.e.bloodkit_session_exec(this.handle, this.inPtr, reqBytes.length, this.outPtr, this.outCap));
+        const raw = this.readBufferedJsonOutput(first);
+        const parsed = JSON.parse(raw);
+        if (!parsed.ok) {
+            throw new Error(parsed.error ?? 'bloodkit session exec failed');
+        }
+        return {
+            exit_code: parsed.exit_code ?? 0,
+            stdout: parsed.stdout ?? '',
+            stderr: parsed.stderr ?? '',
+            changes: parsed.changes ?? [],
+            cwd: parsed.cwd ?? this.initialCwd,
+            stdout_truncated: Boolean(parsed.stdout_truncated),
+            stderr_truncated: Boolean(parsed.stderr_truncated),
+        };
     }
     execSync(script, options = {}) {
         this.assertOpen();
-        const reqBytes = this.enc.encode(JSON.stringify({ script, stdin: options.stdin ?? '' }));
-        const inAllocLen = Math.max(1, reqBytes.length);
-        const inPtr = this.e.blood_alloc(inAllocLen, 16) >>> 0;
-        let outCap = 256 * 1024;
-        let outPtr = this.e.blood_alloc(outCap, 16) >>> 0;
-        try {
-            new Uint8Array(this.e.memory.buffer, inPtr, reqBytes.length).set(reqBytes);
-            const first = Number(this.e.bloodkit_session_exec(this.handle, inPtr, reqBytes.length, outPtr, outCap));
-            const res = this.readBufferedOutput(first, outPtr, outCap);
-            outPtr = res.ptr;
-            outCap = res.cap;
-            const parsed = JSON.parse(res.raw);
-            if (!parsed.ok) {
-                throw new Error(parsed.error ?? 'bloodkit session exec failed');
-            }
-            return {
-                exit_code: parsed.exit_code ?? 0,
-                stdout: parsed.stdout ?? '',
-                stderr: parsed.stderr ?? '',
-                changes: parsed.changes ?? [],
-                cwd: parsed.cwd ?? this.initialCwd,
-                stdout_truncated: Boolean(parsed.stdout_truncated),
-                stderr_truncated: Boolean(parsed.stderr_truncated),
-            };
+        const stdin = options.stdin ?? '';
+        if (this.usesBinaryAbi) {
+            return this.execBinarySync(script, stdin);
         }
-        finally {
-            this.e.blood_free(inPtr, inAllocLen);
-            this.e.blood_free(outPtr, outCap);
-        }
+        return this.execJsonFallbackSync(script, stdin);
     }
     async exec(script, options) {
         return this.execSync(script, options);
     }
     snapshotSync() {
         this.assertOpen();
-        let outCap = 256 * 1024;
-        let outPtr = this.e.blood_alloc(outCap, 16) >>> 0;
-        try {
-            const first = Number(this.e.bloodkit_session_snapshot(this.handle, outPtr, outCap));
-            const res = this.readBufferedOutput(first, outPtr, outCap);
-            outPtr = res.ptr;
-            outCap = res.cap;
-            const parsed = JSON.parse(res.raw);
-            if (!parsed.ok) {
-                throw new Error(parsed.error ?? 'bloodkit session snapshot failed');
-            }
-            return {
-                cwd: parsed.cwd ?? this.initialCwd,
-                files: parsed.files ?? [],
-                env: parsed.env ?? [],
-                cumulative_changes: parsed.cumulative_changes ?? parsed.changes ?? [],
-            };
+        const first = Number(this.e.bloodkit_session_snapshot(this.handle, this.outPtr, this.outCap));
+        const raw = this.readBufferedJsonOutput(first);
+        const parsed = JSON.parse(raw);
+        if (!parsed.ok) {
+            throw new Error(parsed.error ?? 'bloodkit session snapshot failed');
         }
-        finally {
-            this.e.blood_free(outPtr, outCap);
-        }
+        return {
+            cwd: parsed.cwd ?? this.initialCwd,
+            files: parsed.files ?? [],
+            env: parsed.env ?? [],
+            cumulative_changes: parsed.cumulative_changes ?? parsed.changes ?? [],
+        };
     }
     async snapshot() {
         return this.snapshotSync();
@@ -279,6 +352,14 @@ export class WasmBloodkitSession {
         this.closed = true;
         const h = this.handle;
         this.handle = 0n;
+        if (this.inPtr !== 0) {
+            this.e.blood_free(this.inPtr, this.inCap);
+            this.inPtr = 0;
+        }
+        if (this.outPtr !== 0) {
+            this.e.blood_free(this.outPtr, this.outCap);
+            this.outPtr = 0;
+        }
         if (h !== 0n) {
             this.e.bloodkit_session_destroy(h);
         }

@@ -289,3 +289,13 @@ export async function createNativeSession(
 ): Promise<NativeBloodkitSession> {
   return NativeBloodkitSession.create(config, options);
 }
+
+export {
+  NativeNapiSession,
+  createNapiSession,
+  defaultNapiAddonPath,
+  isNapiAvailable,
+  loadNapiAddon,
+  type BloodkitNapiAddon,
+  type NativeNapiOptions,
+} from './napi.js';

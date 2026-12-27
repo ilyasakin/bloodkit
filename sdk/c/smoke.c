@@ -27,6 +27,60 @@ static void assert_not_contains(const char *haystack, const char *needle, const 
     }
 }
 
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static int32_t read_i32_le(const uint8_t *p) {
+    uint32_t u = read_u32_le(p);
+    int32_t s;
+    memcpy(&s, &u, sizeof(s));
+    return s;
+}
+
+static uint8_t *exec_session_raw(uint64_t handle, const char *script, const char *stdin_str,
+                                 size_t initial_cap, size_t *out_len) {
+    size_t slen = strlen(script);
+    size_t ilen = strlen(stdin_str);
+    size_t req_len = 8u + slen + ilen;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) fail_msg("oom req");
+    write_u32_le(req, (uint32_t)slen);
+    write_u32_le(req + 4u, (uint32_t)ilen);
+    memcpy(req + 8u, script, slen);
+    memcpy(req + 8u + slen, stdin_str, ilen);
+
+    size_t cap = initial_cap > 0 ? initial_cap : 4096u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) fail_msg("oom raw buf");
+
+    int64_t n = bloodkit_session_exec_raw(handle, req, req_len, buf, cap);
+    free(req);
+    if (blood_last_trap_code() != 0) fail_msg("trap during bloodkit_session_exec_raw");
+
+    if (n < 0) {
+        size_t need = (size_t)(-n);
+        free(buf);
+        buf = (uint8_t *)malloc(need);
+        if (!buf) fail_msg("oom raw retry");
+        n = bloodkit_session_read_raw_output(handle, buf, need);
+        if (blood_last_trap_code() != 0) fail_msg("trap during bloodkit_session_read_raw_output");
+        if (n < 0) fail_msg("bloodkit_session_read_raw_output returned negative");
+    }
+    *out_len = (size_t)n;
+    return buf;
+}
+
 static char *exec_session(uint64_t handle, const char *req_json, size_t initial_cap) {
     size_t cap = initial_cap > 0 ? initial_cap : 4096;
     uint8_t *buf = (uint8_t *)malloc(cap + 1);
@@ -165,6 +219,103 @@ int main(void) {
     assert_contains(r5, "\"ok\":false", "destroyed handle returns ok:false");
     free(r5);
     printf("[pass] bloodkit_session_destroy (safe stale-handle rejection)\n");
+
+    /* 9. Zero-JSON Binary Wire ABI: bloodkit_session_exec_raw + bloodkit_session_read_raw_output */
+    {
+        const char *bin_cfg =
+            "{\"cwd\":\"/work\",\"files\":[{\"path\":\"old.txt\",\"content\":\"bye\\n\"}]}";
+        uint64_t bh = bloodkit_session_create((const uint8_t *)bin_cfg, strlen(bin_cfg));
+        if (blood_last_trap_code() != 0 || bh == 0) fail_msg("binary session create failed");
+
+        /* Normal buffer: mkdir, cd, stdin->stdout, create file, delete file */
+        size_t blen = 0;
+        uint8_t *raw = exec_session_raw(
+            bh,
+            "mkdir -p bin && cd bin && cat && echo ok > out.txt && rm ../old.txt",
+            "from-raw-stdin\n",
+            4096,
+            &blen);
+        if (blen < 24u) fail_msg("binary response < 24 bytes");
+        int32_t exit_code = read_i32_le(raw + 0u);
+        uint32_t flags = read_u32_le(raw + 4u);
+        uint32_t stdout_len = read_u32_le(raw + 8u);
+        uint32_t stderr_len = read_u32_le(raw + 12u);
+        uint32_t cwd_len = read_u32_le(raw + 16u);
+        uint32_t changes_count = read_u32_le(raw + 20u);
+
+        if (exit_code != 0) fail_msg("binary exec exit_code != 0");
+        if (flags != 0u) fail_msg("binary exec flags != 0");
+        if (changes_count != 2u) fail_msg("binary exec expected 2 changes");
+
+        size_t pos = 24u;
+        if (stdout_len != strlen("from-raw-stdin\n") ||
+            memcmp(raw + pos, "from-raw-stdin\n", stdout_len) != 0) {
+            fail_msg("binary exec stdout mismatch");
+        }
+        pos += stdout_len;
+        if (stderr_len != 0u) fail_msg("binary exec expected empty stderr");
+        pos += stderr_len;
+        if (cwd_len != strlen("/work/bin") ||
+            memcmp(raw + pos, "/work/bin", cwd_len) != 0) {
+            fail_msg("binary exec cwd mismatch");
+        }
+        pos += cwd_len;
+
+        /* Change 0: bin/out.txt created */
+        uint32_t c0_plen = read_u32_le(raw + pos);
+        uint8_t c0_del = raw[pos + 4u];
+        uint8_t c0_enc = raw[pos + 5u];
+        uint32_t c0_clen = read_u32_le(raw + pos + 6u);
+        pos += 10u;
+        if (c0_del != 0u || c0_enc != 0u || c0_plen != 11u ||
+            memcmp(raw + pos, "bin/out.txt", 11u) != 0) {
+            fail_msg("binary exec change 0 path/flags mismatch");
+        }
+        pos += c0_plen;
+        if (c0_clen != 3u || memcmp(raw + pos, "ok\n", 3u) != 0) {
+            fail_msg("binary exec change 0 content mismatch");
+        }
+        pos += c0_clen;
+
+        /* Change 1: old.txt deleted */
+        uint32_t c1_plen = read_u32_le(raw + pos);
+        uint8_t c1_del = raw[pos + 4u];
+        uint32_t c1_clen = read_u32_le(raw + pos + 6u);
+        pos += 10u;
+        if (c1_del != 1u || c1_clen != 0u || c1_plen != 7u ||
+            memcmp(raw + pos, "old.txt", 7u) != 0) {
+            fail_msg("binary exec change 1 delete mismatch");
+        }
+        pos += c1_plen + c1_clen;
+        if (pos != blen) fail_msg("binary exec trailing bytes mismatch");
+        free(raw);
+
+        /* Tiny buffer (12 bytes) exercises bloodkit_session_read_raw_output strictly once */
+        size_t blen2 = 0;
+        uint8_t *raw2 = exec_session_raw(
+            bh,
+            "echo tick >> out.txt && cat out.txt",
+            "",
+            12,
+            &blen2);
+        if (blen2 < 24u || read_i32_le(raw2) != 0) fail_msg("binary tiny-buf exec failed");
+        uint32_t out2_len = read_u32_le(raw2 + 8u);
+        if (out2_len != strlen("ok\ntick\n") ||
+            memcmp(raw2 + 24u, "ok\ntick\n", out2_len) != 0) {
+            fail_msg("binary tiny-buf exactly-once mismatch");
+        }
+        free(raw2);
+
+        /* Stale handle returns error flag bit 2 */
+        if (bloodkit_session_destroy(bh) != 1) fail_msg("binary session destroy failed");
+        size_t blen3 = 0;
+        uint8_t *raw3 = exec_session_raw(bh, "echo stale", "", 256, &blen3);
+        if (blen3 < 24u || (read_u32_le(raw3 + 4u) & 4u) == 0u) {
+            fail_msg("binary stale handle did not set error flag bit 2");
+        }
+        free(raw3);
+        printf("[pass] #9 Zero-JSON Binary ABI (bloodkit_session_exec_raw + read_raw_output + stale handle)\n");
+    }
 
     blood_thread_leave();
     printf("ALL C ABI SMOKE TESTS PASSED\n");

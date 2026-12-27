@@ -85,6 +85,7 @@ pub struct Session {
     config: SessionConfig
     state: ShellState
     pending_output: str
+    pending_raw_output: Vec<u8> = []
 }
 
 pub fn Session.new(cfg: SessionConfig) -> Session {
@@ -109,6 +110,7 @@ pub fn Session.new(cfg: SessionConfig) -> Session {
         config: saved_cfg
         state: st
         pending_output: ""
+        pending_raw_output: []
     }
 }
 
@@ -159,8 +161,10 @@ pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
         }
     }
 
+    // HOOK: vfs-journal-begin
     let before_files = s.state.vfs.files.clone()
     let res = s.state.eval_program(prog, req.stdin)
+    // HOOK: vfs-journal-finish
     let changes = diff_file_maps(s.state.vfs.root, before_files, s.state.vfs.files)
     RunResponse {
         exit_code: res.exit_code
@@ -182,6 +186,7 @@ pub fn Session.reset(mut s: Session) -> () {
         s.config.virtual_epoch
     )
     s.pending_output = ""
+    s.pending_raw_output.clear()
 }
 
 pub fn Session.snapshot(s: Session) -> SessionSnapshot {
@@ -239,6 +244,141 @@ pub fn Session.take_pending_output(mut s: Session) -> str {
 
 pub fn Session.pending_output_len(s: Session) -> u64 {
     s.pending_output.len()
+}
+
+pub fn Session.set_pending_raw_output(mut s: Session, move out: Vec<u8>) -> () {
+    s.pending_raw_output = out
+}
+
+pub fn Session.take_pending_raw_output(mut s: Session) -> Vec<u8> {
+    std.mem.replace<Vec<u8>>(mut s.pending_raw_output, [])
+}
+
+pub fn Session.pending_raw_output_len(s: Session) -> u64 {
+    s.pending_raw_output.len()
+}
+
+pub fn Session.clear_pending_raw_output(mut s: Session) -> () {
+    s.pending_raw_output.clear()
+}
+
+// Binary wire response header (24 bytes, all little-endian):
+//   [0..4]   exit_code:     i32 LE
+//   [4..8]   flags:         u32 LE (bit0=stdout_truncated, bit1=stderr_truncated, bit2=error)
+//   [8..12]  stdout_len:    u32 LE
+//   [12..16] stderr_len:    u32 LE
+//   [16..20] cwd_len:       u32 LE
+//   [20..24] changes_count: u32 LE
+// Body:
+//   [stdout bytes][stderr bytes][cwd bytes]
+//   followed by changes_count entries, each:
+//     [path_len: u32 LE][deleted: u8][encoding: u8 (0=utf8, 1=base64, 2=hex)][content_len: u32 LE][path bytes][content bytes]
+pub fn encode_raw_exec_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
+    let total = 24 + err_msg.len() + cwd.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(std.i32.cast_unsigned(exit_code))
+    out.push_u32_le(4u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(err_msg.len().to_u32())
+    out.push_u32_le(cwd.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_str(err_msg)
+    out.push_str(cwd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_raw_exec_response(resp: RunResponse, cwd: str) -> Vec<u8> {
+    let total: u64 = 24 + resp.stdout.len() + resp.stderr.len() + cwd.len()
+    for ch in resp.changes {
+        total += 10 + ch.path.len()
+        if !ch.deleted {
+            total += ch.content.len()
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    let flags: u32 = (if resp.stdout_truncated { 1u32 } else { 0u32 })
+        | (if resp.stderr_truncated { 2u32 } else { 0u32 })
+    out.push_u32_le(std.i32.cast_unsigned(resp.exit_code))
+    out.push_u32_le(flags)
+    out.push_u32_le(resp.stdout.len().to_u32())
+    out.push_u32_le(resp.stderr.len().to_u32())
+    out.push_u32_le(cwd.len().to_u32())
+    out.push_u32_le(resp.changes.len().to_u32())
+    out.push_str(resp.stdout)
+    out.push_str(resp.stderr)
+    out.push_str(cwd)
+    for ch in resp.changes {
+        out.push_u32_le(ch.path.len().to_u32())
+        if ch.deleted {
+            out.push_byte(1u8)
+            out.push_byte(0u8)
+            out.push_u32_le(0u32)
+            out.push_str(ch.path)
+        } else {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_u32_le(ch.content.len().to_u32())
+            out.push_str(ch.path)
+            out.push_str(ch.content)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Session.exec_raw_owned(mut s: Session, move script: str, move stdin: str) -> Vec<u8> {
+    let resp = s.exec(ExecRequest { script, stdin })
+    encode_raw_exec_response(resp, s.state.cwd)
+}
+
+pub fn Session.exec_raw_parts(mut s: Session, script: str, stdin: str) -> Vec<u8> {
+    s.exec_raw_owned(script.clone(), stdin.clone())
+}
+
+// Binary wire request format (all little-endian):
+//   [script_len: u32 LE][stdin_len: u32 LE][script UTF-8 bytes][stdin UTF-8 bytes]
+pub fn Session.exec_raw_binary(mut s: Session, input: [u8]) -> Vec<u8> {
+    if input.len() < 8 {
+        return encode_raw_exec_error(
+            2,
+            "bloodkit: malformed binary exec request (truncated header)\n",
+            s.state.cwd
+        )
+    }
+    let script_len = std.bytes.load_u32_le(input, 0).to_u64()
+    let stdin_len = std.bytes.load_u32_le(input, 4).to_u64()
+    let body_len = input.len() - 8
+    if script_len > body_len || stdin_len > body_len - script_len || script_len + stdin_len != body_len {
+        return encode_raw_exec_error(
+            2,
+            "bloodkit: malformed binary exec request (length mismatch)\n",
+            s.state.cwd
+        )
+    }
+    let script_end = 8 + script_len
+    let script = try {
+        std.text.from_utf8_slice(input[8..script_end])?
+    } catch {
+        std.Malformed { .. } => {
+            return encode_raw_exec_error(
+                2,
+                "bloodkit: invalid UTF-8 script in binary exec request\n",
+                s.state.cwd
+            )
+        }
+    }
+    let stdin_end = script_end + stdin_len
+    let stdin = try {
+        std.text.from_utf8_slice(input[script_end..stdin_end])?
+    } catch {
+        std.Malformed { .. } => {
+            return encode_raw_exec_error(
+                2,
+                "bloodkit: invalid UTF-8 stdin in binary exec request\n",
+                s.state.cwd
+            )
+        }
+    }
+    s.exec_raw_owned(move script, move stdin)
 }
 
 pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
@@ -528,4 +668,130 @@ test "session enforces limits policy virtual_epoch and binary base64 files" {
         false
     }
     assert found_bin
+}
+
+priv fn make_raw_exec_req(script: str, stdin: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8 + script.len() + stdin.len())
+    b.push_u32_le(script.len().to_u32())
+    b.push_u32_le(stdin.len().to_u32())
+    b.push_str(script)
+    b.push_str(stdin)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "session binary wire abi roundtrip stdout stderr truncation changes and errors" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [
+            FileEntry { path: "seed.txt", content: "old\n" }
+            FileEntry { path: "remove_me.txt", content: "bye\n" }
+        ]
+        limits: SandboxLimits { max_output_bytes: 64 }
+    })
+
+    // 1. Create, modify, delete, stderr, stdin, and cwd change in one binary call
+    let req1 = make_raw_exec_req(
+        "mkdir -p dir && cd dir && cat && echo new > a.txt && echo mod > ../seed.txt && rm ../remove_me.txt && echo err_msg >&2",
+        "hello-stdin\n"
+    )
+    let raw1 = s.exec_raw_binary(req1.view_of())
+    let v1 = raw1.view_of()
+    assert v1.len() >= 24
+
+    let exit_code1 = std.bytes.load_i32_le(v1, 0)
+    let flags1 = std.bytes.load_u32_le(v1, 4)
+    let stdout_len1 = std.bytes.load_u32_le(v1, 8).to_u64()
+    let stderr_len1 = std.bytes.load_u32_le(v1, 12).to_u64()
+    let cwd_len1 = std.bytes.load_u32_le(v1, 16).to_u64()
+    let changes_cnt1 = std.bytes.load_u32_le(v1, 20).to_u64()
+
+    assert exit_code1 == 0
+    assert flags1 == 0u32
+    let p: u64 = 24
+    let out1 = std.text.from_utf8_slice(v1[p..(p + stdout_len1)])?
+    p += stdout_len1
+    let err1 = std.text.from_utf8_slice(v1[p..(p + stderr_len1)])?
+    p += stderr_len1
+    let cwd1 = std.text.from_utf8_slice(v1[p..(p + cwd_len1)])?
+    p += cwd_len1
+
+    assert out1 == "hello-stdin\n"
+    assert err1 == "err_msg\n"
+    assert cwd1 == "/work/dir"
+    assert changes_cnt1 == 3
+
+    // Verify sorted change entries: dir/a.txt (create), remove_me.txt (delete), seed.txt (modify)
+    let c0_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c0_del = v1[p + 4]
+    let c0_enc = v1[p + 5]
+    let c0_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c0_path = std.text.from_utf8_slice(v1[p..(p + c0_plen)])?
+    p += c0_plen
+    let c0_body = std.text.from_utf8_slice(v1[p..(p + c0_clen)])?
+    p += c0_clen
+    assert c0_path == "dir/a.txt"
+    assert c0_del == 0u8
+    assert c0_enc == 0u8
+    assert c0_body == "new\n"
+
+    let c1_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c1_del = v1[p + 4]
+    let c1_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c1_path = std.text.from_utf8_slice(v1[p..(p + c1_plen)])?
+    p += c1_plen + c1_clen
+    assert c1_path == "remove_me.txt"
+    assert c1_del == 1u8
+    assert c1_clen == 0
+
+    let c2_plen = std.bytes.load_u32_le(v1, p).to_u64()
+    let c2_del = v1[p + 4]
+    let c2_clen = std.bytes.load_u32_le(v1, p + 6).to_u64()
+    p += 10
+    let c2_path = std.text.from_utf8_slice(v1[p..(p + c2_plen)])?
+    p += c2_plen
+    let c2_body = std.text.from_utf8_slice(v1[p..(p + c2_clen)])?
+    p += c2_clen
+    assert c2_path == "seed.txt"
+    assert c2_del == 0u8
+    assert c2_body == "mod\n"
+    assert p == v1.len()
+
+    // 2. Truncation flags via exec_raw_parts
+    let raw2 = s.exec_raw_parts("seq 1 50; seq 1 50 >&2", "")
+    let v2 = raw2.view_of()
+    let flags2 = std.bytes.load_u32_le(v2, 4)
+    let stdout_len2 = std.bytes.load_u32_le(v2, 8).to_u64()
+    let stderr_len2 = std.bytes.load_u32_le(v2, 12).to_u64()
+    assert (flags2 & 1u32) == 1u32
+    assert (flags2 & 2u32) == 2u32
+    assert (flags2 & 4u32) == 0u32
+    assert stdout_len2 == 64
+    assert stderr_len2 == 64
+
+    // 3. Non-zero exit code
+    let raw3 = s.exec_raw_parts("false", "")
+    assert std.bytes.load_i32_le(raw3.view_of(), 0) == 1
+
+    // 4. Malformed binary requests return structured error frames (flags bit 2 set)
+    let trunc_req: Vec<u8> = [1u8, 2u8, 3u8]
+    let err_trunc = s.exec_raw_binary(trunc_req.view_of())
+    assert std.bytes.load_i32_le(err_trunc.view_of(), 0) == 2
+    assert (std.bytes.load_u32_le(err_trunc.view_of(), 4) & 4u32) == 4u32
+
+    let bad_len_req: Vec<u8> = [99u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 'a']
+    let err_len = s.exec_raw_binary(bad_len_req.view_of())
+    assert (std.bytes.load_u32_le(err_len.view_of(), 4) & 4u32) == 4u32
+
+    let bad_utf8_req: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xfeu8]
+    let err_utf8 = s.exec_raw_binary(bad_utf8_req.view_of())
+    assert (std.bytes.load_u32_le(err_utf8.view_of(), 4) & 4u32) == 4u32
+
+    // 5. Pending raw output buffer helpers
+    s.set_pending_raw_output(move raw3)
+    assert s.pending_raw_output_len() >= 24
+    let taken = s.take_pending_raw_output()
+    assert taken.len() >= 24
+    assert s.pending_raw_output_len() == 0
 }

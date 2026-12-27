@@ -2,8 +2,9 @@
 
 Zero-dependency TypeScript/ESM SDK for **bloodkit** — a pure-Blood (`caps: []`) sandboxed Bash interpreter and in-memory VFS that runs identically in:
 
-- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`)
-- **Node.js via Native CLI NDJSON sessions** (`dist/bloodkit --session-ndjson`)
+- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`) — defaults to the **Zero-JSON Binary ABI** (`bloodkit_session_exec_raw`) with persistent reusable Wasm scratch buffers (zero per-call alloc/free, automatic fallback to JSON on older `.wasm` builds)
+- **Node.js via In-Process Native N-API Addon** (`backend: 'napi'`, `dist/bloodkit_napi.node`) — zero subprocesses, zero pipe syscalls, zero JSON on `exec()`
+- **Node.js via Native CLI NDJSON sessions** (`backend: 'native'`, `dist/bloodkit --session-ndjson`)
 
 ## Quick Start
 

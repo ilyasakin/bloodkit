@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   BloodkitWasm,
+  NativeNapiSession,
   createSession,
+  isNapiAvailable,
   runOnce,
 } from '../lib/index.js';
 
@@ -246,5 +248,113 @@ test('5. Multiple concurrent Wasm sessions are fully isolated + ArrayBuffer load
   } finally {
     await sA.close();
     await sB.close();
+  }
+});
+
+test('6. Wasm Zero-JSON Binary ABI active + persistent scratch growth + JSON fallback compatibility', async () => {
+  const wasm = await BloodkitWasm.load(wasmPath);
+  assert.equal(wasm.supportsBinaryAbi, true, 'rebuilt bloodkit.wasm must export Zero-JSON Binary ABI');
+
+  const sess = wasm.createSession({
+    cwd: '/work',
+    limits: { max_output_bytes: 96 },
+  });
+  assert.equal(sess.usesBinaryAbi, true);
+  try {
+    // Large input (> 64 KiB) forces persistent inBuf growth cleanly
+    const bigStdin = 'line-of-text\n'.repeat(6000);
+    assert.ok(bigStdin.length > 65536);
+    const rBig = sess.execSync('wc -l', { stdin: bigStdin });
+    assert.equal(rBig.exit_code, 0);
+    assert.equal(rBig.stdout.trim(), '6000');
+
+    // Truncation flags decoded accurately from binary header
+    const rTrunc = sess.execSync('seq 1 100; seq 1 100 >&2');
+    assert.equal(rTrunc.exit_code, 0);
+    assert.equal(rTrunc.stdout_truncated, true);
+    assert.equal(rTrunc.stderr_truncated, true);
+    assert.equal(rTrunc.stdout.length, 96);
+    assert.equal(rTrunc.stderr.length, 96);
+  } finally {
+    sess.closeSync();
+  }
+
+  // Verify automatic fallback to JSON ABI when bloodkit_session_exec_raw is absent
+  const wasmBytes = readFileSync(wasmPath);
+  const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+  const legacyExports = { ...instance.exports };
+  delete legacyExports.bloodkit_session_exec_raw;
+  delete legacyExports.bloodkit_session_read_raw_output;
+  const legacyWasm = new BloodkitWasm({ exports: legacyExports });
+  assert.equal(legacyWasm.supportsBinaryAbi, false);
+  const legacySess = legacyWasm.createSession({ cwd: '/work' });
+  assert.equal(legacySess.usesBinaryAbi, false);
+  try {
+    const lr = legacySess.execSync('echo fallback-ok > f.txt && cat f.txt');
+    assert.equal(lr.exit_code, 0);
+    assert.equal(lr.stdout, 'fallback-ok\n');
+    assert.deepEqual(lr.changes, [{ path: 'f.txt', deleted: false, content: 'fallback-ok\n' }]);
+  } finally {
+    legacySess.closeSync();
+  }
+});
+
+test('7. In-process Native N-API session (backend: "napi") + 3-way parity (Wasm Binary == N-API == Native NDJSON)', async () => {
+  const available = await isNapiAvailable();
+  assert.equal(available, true, 'expected dist/bloodkit_napi.node (run ./sdk/native/build.sh)');
+
+  const cfg = {
+    cwd: '/work',
+    files: {
+      'hello.txt': 'alpha\nbeta\ngamma\n',
+      'drop.txt': 'remove me\n',
+    },
+    env: { TAG: '3way' },
+  };
+
+  const wasm = await BloodkitWasm.load(wasmPath);
+  const wasmSess = await createSession(cfg, { backend: 'wasm', wasm });
+  const napiSess = await createSession(cfg, { backend: 'napi' });
+  const ndjsonSess = await createSession(cfg, { backend: 'native', binaryPath: nativeBin });
+
+  assert.equal(napiSess instanceof NativeNapiSession, true);
+  assert.equal(napiSess.backend, 'napi');
+
+  const steps = [
+    { script: 'mkdir -p sub && cd sub && export V=42 && grep -n beta ../hello.txt > found.txt && rm ../drop.txt' },
+    { script: 'pwd && echo "$TAG:$V" && cat found.txt', stdin: '' },
+    { script: 'tr a-z A-Z', stdin: 'turbo-napi\n' },
+    { script: 'false; echo rc=$?' },
+  ];
+
+  try {
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i];
+      const wRes = await wasmSess.exec(s.script, { stdin: s.stdin });
+      const pRes = await napiSess.exec(s.script, { stdin: s.stdin });
+      const nRes = await ndjsonSess.exec(s.script, { stdin: s.stdin });
+      assert.equal(JSON.stringify(pRes), JSON.stringify(wRes), `step ${i + 1}: N-API != Wasm`);
+      assert.equal(JSON.stringify(pRes), JSON.stringify(nRes), `step ${i + 1}: N-API != NDJSON`);
+    }
+
+    const wSnap = await wasmSess.snapshot();
+    const pSnap = await napiSess.snapshot();
+    const nSnap = await ndjsonSess.snapshot();
+    assert.equal(JSON.stringify(pSnap), JSON.stringify(wSnap), 'snapshot: N-API != Wasm');
+    assert.equal(JSON.stringify(pSnap), JSON.stringify(nSnap), 'snapshot: N-API != NDJSON');
+
+    await wasmSess.reset();
+    await napiSess.reset();
+    await ndjsonSess.reset();
+
+    const wAfter = await wasmSess.exec('pwd && cat drop.txt && echo "[$V]"');
+    const pAfter = await napiSess.exec('pwd && cat drop.txt && echo "[$V]"');
+    const nAfter = await ndjsonSess.exec('pwd && cat drop.txt && echo "[$V]"');
+    assert.equal(JSON.stringify(pAfter), JSON.stringify(wAfter));
+    assert.equal(JSON.stringify(pAfter), JSON.stringify(nAfter));
+  } finally {
+    await wasmSess.close();
+    await napiSess.close();
+    await ndjsonSess.close();
   }
 });

@@ -35,3 +35,4 @@ export declare class NativeBloodkitSession implements BloodkitSession {
     close(): Promise<void>;
 }
 export declare function createNativeSession(config?: SessionConfig, options?: NativeBackendOptions): Promise<NativeBloodkitSession>;
+export { NativeNapiSession, createNapiSession, defaultNapiAddonPath, isNapiAvailable, loadNapiAddon, type BloodkitNapiAddon, type NativeNapiOptions, } from './napi.js';
