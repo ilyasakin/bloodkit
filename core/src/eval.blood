@@ -57,13 +57,31 @@ priv fn EvalResult.err(exit_code: i32, stderr: str) -> EvalResult {
     EvalResult { exit_code, stdout: "", stderr: stderr.clone(), flow: FlowKind.None }
 }
 
-priv fn EvalResult.from_cmd(res: CmdResult) -> EvalResult {
+priv fn EvalResult.from_cmd(move res: CmdResult) -> EvalResult {
     let flow = if res.should_exit {
         FlowKind.Exit { code: res.exit_code }
     } else {
         FlowKind.None
     }
-    EvalResult { exit_code: res.exit_code, stdout: res.stdout.clone(), stderr: res.stderr.clone(), flow }
+    EvalResult { exit_code: res.exit_code, stdout: res.stdout, stderr: res.stderr, flow }
+}
+
+priv fn push_bounded_bytes(mut dst: std.bytes.Bytes, chunk: str, max_bytes: u64, mut truncated: bool) -> () {
+    if chunk.is_empty() {
+        return
+    }
+    if dst.len() >= max_bytes {
+        truncated = true
+        return
+    }
+    let avail = max_bytes - dst.len()
+    if chunk.len() <= avail {
+        dst.push_str(chunk)
+    } else {
+        let cut = chunk.floor_char_boundary(avail)
+        dst.push_str_range(chunk, 0, cut)
+        truncated = true
+    }
 }
 
 pub struct ShellState {
@@ -111,6 +129,7 @@ pub struct ShellState {
     gate_find_options: GateFindOptions = GateFindOptions {}
     gate_option_notes: Map<str, Set<str>> = Map.new<str, Set<str>>()
     gate_limit_hit: Option<str> = .None
+    script_cache: Map<str, Program> = Map.new<str, Program>()
 }
 
 pub fn ShellState.new(cwd: str, files: Vec<FileEntry>, env: Vec<EnvEntry>) -> ShellState {
@@ -135,7 +154,7 @@ pub fn ShellState.new_with_config(
         limits.effective_max_file_size(),
         limits.effective_max_file_count()
     )
-    vfs.set_read_only(policy.read_only_paths.clone(), policy.read_only_prefixes.clone())
+    vfs.set_read_only(policy.read_only_paths, policy.read_only_prefixes)
     let sip_key = derive_sip_key(norm_cwd, virtual_epoch)
     let vars = Map.new<str, str>()
     let secure_vars = std.SecureMap.with_key<str, str>(sip_key)
@@ -204,7 +223,7 @@ pub fn ShellState.configure(
         limits.effective_max_file_size(),
         limits.effective_max_file_count()
     )
-    st.vfs.set_read_only(policy.read_only_paths.clone(), policy.read_only_prefixes.clone())
+    st.vfs.set_read_only(policy.read_only_paths, policy.read_only_prefixes)
 }
 
 priv fn ShellState.clone_for_subshell(mut st: ShellState) -> ShellState {
@@ -282,14 +301,72 @@ priv fn ShellState.restore_vfs_from_subshell(mut st: ShellState, mut sub: ShellS
     }
 }
 
+pub fn ShellState.eval_script_cached(mut st: ShellState, script: str, stdin: str) -> CmdResult {
+    let cache = std.mem.replace(mut st.script_cache, Map.new<str, Program>())
+    if cache.get_view(script) is .Some(prog) {
+        let res = st.eval_program(prog, stdin)
+        st.script_cache = cache
+        return res
+    }
+    let tokens = try {
+        tokenize(script)?
+    } catch {
+        LexError { message } => {
+            st.script_cache = cache
+            st.last_status = 2
+            return CmdResult {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: syntax error: $message\n"
+            }
+        }
+    }
+    let prog = try {
+        parse(tokens)?
+    } catch {
+        ParseError { message } => {
+            st.script_cache = cache
+            st.last_status = 2
+            return CmdResult {
+                exit_code: 2
+                stdout: ""
+                stderr: "bloodkit: $message\n"
+            }
+        }
+    }
+    if script.len() <= 4096 {
+        if cache.len() >= 64 {
+            cache.clear()
+        }
+        cache.insert(script.clone(), prog)
+        let res = if cache.get_view(script) is .Some(cached_prog) {
+            st.eval_program(cached_prog, stdin)
+        } else {
+            CmdResult { exit_code: 0, stdout: "", stderr: "" }
+        }
+        st.script_cache = cache
+        return res
+    }
+    st.script_cache = cache
+    st.eval_program(prog, stdin)
+}
+
 pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) -> CmdResult {
     st.stdout_truncated = false
     st.stderr_truncated = false
     let sb = StdinBuf { data: stdin.clone(), pos: 0 }
     let res = st.eval_list(prog, mut sb, false)
     let max_out = st.limits.effective_max_output_bytes()
-    let final_out = truncate_str_bounded(res.stdout, max_out, mut st.stdout_truncated)
-    let final_err = truncate_str_bounded(res.stderr, max_out, mut st.stderr_truncated)
+    let final_out = if res.stdout.len() <= max_out {
+        res.stdout
+    } else {
+        truncate_str_bounded(res.stdout, max_out, mut st.stdout_truncated)
+    }
+    let final_err = if res.stderr.len() <= max_out {
+        res.stderr
+    } else {
+        truncate_str_bounded(res.stderr, max_out, mut st.stderr_truncated)
+    }
     let should_exit = res.flow is FlowKind.Exit { .. }
     CmdResult {
         exit_code: res.exit_code
@@ -300,11 +377,30 @@ pub fn ShellState.eval_program(mut st: ShellState, prog: Program, stdin: str) ->
 }
 
 priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf, in_cond: bool) -> EvalResult {
-    let total_out = ""
-    let total_err = ""
+    let count = prog.items.len()
+    if count == 0 {
+        return EvalResult.code(0)
+    }
+    // Fast path for single-item command list (avoids output buffer alloc & copy!)
+    if count == 1 && (prog.items[0].op is ListOp.Seq) {
+        let pl_negated = prog.items[0].pipeline.negated
+        let res = st.eval_pipeline(prog.items[0].pipeline, mut sb, in_cond)
+        st.last_status = res.exit_code
+        if st.opt_errexit && res.exit_code != 0 && !in_cond && !pl_negated && (res.flow is FlowKind.None) {
+            return EvalResult {
+                exit_code: res.exit_code
+                stdout: res.stdout
+                stderr: res.stderr
+                flow: FlowKind.Exit { code: res.exit_code }
+            }
+        }
+        return res
+    }
+
+    let total_out = std.bytes.Bytes.with_capacity(128)
+    let total_err = std.bytes.Bytes.new()
     let max_out = st.limits.effective_max_output_bytes()
     let status: i32 = 0
-    let count = prog.items.len()
     for idx in 0..count {
         let op = prog.items[idx].op
         let should_run = match op {
@@ -323,11 +419,10 @@ priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf
         } else {
             false
         }
-        let pl = prog.items[idx].pipeline.clone()
-        let pl_negated = pl.negated
-        let res = st.eval_pipeline(pl, mut sb, in_cond || next_is_bool)
-        push_bounded_str(mut total_out, res.stdout, max_out, mut st.stdout_truncated)
-        push_bounded_str(mut total_err, res.stderr, max_out, mut st.stderr_truncated)
+        let pl_negated = prog.items[idx].pipeline.negated
+        let res = st.eval_pipeline(prog.items[idx].pipeline, mut sb, in_cond || next_is_bool)
+        push_bounded_bytes(mut total_out, res.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_bytes(mut total_err, res.stderr, max_out, mut st.stderr_truncated)
         status = res.exit_code
         st.last_status = status
         match res.flow {
@@ -335,8 +430,8 @@ priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf
             _ => {
                 return EvalResult {
                     exit_code: status
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: res.flow
                 }
             }
@@ -344,16 +439,16 @@ priv fn ShellState.eval_list(mut st: ShellState, prog: Program, mut sb: StdinBuf
         if st.opt_errexit && status != 0 && !in_cond && !next_is_bool && !pl_negated {
             return EvalResult {
                 exit_code: status
-                stdout: total_out
-                stderr: total_err
+                stdout: total_out.into_str_lossy()
+                stderr: total_err.into_str_lossy()
                 flow: FlowKind.Exit { code: status }
             }
         }
     }
     EvalResult {
         exit_code: status
-        stdout: total_out
-        stderr: total_err
+        stdout: total_out.into_str_lossy()
+        stderr: total_err.into_str_lossy()
         flow: FlowKind.None
     }
 }
@@ -364,7 +459,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
         return EvalResult.code(0)
     }
     if count == 1 {
-        let res = st.eval_command(pl.commands[0].clone(), mut sb, in_cond || pl.negated)
+        let res = st.eval_command(pl.commands[0], mut sb, in_cond || pl.negated)
         let final_code = if pl.negated {
             if res.exit_code == 0 { 1 } else { 0 }
         } else {
@@ -380,25 +475,26 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
 
     // Multi-stage pipeline: each stage runs in a subshell (shared VFS, isolated vars/cwd)
     let cur_in = sb.remaining()
-    let combined_err = ""
+    let combined_err = std.bytes.Bytes.new()
     let last_out = ""
     let last_code: i32 = 0
     let pipefail_code: i32 = 0
+    let max_out = st.limits.effective_max_output_bytes()
     for idx in 0..count {
         st.steps += 1
         if st.steps > st.max_steps {
             st.gate_limit_hit = .Some("execution step limit exceeded")
-            combined_err.push("bloodkit: execution step limit exceeded\n")
+            combined_err.push_str("bloodkit: execution step limit exceeded\n")
             return EvalResult {
                 exit_code: 126
                 stdout: ""
-                stderr: combined_err
+                stderr: combined_err.into_str_lossy()
                 flow: FlowKind.Exit { code: 126 }
             }
         }
         let sub_st = st.clone_for_subshell()
         let stage_sb = StdinBuf { data: cur_in.clone(), pos: 0 }
-        let res = sub_st.eval_command(pl.commands[idx].clone(), mut stage_sb, in_cond || pl.negated)
+        let res = sub_st.eval_command(pl.commands[idx], mut stage_sb, in_cond || pl.negated)
         st.restore_vfs_from_subshell(mut sub_st)
 
         let pipe_err = idx < pl.pipe_stderr.len() && pl.pipe_stderr[idx]
@@ -407,8 +503,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
             merged.push(res.stderr)
             cur_in = merged
         } else {
-            let max_out = st.limits.effective_max_output_bytes()
-            push_bounded_str(mut combined_err, res.stderr, max_out, mut st.stderr_truncated)
+            push_bounded_bytes(mut combined_err, res.stderr, max_out, mut st.stderr_truncated)
             cur_in = res.stdout.clone()
         }
         last_out = res.stdout
@@ -426,7 +521,7 @@ priv fn ShellState.eval_pipeline(mut st: ShellState, pl: Pipeline, mut sb: Stdin
     EvalResult {
         exit_code: final_code
         stdout: last_out
-        stderr: combined_err
+        stderr: combined_err.into_str_lossy()
         flow: FlowKind.None
     }
 }
@@ -590,8 +685,11 @@ priv fn ShellState.eval_for_in(
         }
     }
 
-    let total_out = ""
-    let total_err = exp_err
+    let total_out = std.bytes.Bytes.with_capacity(128)
+    let total_err = std.bytes.Bytes.new()
+    if !exp_err.is_empty() {
+        total_err.push_str(exp_err)
+    }
     let max_out = st.limits.effective_max_output_bytes()
     let max_iters = st.limits.effective_max_loop_iters()
     let last_code: i32 = 0
@@ -601,20 +699,20 @@ priv fn ShellState.eval_for_in(
         if st.steps > st.max_steps {
             st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
             st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         st.set_scalar(var_name, item)
         let bres = st.eval_list(body, mut sb, in_cond)
-        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
-        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
+        push_bounded_bytes(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_bytes(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -627,8 +725,8 @@ priv fn ShellState.eval_for_in(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: 0
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: FlowKind.Break { levels: levels - 1 }
                 }
             }
@@ -639,8 +737,8 @@ priv fn ShellState.eval_for_in(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: 0
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: FlowKind.Continue { levels: levels - 1 }
                 }
             }
@@ -648,8 +746,8 @@ priv fn ShellState.eval_for_in(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: last_code
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: other
                 }
             }
@@ -658,8 +756,8 @@ priv fn ShellState.eval_for_in(
     st.loop_depth -= 1
     EvalResult {
         exit_code: last_code
-        stdout: total_out
-        stderr: total_err
+        stdout: total_out.into_str_lossy()
+        stderr: total_err.into_str_lossy()
         flow: FlowKind.None
     }
 }
@@ -673,18 +771,24 @@ priv fn ShellState.eval_for_arith(
     mut sb: StdinBuf,
     in_cond: bool
 ) -> EvalResult {
-    let total_out = ""
-    let total_err = ""
+    let total_out = std.bytes.Bytes.with_capacity(128)
+    let total_err = std.bytes.Bytes.new()
+    let arith_err = ""
     let max_out = st.limits.effective_max_output_bytes()
     let max_iters = st.limits.effective_max_loop_iters()
     let init_trim = init.trim()
     if !init_trim.is_empty() {
-        match st.eval_arith_str(init_trim, mut total_err) {
+        match st.eval_arith_str(init_trim, mut arith_err) {
             .Err(msg) => {
-                total_err.push("bloodkit: $msg\n")
-                return EvalResult.err(1, total_err)
+                arith_err.push("bloodkit: $msg\n")
+                return EvalResult.err(1, arith_err)
             }
-            .Ok(_) => {}
+            .Ok(_) => {
+                if !arith_err.is_empty() {
+                    push_bounded_bytes(mut total_err, arith_err, max_out, mut st.stderr_truncated)
+                    arith_err = ""
+                }
+            }
         }
     }
 
@@ -697,24 +801,29 @@ priv fn ShellState.eval_for_arith(
         if st.steps > st.max_steps {
             st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
             st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         if !cond_trim.is_empty() {
-            match st.eval_arith_str(cond_trim, mut total_err) {
+            match st.eval_arith_str(cond_trim, mut arith_err) {
                 .Err(msg) => {
                     st.loop_depth -= 1
-                    total_err.push("bloodkit: $msg\n")
-                    return EvalResult.err(1, total_err)
+                    push_bounded_bytes(mut total_err, arith_err, max_out, mut st.stderr_truncated)
+                    push_bounded_bytes(mut total_err, "bloodkit: $msg\n", max_out, mut st.stderr_truncated)
+                    return EvalResult.err(1, total_err.into_str_lossy())
                 }
                 .Ok(val) => {
+                    if !arith_err.is_empty() {
+                        push_bounded_bytes(mut total_err, arith_err, max_out, mut st.stderr_truncated)
+                        arith_err = ""
+                    }
                     if val == 0 {
                         break
                     }
@@ -722,8 +831,8 @@ priv fn ShellState.eval_for_arith(
             }
         }
         let bres = st.eval_list(body, mut sb, in_cond)
-        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
-        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
+        push_bounded_bytes(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_bytes(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -736,8 +845,8 @@ priv fn ShellState.eval_for_arith(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: 0
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: FlowKind.Break { levels: levels - 1 }
                 }
             }
@@ -746,8 +855,8 @@ priv fn ShellState.eval_for_arith(
                     st.loop_depth -= 1
                     return EvalResult {
                         exit_code: 0
-                        stdout: total_out
-                        stderr: total_err
+                        stdout: total_out.into_str_lossy()
+                        stderr: total_err.into_str_lossy()
                         flow: FlowKind.Continue { levels: levels - 1 }
                     }
                 }
@@ -756,28 +865,34 @@ priv fn ShellState.eval_for_arith(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: last_code
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: other
                 }
             }
         }
         if !step_trim.is_empty() {
-            match st.eval_arith_str(step_trim, mut total_err) {
+            match st.eval_arith_str(step_trim, mut arith_err) {
                 .Err(msg) => {
                     st.loop_depth -= 1
-                    total_err.push("bloodkit: $msg\n")
-                    return EvalResult.err(1, total_err)
+                    push_bounded_bytes(mut total_err, arith_err, max_out, mut st.stderr_truncated)
+                    push_bounded_bytes(mut total_err, "bloodkit: $msg\n", max_out, mut st.stderr_truncated)
+                    return EvalResult.err(1, total_err.into_str_lossy())
                 }
-                .Ok(_) => {}
+                .Ok(_) => {
+                    if !arith_err.is_empty() {
+                        push_bounded_bytes(mut total_err, arith_err, max_out, mut st.stderr_truncated)
+                        arith_err = ""
+                    }
+                }
             }
         }
     }
     st.loop_depth -= 1
     EvalResult {
         exit_code: last_code
-        stdout: total_out
-        stderr: total_err
+        stdout: total_out.into_str_lossy()
+        stderr: total_err.into_str_lossy()
         flow: FlowKind.None
     }
 }
@@ -790,8 +905,8 @@ priv fn ShellState.eval_while(
     mut sb: StdinBuf,
     in_cond: bool
 ) -> EvalResult {
-    let total_out = ""
-    let total_err = ""
+    let total_out = std.bytes.Bytes.with_capacity(128)
+    let total_err = std.bytes.Bytes.new()
     let max_out = st.limits.effective_max_output_bytes()
     let max_iters = st.limits.effective_max_loop_iters()
     let last_code: i32 = 0
@@ -801,26 +916,26 @@ priv fn ShellState.eval_while(
         if st.steps > st.max_steps {
             st.gate_limit_hit = .Some("execution step limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: execution step limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         st.loop_iters += 1
         if st.loop_iters > max_iters {
             st.gate_limit_hit = .Some("loop iteration limit exceeded")
             st.loop_depth -= 1
-            push_bounded_str(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
-            return EvalResult { exit_code: 126, stdout: total_out, stderr: total_err, flow: FlowKind.Exit { code: 126 } }
+            push_bounded_bytes(mut total_err, "bloodkit: loop iteration limit exceeded\n", max_out, mut st.stderr_truncated)
+            return EvalResult { exit_code: 126, stdout: total_out.into_str_lossy(), stderr: total_err.into_str_lossy(), flow: FlowKind.Exit { code: 126 } }
         }
         let cres = st.eval_list(cond, mut sb, true)
-        push_bounded_str(mut total_out, cres.stdout, max_out, mut st.stdout_truncated)
-        push_bounded_str(mut total_err, cres.stderr, max_out, mut st.stderr_truncated)
+        push_bounded_bytes(mut total_out, cres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_bytes(mut total_err, cres.stderr, max_out, mut st.stderr_truncated)
         st.last_status = cres.exit_code
         if !(cres.flow is FlowKind.None) {
             st.loop_depth -= 1
             return EvalResult {
                 exit_code: cres.exit_code
-                stdout: total_out
-                stderr: total_err
+                stdout: total_out.into_str_lossy()
+                stderr: total_err.into_str_lossy()
                 flow: cres.flow
             }
         }
@@ -829,8 +944,8 @@ priv fn ShellState.eval_while(
             break
         }
         let bres = st.eval_list(body, mut sb, in_cond)
-        push_bounded_str(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
-        push_bounded_str(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
+        push_bounded_bytes(mut total_out, bres.stdout, max_out, mut st.stdout_truncated)
+        push_bounded_bytes(mut total_err, bres.stderr, max_out, mut st.stderr_truncated)
         last_code = bres.exit_code
         st.last_status = last_code
         match bres.flow {
@@ -843,8 +958,8 @@ priv fn ShellState.eval_while(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: 0
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: FlowKind.Break { levels: levels - 1 }
                 }
             }
@@ -855,8 +970,8 @@ priv fn ShellState.eval_while(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: 0
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: FlowKind.Continue { levels: levels - 1 }
                 }
             }
@@ -864,8 +979,8 @@ priv fn ShellState.eval_while(
                 st.loop_depth -= 1
                 return EvalResult {
                     exit_code: last_code
-                    stdout: total_out
-                    stderr: total_err
+                    stdout: total_out.into_str_lossy()
+                    stderr: total_err.into_str_lossy()
                     flow: other
                 }
             }
@@ -874,8 +989,8 @@ priv fn ShellState.eval_while(
     st.loop_depth -= 1
     EvalResult {
         exit_code: last_code
-        stdout: total_out
-        stderr: total_err
+        stdout: total_out.into_str_lossy()
+        stderr: total_err.into_str_lossy()
         flow: FlowKind.None
     }
 }
@@ -1518,7 +1633,7 @@ priv fn ShellState.dispatch_command_inner(
         }
     }
 
-    EvalResult.from_cmd(res)
+    EvalResult.from_cmd(move res)
 }
 
 priv fn consumes_all_stdin(cmd_name: str, args: Vec<str>) -> bool {
@@ -1916,7 +2031,13 @@ priv fn ShellState.append_vfs_file(mut st: ShellState, abs: str, chunk: str) -> 
 // =========================================================================
 
 priv fn is_compat_var(name: str) -> bool {
-    name == "PWD" || name == "OLDPWD" || name == "HOME" || name == "TMPDIR"
+    let n = name.len()
+    if n == 3 { return name == "PWD" }
+    if n == 4 { return name == "HOME" }
+    if n == 6 { return name == "OLDPWD" || name == "TMPDIR" }
+    if n == 12 { return name == "BLOODKIT_NOW" }
+    if n == 17 { return name == "SOURCE_DATE_EPOCH" }
+    false
 }
 
 priv fn ShellState.sync_compat_var(mut st: ShellState, name: str) -> () {
@@ -1943,7 +2064,9 @@ priv fn ShellState.unmark_exported(mut st: ShellState, name: str) -> () {
 
 priv fn ShellState.unset_scalar_only(mut st: ShellState, name: str) -> () {
     let _ = st.secure_vars.remove(name)
-    let _ = st.vars.remove(name)
+    if st.exported.contains(name) || is_compat_var(name) {
+        let _ = st.vars.remove(name)
+    }
 }
 
 priv fn ShellState.snapshot_var(st: ShellState, name: str) -> SavedVar {
@@ -2012,17 +2135,21 @@ priv fn ShellState.get_scalar(st: ShellState, name: str) -> Option<str> {
     if st.secure_vars.get_cloned(name) is .Some(v) {
         return .Some(v)
     }
-    if st.arrays.get_cloned(name) is .Some(arr) {
-        return arr.lookup(0)
+    if !st.arrays.is_empty() {
+        if st.arrays.get_view(name) is .Some(arr) {
+            return arr.lookup(0)
+        }
     }
-    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
-        return assoc.get_cloned("0")
+    if !st.assoc_arrays.is_empty() {
+        if st.assoc_arrays.get_view(name) is .Some(assoc) {
+            return assoc.get_cloned("0")
+        }
     }
     .None
 }
 
 priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> () {
-    let val = if st.int_vars.contains(name) {
+    let val = if !st.int_vars.is_empty() && st.int_vars.contains(name) {
         let err = ""
         match st.eval_arith_str(raw_val, mut err) {
             .Ok(n) => i64_to_str(n)
@@ -2031,23 +2158,29 @@ priv fn ShellState.set_scalar(mut st: ShellState, name: str, raw_val: str) -> ()
     } else {
         raw_val.clone()
     }
-    if name == "OPTIND" {
+    if name.len() == 6 && name == "OPTIND" {
         st.getopts_char_idx = 0
         let parsed = parse_u64_safe(val.trim())
         st.getopts_last_optind = if parsed == 0 { 1 } else { parsed }
     }
-    if st.arrays.get_cloned(name) is .Some(arr) {
-        arr.insert(0, val)
-        st.arrays.insert(name.clone(), arr)
-        return
+    if !st.arrays.is_empty() {
+        if st.arrays.get_cloned(name) is .Some(arr) {
+            arr.insert(0, val)
+            st.arrays.insert(name.clone(), arr)
+            return
+        }
     }
-    if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
-        assoc.insert("0", val)
-        st.assoc_arrays.insert(name.clone(), assoc)
-        return
+    if !st.assoc_arrays.is_empty() {
+        if st.assoc_arrays.get_cloned(name) is .Some(assoc) {
+            assoc.insert("0", val)
+            st.assoc_arrays.insert(name.clone(), assoc)
+            return
+        }
+    }
+    if st.exported.contains(name) || is_compat_var(name) {
+        st.vars.insert(name.clone(), val.clone())
     }
     st.secure_vars.insert(name.clone(), val)
-    st.sync_compat_var(name)
 }
 
 priv fn ShellState.append_scalar(mut st: ShellState, name: str, raw_val: str) -> () {

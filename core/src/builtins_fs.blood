@@ -2574,6 +2574,49 @@ priv fn fs_ht_read(st: ShellState, cmd: str, f: str, stdin: str) -> Result<str, 
     .Ok(data)
 }
 
+priv fn fs_find_head_end_byte(b: [u8], take_lines: u64) -> u64 {
+    let n = b.len()
+    if take_lines == 0 || n == 0 {
+        return 0
+    }
+    let pos: u64 = 0
+    let seen: u64 = 0
+    while pos < n && seen < take_lines {
+        let nl = std.bytes.find_byte(b, pos, n, '\n')
+        if nl >= n {
+            return n
+        }
+        seen += 1
+        pos = nl + 1
+    }
+    pos
+}
+
+priv fn fs_find_tail_start_byte(b: [u8], keep_lines: u64) -> u64 {
+    let n = b.len()
+    if keep_lines == 0 {
+        return n
+    }
+    if n == 0 {
+        return 0
+    }
+    let pos = n
+    if b[pos - 1] == '\n' {
+        pos -= 1
+    }
+    let rem = keep_lines
+    while pos > 0 {
+        pos -= 1
+        if b[pos] == '\n' {
+            rem -= 1
+            if rem == 0 {
+                return pos + 1
+            }
+        }
+    }
+    0
+}
+
 priv fn fs_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let spec = match fs_parse_ht_args("head", args) {
         .Ok(s) => s
@@ -2584,7 +2627,7 @@ priv fn fs_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         targets.push("-")
     }
     let show_headers = (targets.len() > 1 && !spec.quiet) || spec.verbose
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(256)
     let err = ""
     let code: i32 = 0
     let first = true
@@ -2598,32 +2641,35 @@ priv fn fs_head(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
             }
         }
         if show_headers {
-            if !first { out.push("\n") }
-            let label = if f == "-" { "standard input" } else { f.clone() }
-            out.push("==> $label <==\n")
+            if !first { out.push_byte('\n') }
+            out.push_str("==> ")
+            if f == "-" { out.push_str("standard input") } else { out.push_str(f) }
+            out.push_str(" <==\n")
         }
         first = false
+        let b: [u8] = data
         match spec.mode {
             HtMode.Lines => {
-                let lines = fs_split_lines_keep_nl(data)
-                let take = match spec.sign {
-                    HtSign.Minus => if lines.len() > spec.count { lines.len() - spec.count } else { 0 }
-                    HtSign.Default | HtSign.Plus => if spec.count < lines.len() { spec.count } else { lines.len() }
+                let end = match spec.sign {
+                    HtSign.Minus => fs_find_tail_start_byte(b, spec.count)
+                    HtSign.Default | HtSign.Plus => fs_find_head_end_byte(b, spec.count)
                 }
-                for idx in 0..take {
-                    out.push(lines[idx])
+                if end > 0 {
+                    out.push_bytes(b[0..end])
                 }
             }
             HtMode.Bytes => {
                 let take = match spec.sign {
-                    HtSign.Minus => if data.len() > spec.count { data.len() - spec.count } else { 0 }
-                    HtSign.Default | HtSign.Plus => if spec.count < data.len() { spec.count } else { data.len() }
+                    HtSign.Minus => if b.len() > spec.count { b.len() - spec.count } else { 0 }
+                    HtSign.Default | HtSign.Plus => if spec.count < b.len() { spec.count } else { b.len() }
                 }
-                out.push(slice_str(data, 0, take))
+                if take > 0 {
+                    out.push_bytes(b[0..take])
+                }
             }
         }
     }
-    CmdResult { exit_code: code, stdout: out, stderr: err }
+    CmdResult { exit_code: code, stdout: out.into_str_lossy(), stderr: err }
 }
 
 priv fn fs_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
@@ -2636,7 +2682,7 @@ priv fn fs_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         targets.push("-")
     }
     let show_headers = (targets.len() > 1 && !spec.quiet) || spec.verbose
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(256)
     let err = ""
     let code: i32 = 0
     let first = true
@@ -2650,32 +2696,36 @@ priv fn fs_tail(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
             }
         }
         if show_headers {
-            if !first { out.push("\n") }
-            let label = if f == "-" { "standard input" } else { f.clone() }
-            out.push("==> $label <==\n")
+            if !first { out.push_byte('\n') }
+            out.push_str("==> ")
+            if f == "-" { out.push_str("standard input") } else { out.push_str(f) }
+            out.push_str(" <==\n")
         }
         first = false
+        let b: [u8] = data
+        let n = b.len()
         match spec.mode {
             HtMode.Lines => {
-                let lines = fs_split_lines_keep_nl(data)
                 let start = match spec.sign {
-                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < lines.len() { spec.count - 1 } else { lines.len() }
-                    HtSign.Default | HtSign.Minus => if lines.len() > spec.count { lines.len() - spec.count } else { 0 }
+                    HtSign.Plus => if spec.count <= 1 { 0 } else { fs_find_head_end_byte(b, spec.count - 1) }
+                    HtSign.Default | HtSign.Minus => fs_find_tail_start_byte(b, spec.count)
                 }
-                for idx in start..lines.len() {
-                    out.push(lines[idx])
+                if start < n {
+                    out.push_bytes(b[start..n])
                 }
             }
             HtMode.Bytes => {
                 let start = match spec.sign {
-                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < data.len() { spec.count - 1 } else { data.len() }
-                    HtSign.Default | HtSign.Minus => if data.len() > spec.count { data.len() - spec.count } else { 0 }
+                    HtSign.Plus => if spec.count <= 1 { 0 } else if spec.count - 1 < n { spec.count - 1 } else { n }
+                    HtSign.Default | HtSign.Minus => if n > spec.count { n - spec.count } else { 0 }
                 }
-                out.push(slice_str(data, start, data.len()))
+                if start < n {
+                    out.push_bytes(b[start..n])
+                }
             }
         }
     }
-    CmdResult { exit_code: code, stdout: out, stderr: err }
+    CmdResult { exit_code: code, stdout: out.into_str_lossy(), stderr: err }
 }
 
 // ---------------------------------------------------------------------------
@@ -2700,51 +2750,94 @@ priv struct WcFlags {
     max_line: bool
 }
 
+priv fn fs_wc_count_fast(data: str, flags: WcFlags) -> WcCounts {
+    let b: [u8] = data
+    let n = b.len()
+    // O(1) bytes-only fast path (`wc -c`)
+    if flags.bytes && !flags.lines && !flags.words && !flags.chars && !flags.max_line {
+        return WcCounts { lines: 0, words: 0, chars: 0, bytes: n, max_line: 0 }
+    }
+    // SIMD newline-only fast path (`wc -l` or `wc -lc`)
+    if !flags.words && !flags.chars && !flags.max_line {
+        let lines: u64 = 0
+        let pos: u64 = 0
+        while pos < n {
+            let nl = std.bytes.find_byte(b, pos, n, '\n')
+            if nl >= n {
+                break
+            }
+            lines += 1
+            pos = nl + 1
+        }
+        return WcCounts { lines, words: 0, chars: 0, bytes: n, max_line: 0 }
+    }
+    fs_wc_count(data)
+}
+
 priv fn fs_wc_count(data: str) -> WcCounts {
+    let b: [u8] = data
+    let n = b.len()
     let lines: u64 = 0
     let words: u64 = 0
-    let bytes: u64 = data.len()
-    let chars: u64 = std.text.char_count(data)
+    let chars: u64 = 0
     let in_word = false
     let max_line: u64 = 0
     let cur_col: u64 = 0
     let i: u64 = 0
-    while i < data.len() {
-        let b = data.byte(i)
-        if b == '\n' {
-            lines += 1
-            if cur_col > max_line { max_line = cur_col }
-            cur_col = 0
-            in_word = false
+    while i < n {
+        let ch = b[i]
+        if ch < 128 {
+            chars += 1
+            if ch == '\n' {
+                lines += 1
+                if cur_col > max_line { max_line = cur_col }
+                cur_col = 0
+                in_word = false
+            } else if ch == ' ' {
+                cur_col += 1
+                in_word = false
+            } else if ch == '\t' {
+                cur_col = ((cur_col / 8) + 1) * 8
+                in_word = false
+            } else if ch == '\r' || ch == 11 || ch == 12 {
+                in_word = false
+            } else {
+                if !in_word {
+                    in_word = true
+                    words += 1
+                }
+                cur_col += 1
+            }
             i += 1
-            continue
+        } else {
+            if !in_word {
+                in_word = true
+                words += 1
+            }
+            let slen = std.text.scalar_len(ch)
+            let step = if slen == 0 { 1 } else { slen }
+            chars += 1
+            cur_col += 1
+            i += step
         }
-        if b == '\t' {
-            cur_col = ((cur_col / 8) + 1) * 8
-            in_word = false
-            i += 1
-            continue
-        }
-        if b == ' ' || b == '\r' || b == 11 || b == 12 {
-            if b == ' ' { cur_col += 1 }
-            in_word = false
-            i += 1
-            continue
-        }
-        if !in_word {
-            in_word = true
-            words += 1
-        }
-        // Advance one UTF-8 scalar
-        let slen = std.text.scalar_len(b)
-        let step = if slen == 0 { 1 } else { slen }
-        cur_col += 1
-        i += step
     }
     if cur_col > max_line {
         max_line = cur_col
     }
-    WcCounts { lines, words, chars, bytes, max_line }
+    WcCounts { lines, words, chars, bytes: n, max_line }
+}
+
+priv fn fs_wc_push_padded(mut out: std.bytes.Bytes, val: u64, width: u64, first: bool) -> () {
+    if !first {
+        out.push_byte(' ')
+    }
+    let dlen = std.text.decimal_len(val)
+    if width > dlen {
+        for _ in 0..(width - dlen) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_u64(val)
 }
 
 priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
@@ -2791,10 +2884,11 @@ priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     let err = ""
     let code: i32 = 0
     if files.is_empty() {
-        let c = fs_wc_count(stdin)
+        let c = fs_wc_count_fast(stdin, flags)
         let width: u64 = if num_fields == 1 { 1 } else { 7 }
-        let line = fs_wc_format_row(flags, c, width, .None)
-        return CmdResult { exit_code: 0, stdout: line, stderr: "" }
+        let out = std.bytes.Bytes.with_capacity(64)
+        fs_wc_format_row_into(mut out, flags, c, width, .None)
+        return CmdResult { exit_code: 0, stdout: out.into_str_lossy(), stderr: "" }
     }
 
     let rows: Vec<(str, Option<WcCounts>)> = []
@@ -2803,7 +2897,7 @@ priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     for f in files {
         if f == "-" {
             has_stdin = true
-            let c = fs_wc_count(stdin)
+            let c = fs_wc_count_fast(stdin, flags)
             total.lines += c.lines
             total.words += c.words
             total.chars += c.chars
@@ -2829,7 +2923,7 @@ priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
                 continue
             }
         }
-        let c = fs_wc_count(data)
+        let c = fs_wc_count_fast(data, flags)
         total.lines += c.lines
         total.words += c.words
         total.chars += c.chars
@@ -2852,32 +2946,30 @@ priv fn fs_wc(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         if w == 0 { 1 } else { w }
     }
 
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 48 + 48)
     for (fname, maybe_c) in rows {
         if maybe_c is .Some(c) {
-            out.push(fs_wc_format_row(flags, c, width, .Some(fname.clone())))
+            fs_wc_format_row_into(mut out, flags, c, width, .Some(fname.clone()))
         }
     }
     if files.len() > 1 {
-        out.push(fs_wc_format_row(flags, total, width, .Some("total")))
+        fs_wc_format_row_into(mut out, flags, total, width, .Some("total"))
     }
-    CmdResult { exit_code: code, stdout: out, stderr: err }
+    CmdResult { exit_code: code, stdout: out.into_str_lossy(), stderr: err }
 }
 
-priv fn fs_wc_format_row(flags: WcFlags, c: WcCounts, width: u64, label: Option<str>) -> str {
-    let parts: Vec<str> = []
-    if flags.lines { parts.push(fs_pad_left(std.text.show(c.lines), width)) }
-    if flags.words { parts.push(fs_pad_left(std.text.show(c.words), width)) }
-    if flags.chars { parts.push(fs_pad_left(std.text.show(c.chars), width)) }
-    if flags.bytes { parts.push(fs_pad_left(std.text.show(c.bytes), width)) }
-    if flags.max_line { parts.push(fs_pad_left(std.text.show(c.max_line), width)) }
-    let out = std.text.join(parts, " ")
+priv fn fs_wc_format_row_into(mut out: std.bytes.Bytes, flags: WcFlags, c: WcCounts, width: u64, label: Option<str>) -> () {
+    let first = true
+    if flags.lines { fs_wc_push_padded(mut out, c.lines, width, first); first = false }
+    if flags.words { fs_wc_push_padded(mut out, c.words, width, first); first = false }
+    if flags.chars { fs_wc_push_padded(mut out, c.chars, width, first); first = false }
+    if flags.bytes { fs_wc_push_padded(mut out, c.bytes, width, first); first = false }
+    if flags.max_line { fs_wc_push_padded(mut out, c.max_line, width, first); first = false }
     if label is .Some(name) {
-        out.push(" ")
-        out.push(name)
+        out.push_byte(' ')
+        out.push_str(name)
     }
-    out.push("\n")
-    out
+    out.push_byte('\n')
 }
 
 // ---------------------------------------------------------------------------

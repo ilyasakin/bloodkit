@@ -456,6 +456,7 @@ priv fn pad_right(s: str, width: u64, fill: u8) -> str {
 // 1. sort (-r, -n, -u, -f, -b, -k, -t, -V, -c, -o)
 // ============================================================================
 
+@derive(Copy)
 priv struct SortKeySpec {
     start_field: u64
     start_char: u64
@@ -848,14 +849,32 @@ priv fn builtin_sort(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResul
     }
 
     let lines: Vec<str> = []
+    let total_bytes: u64 = 0
     let src_name = "-"
     if opts.files.is_empty() {
+        total_bytes = stdin.len()
         let (ls, _) = split_lines_raw(stdin)
-        for l in ls { lines.push(l.clone()) }
+        lines = ls
+    } else if opts.files.len() == 1 {
+        let f = opts.files[0]
+        src_name = f.clone()
+        let data = if f == "-" {
+            stdin.clone()
+        } else {
+            let abs = st.vfs.resolve(st.cwd, f)
+            match read_vfs_file(st, abs) {
+                .Ok(d) => d
+                .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sort: cannot read: $f: No such file or directory\n" }
+            }
+        }
+        total_bytes = data.len()
+        let (ls, _) = split_lines_raw(data)
+        lines = ls
     } else {
         src_name = opts.files[0].clone()
         for f in opts.files {
             if f == "-" {
+                total_bytes += stdin.len()
                 let (ls, _) = split_lines_raw(stdin)
                 for l in ls { lines.push(l.clone()) }
             } else {
@@ -864,6 +883,7 @@ priv fn builtin_sort(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResul
                     .Ok(d) => d
                     .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sort: cannot read: $f: No such file or directory\n" }
                 }
+                total_bytes += data.len()
                 let (ls, _) = split_lines_raw(data)
                 for l in ls { lines.push(l.clone()) }
             }
@@ -892,54 +912,100 @@ priv fn builtin_sort(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResul
 
     lines.sort_by { a, b => sort_compare_full(a, b, opts) }
 
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(total_bytes + 16)
     let has_prev = false
-    let prev = ""
-    for l in lines {
+    let prev_idx: u64 = 0
+    for idx in 0..lines.len() {
         if opts.unique && has_prev {
-            if sort_compare_keys(prev, l, opts) == Ordering.Equal {
+            if sort_compare_keys(lines[prev_idx], lines[idx], opts) == Ordering.Equal {
                 continue
             }
         }
-        out.push(l)
-        out.push("\n")
-        prev = l.clone()
+        out.push_str(lines[idx])
+        out.push_byte('\n')
+        prev_idx = idx
         has_prev = true
     }
 
+    let out_str = out.into_str_lossy()
     if opts.output_file is .Some(of) {
         let abs = st.vfs.resolve(st.cwd, of)
-        match write_vfs_file(mut st, abs, out) {
+        match write_vfs_file(mut st, abs, out_str) {
             .Ok(_) => return CmdResult { exit_code: 0, stdout: "", stderr: "" }
             .Err(_) => return CmdResult { exit_code: 2, stdout: "", stderr: "sort: open failed: $of\n" }
         }
     }
-    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    CmdResult { exit_code: 0, stdout: out_str, stderr: "" }
 }
 
 // ============================================================================
 // 2. uniq (-c, -d, -D, -u, -i, -f N, -s N)
 // ============================================================================
 
-priv fn uniq_skip_key(line: str, skip_fields: u64, skip_chars: u64) -> str {
-    let i: u64 = 0
-    let n = line.len()
+priv fn uniq_skip_offset(b: [u8], start: u64, end: u64, skip_fields: u64, skip_chars: u64) -> u64 {
+    let i = start
     for _ in 0..skip_fields {
-        while i < n && is_blank_byte(line.byte(i)) { i += 1 }
-        while i < n && !is_blank_byte(line.byte(i)) { i += 1 }
+        while i < end && is_blank_byte(b[i]) { i += 1 }
+        while i < end && !is_blank_byte(b[i]) { i += 1 }
     }
     let rem = skip_chars
-    while rem > 0 && i < n {
+    while rem > 0 && i < end {
         i += 1
         rem -= 1
     }
-    slice_str(line, i, n)
+    i
 }
 
-priv fn uniq_lines_equal(a: str, b: str, ignore_case: bool, skip_fields: u64, skip_chars: u64) -> bool {
-    let ka = uniq_skip_key(a, skip_fields, skip_chars)
-    let kb = uniq_skip_key(b, skip_fields, skip_chars)
-    if ignore_case { str_eq_ci(ka, kb) } else { ka == kb }
+priv fn uniq_ranges_equal(
+    b: [u8],
+    a_start: u64,
+    a_end: u64,
+    b_start: u64,
+    b_end: u64,
+    ignore_case: bool,
+    skip_fields: u64,
+    skip_chars: u64,
+) -> bool {
+    let ka = if skip_fields > 0 || skip_chars > 0 {
+        uniq_skip_offset(b, a_start, a_end, skip_fields, skip_chars)
+    } else {
+        a_start
+    }
+    let kb = if skip_fields > 0 || skip_chars > 0 {
+        uniq_skip_offset(b, b_start, b_end, skip_fields, skip_chars)
+    } else {
+        b_start
+    }
+    let la = a_end - ka
+    let lb = b_end - kb
+    if la != lb {
+        return false
+    }
+    if !ignore_case {
+        for k in 0..la {
+            if b[ka + k] != b[kb + k] {
+                return false
+            }
+        }
+        return true
+    }
+    for k in 0..la {
+        if ascii_lower_byte(b[ka + k]) != ascii_lower_byte(b[kb + k]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn uniq_push_count(mut out: std.bytes.Bytes, count: u64) -> () {
+    let dlen = std.text.decimal_len(count)
+    if dlen < 7 {
+        for _ in 0..(7 - dlen) {
+            out.push_byte(' ')
+        }
+    }
+    out.push_u64(count)
+    out.push_byte(' ')
 }
 
 priv fn builtin_uniq(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
@@ -1002,22 +1068,33 @@ priv fn builtin_uniq(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResul
         }
     }
 
-    let (lines, _) = split_lines_raw(data)
-    let out = ""
-    let idx: u64 = 0
-    while idx < lines.len() {
-        let g_start = idx
-        let first = lines[g_start]
-        idx += 1
-        while idx < lines.len() && uniq_lines_equal(first, lines[idx], ignore_case, skip_fields, skip_chars) {
-            idx += 1
+    let b: [u8] = data
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let pos: u64 = 0
+    while pos < n {
+        let g_first_start = pos
+        let g_first_end = std.bytes.find_byte(b, pos, n, '\n')
+        pos = if g_first_end < n { g_first_end + 1 } else { n }
+        let count: u64 = 1
+        while pos < n {
+            let ns = pos
+            let ne = std.bytes.find_byte(b, pos, n, '\n')
+            if uniq_ranges_equal(b, g_first_start, g_first_end, ns, ne, ignore_case, skip_fields, skip_chars) {
+                count += 1
+                pos = if ne < n { ne + 1 } else { n }
+            } else {
+                break
+            }
         }
-        let count = idx - g_start
         if all_dup {
             if count >= 2 {
-                for k in g_start..idx {
-                    out.push(lines[k])
-                    out.push("\n")
+                let ep = g_first_start
+                while ep < pos {
+                    let enl = std.bytes.find_byte(b, ep, pos, '\n')
+                    out.push_bytes(b[ep..enl])
+                    out.push_byte('\n')
+                    ep = if enl < pos { enl + 1 } else { pos }
                 }
             }
             continue
@@ -1033,28 +1110,29 @@ priv fn builtin_uniq(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResul
         }
         if emit {
             if show_count {
-                let cstr = pad_left(std.text.show(count), 7, ' ')
-                out.push("$cstr ")
+                uniq_push_count(mut out, count)
             }
-            out.push(first)
-            out.push("\n")
+            out.push_bytes(b[g_first_start..g_first_end])
+            out.push_byte('\n')
         }
     }
 
+    let out_str = out.into_str_lossy()
     if files.len() >= 2 && files[1] != "-" {
         let abs = st.vfs.resolve(st.cwd, files[1])
-        match write_vfs_file(mut st, abs, out) {
+        match write_vfs_file(mut st, abs, out_str) {
             .Ok(_) => return CmdResult { exit_code: 0, stdout: "", stderr: "" }
             .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "uniq: ${files[1]}: cannot write\n" }
         }
     }
-    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    CmdResult { exit_code: 0, stdout: out_str, stderr: "" }
 }
 
 // ============================================================================
 // 3. cut (-d, -f, -c, -b, -s, --output-delimiter, --complement)
 // ============================================================================
 
+@derive(Copy)
 priv struct CutRange {
     lo: u64
     hi: Option<u64>
@@ -1117,16 +1195,17 @@ priv fn parse_cut_list(spec: str) -> Result<Vec<CutRange>, str> {
 }
 
 priv fn cut_index_selected(pos1: u64, ranges: Vec<CutRange>, complement: bool) -> bool {
-    let hit = false
-    for r in ranges {
+    let hit = for r in ranges {
         if pos1 >= r.lo {
             match r.hi {
-                .None => { hit = true; break }
+                .None => break true
                 .Some(h) => {
-                    if pos1 <= h { hit = true; break }
+                    if pos1 <= h { break true }
                 }
             }
         }
+    } else {
+        false
     }
     if complement { !hit } else { hit }
 }
@@ -1208,106 +1287,105 @@ priv fn builtin_cut(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     }
 
     let inputs: Vec<str> = []
+    let total_cap: u64 = 0
     if files.is_empty() {
+        total_cap = stdin.len()
         inputs.push(stdin.clone())
     } else {
         for f in files {
             if f == "-" {
+                total_cap += stdin.len()
                 inputs.push(stdin.clone())
             } else {
                 let abs = st.vfs.resolve(st.cwd, f)
                 match read_vfs_file(st, abs) {
-                    .Ok(d) => inputs.push(d)
+                    .Ok(d) => {
+                        total_cap += d.len()
+                        inputs.push(d)
+                    }
                     .Err(_) => return CmdResult { exit_code: 1, stdout: "", stderr: "cut: $f: No such file or directory\n" }
                 }
             }
         }
     }
 
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(total_cap + 16)
     for data in inputs {
-        let (lines, _) = split_lines_raw(data)
-        for line in lines {
+        let b: [u8] = data
+        let n = b.len()
+        let pos: u64 = 0
+        while pos < n {
+            let ls = pos
+            let le = std.bytes.find_byte(b, pos, n, '\n')
+            pos = if le < n { le + 1 } else { n }
             if mode == 'f' {
-                let has_d = false
-                for idx in 0..line.len() {
-                    if line.byte(idx) == delim {
-                        has_d = true
-                        break
-                    }
-                }
-                if !has_d {
+                let first_d = std.bytes.find_byte(b, ls, le, delim)
+                if first_d >= le {
                     if !suppress_no_delim {
-                        out.push(line)
-                        out.push("\n")
+                        out.push_bytes(b[ls..le])
+                        out.push_byte('\n')
                     }
                     continue
                 }
-                let fields: Vec<str> = []
-                let start: u64 = 0
-                for idx in 0..line.len() {
-                    if line.byte(idx) == delim {
-                        fields.push(slice_str(line, start, idx))
-                        start = idx + 1
-                    }
-                }
-                fields.push(slice_str(line, start, line.len()))
                 let first_out = true
-                for fi in 0..fields.len() {
-                    if cut_index_selected(fi + 1, ranges, complement) {
-                        if !first_out { out.push(out_delim) }
-                        out.push(fields[fi])
+                let fi: u64 = 1
+                let fstart = ls
+                let fend = first_d
+                while true {
+                    if cut_index_selected(fi, ranges, complement) {
+                        if !first_out { out.push_str(out_delim) }
+                        out.push_bytes(b[fstart..fend])
                         first_out = false
                     }
+                    if fend >= le {
+                        break
+                    }
+                    fstart = fend + 1
+                    fend = std.bytes.find_byte(b, fstart, le, delim)
+                    fi += 1
                 }
-                out.push("\n")
+                out.push_byte('\n')
             } else if mode == 'b' {
-                let b = std.bytes.Bytes.new()
                 let prev_sel = false
                 let any_sel = false
-                for idx in 0..line.len() {
-                    let sel = cut_index_selected(idx + 1, ranges, complement)
+                for idx in ls..le {
+                    let sel = cut_index_selected((idx - ls) + 1, ranges, complement)
                     if sel {
                         if any_sel && !prev_sel && !out_delim.is_empty() {
-                            b.push_str(out_delim)
+                            out.push_str(out_delim)
                         }
-                        b.push_byte(line.byte(idx))
+                        out.push_byte(b[idx])
                         any_sel = true
                     }
                     prev_sel = sel
                 }
-                out.push(b.to_str() ?? "")
-                out.push("\n")
+                out.push_byte('\n')
             } else {
                 // 'c' UTF-8 characters
-                let b = std.bytes.Bytes.new()
-                let pos: u64 = 0
+                let cpos = ls
                 let cidx: u64 = 1
                 let prev_sel = false
                 let any_sel = false
-                while pos < line.len() {
-                    let step = std.text.scalar_len(line.byte(pos))
-                    let end = if pos + step <= line.len() { pos + step } else { line.len() }
+                while cpos < le {
+                    let step = std.text.scalar_len(b[cpos])
+                    let cend = if cpos + step <= le { cpos + step } else { le }
                     let sel = cut_index_selected(cidx, ranges, complement)
                     if sel {
                         if any_sel && !prev_sel && !out_delim.is_empty() {
-                            b.push_str(out_delim)
+                            out.push_str(out_delim)
                         }
-                        for k in pos..end {
-                            b.push_byte(line.byte(k))
-                        }
+                        out.push_bytes(b[cpos..cend])
                         any_sel = true
                     }
                     prev_sel = sel
-                    pos = end
+                    cpos = cend
                     cidx += 1
                 }
-                out.push(b.to_str() ?? "")
-                out.push("\n")
+                out.push_byte('\n')
             }
         }
     }
-    CmdResult { exit_code: 0, stdout: out, stderr: "" }
+    CmdResult { exit_code: 0, stdout: out.into_str_lossy(), stderr: "" }
 }
 
 // ============================================================================
@@ -1506,72 +1584,97 @@ priv fn builtin_tr(args: Vec<str>, stdin: str) -> CmdResult {
         .Ok(v) => v
         .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
     }
-    if complement {
-        let in_s1 = Vec.filled<bool>(256, false)
-        for b in set1 { in_s1[b.to_u64()] = true }
-        let comp: Vec<u8> = []
-        for c in 0..256 {
-            if !in_s1[c] { comp.push(c.to_u8()) }
-        }
-        set1 = comp
+    if delete && squeeze && sets.len() < 2 {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
     }
-
-    let in_del = Vec.filled<bool>(256, false)
-    let in_sq = Vec.filled<bool>(256, false)
-    let trans = Vec.filled<u8>(256, 0)
-    for c in 0..256 { trans[c] = c.to_u8() }
-
-    if delete {
-        for b in set1 { in_del[b.to_u64()] = true }
-        if squeeze {
-            if sets.len() < 2 {
-                return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
-            }
-            let set2 = match tr_expand_set(sets[1]) {
-                .Ok(v) => v
-                .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
-            }
-            for b in set2 { in_sq[b.to_u64()] = true }
-        }
-    } else if sets.len() == 1 {
-        if !squeeze {
-            return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
-        }
-        for b in set1 { in_sq[b.to_u64()] = true }
-    } else {
-        let set2 = match tr_expand_set(sets[1]) {
-            .Ok(v) => v
+    if !delete && sets.len() == 1 && !squeeze {
+        return CmdResult { exit_code: 1, stdout: "", stderr: "tr: missing operand after '${sets[0]}'\n" }
+    }
+    let set2_opt: Option<Vec<u8>> = if (delete && squeeze) || (!delete && sets.len() >= 2) {
+        match tr_expand_set(sets[1]) {
+            .Ok(v) => .Some(v)
             .Err(m) => return CmdResult { exit_code: 1, stdout: "", stderr: m }
         }
-        if !set2.is_empty() {
-            let limit = if truncate && set2.len() < set1.len() { set2.len() } else { set1.len() }
-            for k in 0..limit {
-                let dst = if k < set2.len() { set2[k] } else { set2[set2.len() - 1] }
-                trans[set1[k].to_u64()] = dst
-            }
-        }
-        if squeeze {
-            for b in set2 { in_sq[b.to_u64()] = true }
-        }
+    } else {
+        .None
     }
 
-    let out = std.bytes.Bytes.with_capacity(stdin.len())
-    let has_last = false
-    let last_ch: u8 = 0
-    for idx in 0..stdin.len() {
-        let ch = stdin.byte(idx)
-        if delete && in_del[ch.to_u64()] {
-            continue
+    let sb: [u8] = stdin
+    let n = sb.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+
+    provide { std.mem.Arena } {
+        let in_del = std.slice.new<u8>(256, 0)
+        let in_sq = std.slice.new<u8>(256, 0)
+        let trans = std.slice.new<u8>(256, 0)
+        for c in 0..256 {
+            trans[c] = c.to_u8()
         }
-        let mapped = if delete { ch } else { trans[ch.to_u64()] }
-        if squeeze && in_sq[mapped.to_u64()] && has_last && last_ch == mapped {
-            continue
+
+        if complement {
+            let in_s1 = std.slice.new<u8>(256, 0)
+            for b in set1 { in_s1[b.to_u64()] = 1 }
+            let comp: Vec<u8> = Vec.with_capacity<u8>(256)
+            for c in 0..256 {
+                if in_s1[c] == 0 { comp.push(c.to_u8()) }
+            }
+            set1 = comp
         }
-        out.push_byte(mapped)
-        last_ch = mapped
-        has_last = true
+
+        if delete {
+            for b in set1 { in_del[b.to_u64()] = 1 }
+            if squeeze {
+                if set2_opt is .Some(set2) {
+                    for b in set2 { in_sq[b.to_u64()] = 1 }
+                }
+            }
+        } else if sets.len() == 1 {
+            for b in set1 { in_sq[b.to_u64()] = 1 }
+        } else {
+            if set2_opt is .Some(set2) {
+                if !set2.is_empty() {
+                    let limit = if truncate && set2.len() < set1.len() { set2.len() } else { set1.len() }
+                    for k in 0..limit {
+                        let dst = if k < set2.len() { set2[k] } else { set2[set2.len() - 1] }
+                        trans[set1[k].to_u64()] = dst
+                    }
+                }
+                if squeeze {
+                    for b in set2 { in_sq[b.to_u64()] = 1 }
+                }
+            }
+        }
+
+        if !delete && !squeeze {
+            for idx in 0..n {
+                out.push_byte(trans[sb[idx].to_u64()])
+            }
+        } else if delete && !squeeze {
+            for idx in 0..n {
+                let ch = sb[idx]
+                if in_del[ch.to_u64()] == 0 {
+                    out.push_byte(ch)
+                }
+            }
+        } else {
+            let has_last = false
+            let last_ch: u8 = 0
+            for idx in 0..n {
+                let ch = sb[idx]
+                if delete && in_del[ch.to_u64()] != 0 {
+                    continue
+                }
+                let mapped = if delete { ch } else { trans[ch.to_u64()] }
+                if in_sq[mapped.to_u64()] != 0 && has_last && last_ch == mapped {
+                    continue
+                }
+                out.push_byte(mapped)
+                last_ch = mapped
+                has_last = true
+            }
+        }
     }
-    CmdResult { exit_code: 0, stdout: out.to_str() ?? "", stderr: "" }
+    CmdResult { exit_code: 0, stdout: out.into_str_lossy(), stderr: "" }
 }
 
 // ============================================================================
@@ -2142,6 +2245,7 @@ priv fn builtin_comm(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
 // 10. diff (-u, -U N, -q, -i, -b, -w; normal & unified diff; exit 0/1/2)
 // ============================================================================
 
+@derive(Copy)
 priv enum DiffOp {
     Equal { idx1: u64, idx2: u64 }
     Delete { idx1: u64 }
@@ -2512,12 +2616,13 @@ priv fn builtin_diff(st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
     }
 
     let ops = compute_diff_ops(n1, n2)
-    let differs = false
-    for op in ops {
+    let differs = for op in ops {
         match op {
             DiffOp.Equal { .. } => {}
-            _ => { differs = true; break }
+            _ => break true
         }
+    } else {
+        false
     }
     if !differs {
         return CmdResult { exit_code: 0, stdout: "", stderr: "" }

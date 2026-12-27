@@ -355,3 +355,144 @@ test "empty array assignment is not parsed as function" {
     assert r.exit_code == 0
     assert r.stdout == "2:one two\n"
 }
+
+test "regex bitset charclass literal prefilter and thompson nfa" {
+    // 1. 256-bit CharClass bitset (ranges, negation, ignore_case, high bytes >= 128, POSIX)
+    let re_cc = regex_compile("[a-f]", true, true)
+    assert re_cc is .Ok(_)
+    if re_cc is .Ok(re) {
+        assert re.classes.len() == 1
+        assert regex_is_match(re, "a")
+        assert regex_is_match(re, "F")
+        assert !regex_is_match(re, "g")
+    }
+    let re_neg = regex_compile("[^a-f0-9]", true, true)
+    assert re_neg is .Ok(_)
+    if re_neg is .Ok(re) {
+        assert re.classes.len() == 1
+        assert !regex_is_match(re, "A")
+        assert !regex_is_match(re, "5")
+        assert regex_is_match(re, "g")
+        assert regex_is_match(re, "é")
+    }
+    let re_posix = regex_compile("^[[:xdigit:]]+$", true, false)
+    assert re_posix is .Ok(_)
+    if re_posix is .Ok(re) {
+        assert regex_is_match(re, "09afAF")
+        assert !regex_is_match(re, "09ag")
+    }
+
+    // 2. PureLiteral fast path (unanchored, ^, $, ^$, case-insensitive)
+    let re_plain = regex_compile("hello", true, false)
+    assert re_plain is .Ok(_)
+    if re_plain is .Ok(re) {
+        assert re.fast_kind is ReFastKind.PureLiteral { anchored_start: false, anchored_end: false }
+        assert regex_is_match(re, "say hello world")
+        assert !regex_is_match(re, "say HELLO world")
+        let m = regex_find_from(re, "xxhelloyy", 0)
+        assert m is .Some(rm) && rm.start == 2 && rm.end == 7
+    }
+
+    let re_anc = regex_compile("^foo$", true, true)
+    if re_anc is .Ok(re) {
+        assert re.fast_kind is ReFastKind.PureLiteral { anchored_start: true, anchored_end: true }
+        assert regex_is_match(re, "FOO")
+        assert !regex_is_match(re, "FOO ")
+        assert !regex_is_match(re, " FOO")
+    }
+
+    // 3. Required literal prefilter extraction (mandatory vs alternation/optional)
+    let re_req = regex_compile("ERROR.*timeout", true, false)
+    if re_req is .Ok(re) {
+        assert re.fast_kind is ReFastKind.General
+        assert re.literal.len() == 7 // "timeout"
+        assert regex_is_match(re, "2026 ERROR: disk timeout!")
+        assert !regex_is_match(re, "2026 ERROR: disk ok")
+        assert !regex_is_match(re, "timeout before ERROR")
+    }
+    let re_alt = regex_compile("foo|bar", true, false)
+    if re_alt is .Ok(re) {
+        assert re.literal.is_empty()
+        assert regex_is_match(re, "xxbarxx")
+        assert regex_is_match(re, "xxfooxx")
+        assert !regex_is_match(re, "xxbazxx")
+    }
+
+    // 4. Backreferences & pathological Thompson NFA (linear time, no hang)
+    let re_br = regex_compile("\\([a-z]\\+\\)-\\1", false, false)
+    if re_br is .Ok(re) {
+        assert re.has_backref
+        assert regex_is_match(re, "ab-ab")
+        assert !regex_is_match(re, "ab-cd")
+    }
+    let re_nfa = regex_compile("^(a+)+c$", true, false)
+    if re_nfa is .Ok(re) {
+        assert !re.has_backref
+        assert !regex_is_match(re, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
+        assert regex_is_match(re, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+    }
+}
+
+test "eval_script_cached cache hits syntax errors and eviction" {
+    let st = ShellState.new("/work", [], [])
+    let r1 = st.eval_script_cached("x=1; echo $$x", "")
+    assert r1.exit_code == 0
+    assert r1.stdout == "1\n"
+    assert st.script_cache.len() == 1
+
+    // Repeated script hits cache without growing cache
+    let r2 = st.eval_script_cached("x=1; echo $$x", "")
+    assert r2.exit_code == 0
+    assert r2.stdout == "1\n"
+    assert st.script_cache.len() == 1
+
+    // Syntax error returns exit 2 and does not poison cache
+    let r_bad = st.eval_script_cached("if true; then echo hi", "")
+    assert r_bad.exit_code == 2
+    assert st.script_cache.len() == 1
+
+    // Fill past 64-entry cap and confirm bounded eviction
+    for i in 0..70 {
+        let r = st.eval_script_cached("echo v$i", "")
+        assert r.exit_code == 0
+        assert r.stdout == "v$i\n"
+    }
+    assert st.script_cache.len() <= 64
+}
+
+test "turbo tr lut and fast wc head tail grep sed edge cases" {
+    // tr 256-byte LUT: translate, delete, squeeze, complement, empty
+    let r_tr = run(RunRequest {
+        script: "printf 'aabbcc123' | tr 'a-c' 'X-Z'; printf '|'; printf 'a1b2c3' | tr -d '0-9'; printf '|'; printf 'aa   bb' | tr -s ' a'; printf '|'; printf 'a1b2' | tr -cd '0-9'; printf '|'; printf '' | tr 'a' 'b'"
+    })
+    assert r_tr.exit_code == 0
+    assert r_tr.stdout == "XXYYZZ123|abc|a bb|12|"
+
+    // wc edge cases: empty, no trailing newline, CRLF, UTF-8 multibyte, -l, -c, -m, -L
+    let r_wc = run(RunRequest {
+        script: "printf '' | wc -l; printf 'no-nl' | wc -l; printf 'a\\r\\nb\\r\\n' | wc -l -w -c; printf 'café\\n' | wc -m -c -L"
+    })
+    assert r_wc.exit_code == 0
+    assert r_wc.stdout == "0\n0\n      2       2       6\n      5       6       4\n"
+
+    // head / tail edge cases: empty, no trailing newline, negative head, +N tail, CRLF
+    let r_ht = run(RunRequest {
+        script: "printf '' | head -n 5 | wc -c; printf 'a\\nb\\nc' | head -n -1; printf '|'; printf 'a\\nb\\nc' | tail -n 2; printf '|'; printf 'a\\nb\\nc\\n' | tail -n +2; printf '|'; printf 'x\\r\\ny\\r\\nz\\r\\n' | tail -n 1"
+    })
+    assert r_ht.exit_code == 0
+    assert r_ht.stdout == "0\na\nb\n|b\nc|b\nc\n|z\r\n"
+
+    // grep streaming, -F, -w, -x, -i, -v, -c, -l, -L, -o, -A/-B, missing trailing newline, CRLF, UTF-8
+    let r_grep = run(RunRequest {
+        script: "printf 'alpha\\nbeta\\ngamma' > f1.txt\nprintf 'hello\\r\\nworld\\r\\n' > f2.txt\nprintf 'café ok\\nplain\\n' > f3.txt\ngrep -F 'gamma' f1.txt\ngrep -i -w 'BETA' f1.txt\ngrep -x 'alpha' f1.txt\ngrep -c 'missing' f1.txt\ngrep -L 'missing' f1.txt\ngrep -o -E '[a-z]+a' f1.txt\ngrep -E 'café.*ok' f3.txt\ngrep -n -A 1 'alpha' f1.txt\n"
+    })
+    assert r_grep.exit_code == 0
+    assert r_grep.stdout == "gamma\nbeta\nalpha\n0\nf1.txt\nalpha\nbeta\ngamma\ncafé ok\n1:alpha\n2-beta\n"
+
+    // sed regex cache reuse + translit LUT + unchanged lines + non-exported vs exported SOURCE_DATE_EPOCH
+    let r_sed = run(RunRequest {
+        script: "printf 'foo 1\\nbar 2\\nfoo 3\\n' | sed -E 's/foo/FOO/g; y/abc/ABC/'\nSOURCE_DATE_EPOCH=0 date -u +%Y-%m-%d\n"
+    })
+    assert r_sed.exit_code == 0
+    assert r_sed.stdout == "FOO 1\nBAr 2\nFOO 3\n1970-01-01\n"
+}

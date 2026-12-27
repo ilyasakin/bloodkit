@@ -33,7 +33,7 @@ priv enum SedKind {
     Append { text: str }
     Insert { text: str }
     Change { text: str }
-    Translit { src: Vec<u8>, dst: Vec<u8> }
+    Translit { lut: Vec<u8> }
     LineNum
     Next { append: bool }
     Hold { append: bool }
@@ -343,7 +343,15 @@ priv fn SedParser.parse_cmd_list(mut p: SedParser, stop_brace: bool) -> Result<V
             if b1.len() != b2.len() {
                 return .Err("sed: transform strings are not the same length")
             }
-            SedKind.Translit { src: b1, dst: b2 }
+            let lut = Vec.filled<u8>(256, 0)
+            for c in 0..256 { lut[c] = c.to_u8() }
+            // First occurrence in src wins (matches old linear search break)
+            let k = b1.len()
+            while k > 0 {
+                k -= 1
+                lut[b1[k].to_u64()] = b2[k]
+            }
+            SedKind.Translit { lut }
         } else if ch == 'd' {
             SedKind.Delete
         } else if ch == 'D' {
@@ -413,26 +421,26 @@ priv fn sed_decode_y_str(s: str) -> Vec<u8> {
     out
 }
 
-priv fn sed_expand_replacement(rep: str, line: str, m: RegexMatch) -> str {
-    let b = std.bytes.Bytes.new()
+priv fn sed_push_replacement(mut b: std.bytes.Bytes, rep: str, line: str, m: RegexMatch) -> () {
+    let rb: [u8] = rep
     let i: u64 = 0
-    let n = rep.len()
+    let n = rb.len()
     while i < n {
-        let ch = rep.byte(i)
+        let ch = rb[i]
         if ch == '&' {
-            b.push_str(slice_str(line, m.start, m.end))
+            b.push_str_range(line, m.start, m.end - m.start)
             i += 1
             continue
         }
         if ch == '\\' && i + 1 < n {
-            let nxt = rep.byte(i + 1)
+            let nxt = rb[i + 1]
             if nxt == '&' { b.push_byte('&'); i += 2; continue }
             if nxt == '\\' { b.push_byte('\\'); i += 2; continue }
             if nxt == 'n' { b.push_byte('\n'); i += 2; continue }
             if nxt == 't' { b.push_byte('\t'); i += 2; continue }
             if nxt == 'r' { b.push_byte('\r'); i += 2; continue }
             if nxt == '0' {
-                b.push_str(slice_str(line, m.start, m.end))
+                b.push_str_range(line, m.start, m.end - m.start)
                 i += 2
                 continue
             }
@@ -440,7 +448,7 @@ priv fn sed_expand_replacement(rep: str, line: str, m: RegexMatch) -> str {
                 let gidx = (nxt - '1').to_u64()
                 if gidx < m.groups.len() {
                     if m.groups[gidx] is .Some((gs, ge)) {
-                        b.push_str(slice_str(line, gs, ge))
+                        b.push_str_range(line, gs, ge - gs)
                     }
                 }
                 i += 2
@@ -453,7 +461,6 @@ priv fn sed_expand_replacement(rep: str, line: str, m: RegexMatch) -> str {
         b.push_byte(ch)
         i += 1
     }
-    b.to_str() ?? ""
 }
 
 priv fn sed_apply_subst(
@@ -463,17 +470,53 @@ priv fn sed_apply_subst(
     global: bool,
     nth: u64,
 ) -> (str, bool) {
-    let out = ""
+    let cur = line.clone()
+    let did = sed_apply_subst_in_place(mut cur, re, replacement, global, nth)
+    (cur, did)
+}
+
+priv fn sed_apply_subst_in_place(
+    mut line: str,
+    re: CompiledRegex,
+    replacement: str,
+    global: bool,
+    nth: u64,
+) -> bool {
     let n = line.len()
+    let target_n = if nth > 0 { nth } else { 1 }
+    // Fast check: if there is no match at all, return immediately without allocating!
+    let .Some(first_m) = regex_find_from(re, line, 0) else {
+        return false
+    }
+    if !global && target_n == 1 {
+        let out = std.bytes.Bytes.with_capacity(n + replacement.len())
+        if first_m.start > 0 {
+            out.push_str_range(line, 0, first_m.start)
+        }
+        sed_push_replacement(mut out, replacement, line, first_m)
+        if first_m.end < n {
+            out.push_str_range(line, first_m.end, n - first_m.end)
+        }
+        line = out.into_str_lossy()
+        return true
+    }
+
+    let out = std.bytes.Bytes.with_capacity(n + 16)
     let pos: u64 = 0
     let last_copy: u64 = 0
     let match_num: u64 = 0
     let replaced = false
-    let target_n = if nth > 0 { nth } else { 1 }
     let prev_nonempty_end: i64 = -1
+    let use_first = true
 
     while pos <= n {
-        let .Some(m) = regex_find_from(re, line, pos) else {
+        let m_opt: Option<RegexMatch> = if use_first {
+            use_first = false
+            .Some(first_m.clone())
+        } else {
+            regex_find_from(re, line, pos)
+        }
+        let .Some(m) = m_opt else {
             break
         }
         // Prevent empty match right at the end of a previous non-empty match
@@ -492,8 +535,10 @@ priv fn sed_apply_subst(
             match_num == target_n
         }
         if do_replace {
-            out.push(slice_str(line, last_copy, m.start))
-            out.push(sed_expand_replacement(replacement, line, m))
+            if m.start > last_copy {
+                out.push_str_range(line, last_copy, m.start - last_copy)
+            }
+            sed_push_replacement(mut out, replacement, line, m)
             last_copy = m.end
             replaced = true
             if !global {
@@ -508,10 +553,13 @@ priv fn sed_apply_subst(
         }
     }
     if !replaced {
-        return (line.clone(), false)
+        return false
     }
-    out.push(slice_str(line, last_copy, n))
-    (out, true)
+    if last_copy < n {
+        out.push_str_range(line, last_copy, n - last_copy)
+    }
+    line = out.into_str_lossy()
+    true
 }
 
 priv struct SedRuntime {
@@ -521,7 +569,7 @@ priv struct SedRuntime {
     pattern_space: str
     hold_space: str
     append_queue: Vec<str>
-    out: str
+    out: std.bytes.Bytes
     quiet: bool
     extended: bool
     last_regex: str
@@ -534,6 +582,37 @@ priv struct SedRuntime {
     exit_code: i32
     branch_target: Option<str>
     steps: u64
+    re_cache: Map<str, CompiledRegex>
+    last_re_key: str
+    last_re: Option<CompiledRegex>
+}
+
+priv fn SedRuntime.get_regex(mut rt: SedRuntime, pattern: str, ignore_case: bool) -> Result<CompiledRegex, str> {
+    let eff = if pattern.is_empty() { rt.last_regex.clone() } else { pattern.clone() }
+    if eff.is_empty() {
+        return .Err("sed: no previous regular expression")
+    }
+    rt.last_regex = eff.clone()
+    let key = if ignore_case { "i:$eff" } else { "s:$eff" }
+    if rt.last_re_key == key {
+        if rt.last_re is .Some(re) {
+            return .Ok(re.clone())
+        }
+    }
+    if rt.re_cache.lookup(key) is .Some(re) {
+        rt.last_re_key = key
+        rt.last_re = .Some(re.clone())
+        return .Ok(re)
+    }
+    match regex_compile(eff, rt.extended, ignore_case) {
+        .Ok(re) => {
+            rt.re_cache.insert(key.clone(), re.clone())
+            rt.last_re_key = key
+            rt.last_re = .Some(re.clone())
+            .Ok(re)
+        }
+        .Err(m) => .Err("sed: $m")
+    }
 }
 
 priv fn SedRuntime.eval_single_addr(
@@ -556,15 +635,11 @@ priv fn SedRuntime.eval_single_addr(
         SedAddr.LastLine => .Ok(is_last)
         SedAddr.RelOffset { .. } => .Ok(false)
         SedAddr.Regex { pattern, ignore_case } => {
-            let eff = if pattern.is_empty() { rt.last_regex.clone() } else { pattern.clone() }
-            if eff.is_empty() {
-                return .Err("sed: no previous regular expression")
+            let re = match rt.get_regex(pattern, ignore_case) {
+                .Ok(r) => r
+                .Err(m) => return .Err(m)
             }
-            rt.last_regex = eff.clone()
-            match regex_compile(eff, rt.extended, ignore_case) {
-                .Ok(re) => .Ok(regex_is_match(re, rt.pattern_space))
-                .Err(m) => .Err("sed: $m")
-            }
+            .Ok(regex_is_match(re, rt.pattern_space))
         }
     }
 }
@@ -723,22 +798,16 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
                 }
             }
             SedKind.Subst { pattern, replacement, global, ignore_case, print_flag, nth } => {
-                let eff = if pattern.is_empty() { rt.last_regex.clone() } else { pattern.clone() }
-                if eff.is_empty() {
-                    return .Err("sed: no previous regular expression")
-                }
-                rt.last_regex = eff.clone()
-                let re = match regex_compile(eff, rt.extended, ignore_case) {
+                let re = match rt.get_regex(pattern, ignore_case) {
                     .Ok(r) => r
-                    .Err(m) => return .Err("sed: $m")
+                    .Err(m) => return .Err(m)
                 }
-                let (new_ps, did) = sed_apply_subst(rt.pattern_space, re, replacement, global, nth)
-                rt.pattern_space = new_ps
+                let did = sed_apply_subst_in_place(mut rt.pattern_space, re, replacement, global, nth)
                 if did {
                     rt.subst_made = true
                     if print_flag {
-                        rt.out.push(rt.pattern_space)
-                        rt.out.push("\n")
+                        rt.out.push_str(rt.pattern_space)
+                        rt.out.push_byte('\n')
                     }
                 }
             }
@@ -747,47 +816,34 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
                 return .Ok(())
             }
             SedKind.DeleteFirst => {
-                let nl_pos: Option<u64> = .None
-                for k in 0..rt.pattern_space.len() {
-                    if rt.pattern_space.byte(k) == '\n' {
-                        nl_pos = .Some(k)
-                        break
-                    }
+                let pb: [u8] = rt.pattern_space
+                let p = std.bytes.find_byte(pb, 0, pb.len(), '\n')
+                if p < pb.len() {
+                    rt.pattern_space = slice_str(rt.pattern_space, p + 1, pb.len())
+                    rt.restart_cycle = true
+                    return .Ok(())
                 }
-                match nl_pos {
-                    .Some(p) => {
-                        rt.pattern_space = slice_str(rt.pattern_space, p + 1, rt.pattern_space.len())
-                        rt.restart_cycle = true
-                        return .Ok(())
-                    }
-                    .None => {
-                        rt.deleted = true
-                        return .Ok(())
-                    }
-                }
+                rt.deleted = true
+                return .Ok(())
             }
             SedKind.Print => {
-                rt.out.push(rt.pattern_space)
-                rt.out.push("\n")
+                rt.out.push_str(rt.pattern_space)
+                rt.out.push_byte('\n')
             }
             SedKind.PrintFirst => {
-                let nl_pos: Option<u64> = .None
-                for k in 0..rt.pattern_space.len() {
-                    if rt.pattern_space.byte(k) == '\n' {
-                        nl_pos = .Some(k)
-                        break
-                    }
+                let pb: [u8] = rt.pattern_space
+                let p = std.bytes.find_byte(pb, 0, pb.len(), '\n')
+                if p < pb.len() {
+                    rt.out.push_bytes(pb[0..p])
+                } else {
+                    rt.out.push_bytes(pb)
                 }
-                match nl_pos {
-                    .Some(p) => rt.out.push(slice_str(rt.pattern_space, 0, p))
-                    .None => rt.out.push(rt.pattern_space)
-                }
-                rt.out.push("\n")
+                rt.out.push_byte('\n')
             }
             SedKind.Quit { code, print_first } => {
                 if print_first && !rt.quiet {
-                    rt.out.push(rt.pattern_space)
-                    rt.out.push("\n")
+                    rt.out.push_str(rt.pattern_space)
+                    rt.out.push_byte('\n')
                 }
                 rt.flush_appends()
                 rt.quit_flag = true
@@ -798,41 +854,34 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
                 rt.append_queue.push(text.clone())
             }
             SedKind.Insert { text } => {
-                rt.out.push(text)
-                rt.out.push("\n")
+                rt.out.push_str(text)
+                rt.out.push_byte('\n')
             }
             SedKind.Change { text } => {
                 if is_range_end {
-                    rt.out.push(text)
-                    rt.out.push("\n")
+                    rt.out.push_str(text)
+                    rt.out.push_byte('\n')
                 }
                 rt.deleted = true
                 return .Ok(())
             }
-            SedKind.Translit { src, dst } => {
-                let b = std.bytes.Bytes.with_capacity(rt.pattern_space.len())
-                for k in 0..rt.pattern_space.len() {
-                    let ch = rt.pattern_space.byte(k)
-                    let mapped = ch
-                    for ti in 0..src.len() {
-                        if src[ti] == ch {
-                            mapped = dst[ti]
-                            break
-                        }
-                    }
-                    b.push_byte(mapped)
+            SedKind.Translit { lut } => {
+                let pb: [u8] = rt.pattern_space
+                let b = std.bytes.Bytes.with_capacity(pb.len())
+                for k in 0..pb.len() {
+                    b.push_byte(lut[pb[k].to_u64()])
                 }
-                rt.pattern_space = b.to_str() ?? ""
+                rt.pattern_space = b.into_str_lossy()
             }
             SedKind.LineNum => {
-                std.text.push_u64(mut rt.out, rt.line_idx + 1)
-                rt.out.push("\n")
+                rt.out.push_u64(rt.line_idx + 1)
+                rt.out.push_byte('\n')
             }
             SedKind.Next { append } => {
                 if !append {
                     if !rt.quiet {
-                        rt.out.push(rt.pattern_space)
-                        rt.out.push("\n")
+                        rt.out.push_str(rt.pattern_space)
+                        rt.out.push_byte('\n')
                     }
                     rt.flush_appends()
                     if rt.line_idx + 1 >= rt.lines.len() {
@@ -844,8 +893,8 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
                 } else {
                     if rt.line_idx + 1 >= rt.lines.len() {
                         if !rt.quiet {
-                            rt.out.push(rt.pattern_space)
-                            rt.out.push("\n")
+                            rt.out.push_str(rt.pattern_space)
+                            rt.out.push_byte('\n')
                         }
                         rt.flush_appends()
                         rt.quit_flag = true
@@ -873,9 +922,7 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
                 }
             }
             SedKind.Exchange => {
-                let tmp = rt.pattern_space.clone()
-                rt.pattern_space = rt.hold_space.clone()
-                rt.hold_space = tmp
+                std.mem.swap(mut rt.pattern_space, mut rt.hold_space)
             }
             SedKind.Label { .. } => {}
             SedKind.Branch { target, kind } => {
@@ -903,10 +950,10 @@ priv fn SedRuntime.exec_cmds(mut rt: SedRuntime, cmds: Vec<SedCmd>) -> Result<()
 
 priv fn SedRuntime.flush_appends(mut rt: SedRuntime) -> () {
     for a in rt.append_queue {
-        rt.out.push(a)
-        rt.out.push("\n")
+        rt.out.push_str(a)
+        rt.out.push_byte('\n')
     }
-    rt.append_queue = []
+    rt.append_queue.clear()
 }
 
 priv fn split_nul_raw(data: str) -> (Vec<str>, bool) {
@@ -928,15 +975,6 @@ priv fn split_nul_raw(data: str) -> (Vec<str>, bool) {
     (out, ended_nul)
 }
 
-priv fn sed_delim_str(null_data: bool) -> str {
-    if !null_data {
-        return "\n"
-    }
-    let b = std.bytes.Bytes.new()
-    b.push_byte(0)
-    b.to_str() ?? ""
-}
-
 priv fn sed_run_stream(
     data: str,
     cmds: Vec<SedCmd>,
@@ -946,7 +984,7 @@ priv fn sed_run_stream(
     null_data: bool,
 ) -> Result<(str, i32), str> {
     let (lines, ended_nl) = if null_data { split_nul_raw(data) } else { split_lines_raw(data) }
-    let term_sep = sed_delim_str(null_data)
+    let term_byte: u8 = if null_data { 0 } else { '\n' }
     let rt = SedRuntime {
         lines
         ended_nl
@@ -954,7 +992,7 @@ priv fn sed_run_stream(
         pattern_space: ""
         hold_space: ""
         append_queue: []
-        out: ""
+        out: std.bytes.Bytes.with_capacity(if quiet { 256 } else { data.len() + 16 })
         quiet
         extended
         last_regex: ""
@@ -967,12 +1005,15 @@ priv fn sed_run_stream(
         exit_code: 0
         branch_target: .None
         steps: 0
+        re_cache: Map.new<str, CompiledRegex>()
+        last_re_key: ""
+        last_re: .None
     }
     while rt.line_idx < rt.lines.len() && !rt.quit_flag {
         rt.pattern_space = rt.lines[rt.line_idx].clone()
         rt.deleted = false
         rt.subst_made = false
-        rt.append_queue = []
+        rt.append_queue.clear()
         rt.branch_target = .None
 
         while true {
@@ -990,16 +1031,16 @@ priv fn sed_run_stream(
             break
         }
         if !rt.deleted && !rt.quiet {
-            rt.out.push(rt.pattern_space)
+            rt.out.push_str(rt.pattern_space)
             let is_last = rt.line_idx + 1 >= rt.lines.len()
             if !is_last || rt.ended_nl {
-                rt.out.push(term_sep)
+                rt.out.push_byte(term_byte)
             }
         }
         rt.flush_appends()
         rt.line_idx += 1
     }
-    .Ok((rt.out, rt.exit_code))
+    .Ok((rt.out.into_str_lossy(), rt.exit_code))
 }
 
 priv fn builtin_sed(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
