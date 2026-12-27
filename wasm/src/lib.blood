@@ -1,21 +1,50 @@
 namespace bloodkit.wasm
 
-@export("bloodkit_run_json")
-pub fn bloodkit_run_json(input: [u8], mut out: [u8]) -> i64 {
-    let raw = try {
-        std.text.from_utf8_slice(input)?
-    } catch {
-        std.Malformed { .. } => {
-            let err_msg = "{\"exit_code\":2,\"stdout\":\"\",\"stderr\":\"bloodkit: invalid UTF-8 input\\n\",\"changes\":[]}"
-            return copy_out(err_msg, mut out)
+priv fn probe_img_prefix() -> u64 {
+    match std.hot.try_box_new_shared<u8>(0u8) {
+        .Ok(h) => {
+            let prefix = h & 0xFFFF_FFF0_0000_0000u64
+            let _ = std.hot.try_box_drop<u8>(h)
+            prefix
         }
+        .Err(_) => 0u64
     }
-    let resp = bloodkit.run_json(raw)
-    copy_out(resp, mut out)
 }
 
-@export("bloodkit_session_create")
-pub fn bloodkit_session_create(config_json: [u8]) -> u64 {
+priv fn latch_img_prefix(handle64: u64) -> () {
+    let prefix = handle64 & 0xFFFF_FFF0_0000_0000u64
+    if prefix != 0u64 {
+        let _ = std.sync.latch_process_seed(prefix)
+    }
+}
+
+priv fn expand_handle32(h32: u32) -> u64 {
+    if h32 == 0u32 {
+        return 0u64
+    }
+    let latched = std.sync.latch_process_seed(0u64)
+    let prefix = latched & 0xFFFF_FFF0_0000_0000u64
+    if prefix != 0u64 {
+        return prefix | h32.to_u64()
+    }
+    let probed = probe_img_prefix()
+    if probed == 0u64 {
+        return 0u64
+    }
+    probed | h32.to_u64()
+}
+
+priv fn clamp_i64_to_i32(n: i64) -> i32 {
+    if n > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else if n < -2_147_483_647i64 {
+        -2_147_483_647i32
+    } else {
+        n.to_i32()
+    }
+}
+
+priv fn session_create_u64(config_json: [u8]) -> u64 {
     let raw = try {
         std.text.from_utf8_slice(config_json)?
     } catch {
@@ -31,13 +60,15 @@ pub fn bloodkit_session_create(config_json: [u8]) -> u64 {
         }
     }
     match std.hot.try_box_new_shared(move sess) {
-        .Ok(handle) => handle
+        .Ok(handle) => {
+            latch_img_prefix(handle)
+            handle
+        }
         .Err(_) => 0u64
     }
 }
 
-@export("bloodkit_session_exec")
-pub fn bloodkit_session_exec(handle: u64, req_json: [u8], mut out: [u8]) -> i64 {
+priv fn session_exec_json_impl(handle: u64, req_json: [u8], mut out: [u8]) -> i64 {
     let raw = try {
         std.text.from_utf8_slice(req_json)?
     } catch {
@@ -65,8 +96,7 @@ pub fn bloodkit_session_exec(handle: u64, req_json: [u8], mut out: [u8]) -> i64 
     }
 }
 
-@export("bloodkit_session_read_output")
-pub fn bloodkit_session_read_output(handle: u64, mut out: [u8]) -> i64 {
+priv fn session_read_output_impl(handle: u64, mut out: [u8]) -> i64 {
     let cap = out.len()
     let res = std.hot.try_with_box_mut<bloodkit.Session, Result<str, i64>>(handle) { mut sess =>
         let pending_len = sess.pending_output_len()
@@ -84,8 +114,7 @@ pub fn bloodkit_session_read_output(handle: u64, mut out: [u8]) -> i64 {
     }
 }
 
-@export("bloodkit_session_exec_raw")
-pub fn bloodkit_session_exec_raw(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+priv fn session_exec_raw_impl(handle: u64, input: [u8], mut out: [u8]) -> i64 {
     let cap = out.len()
     let res = std.hot.try_with_box_mut<bloodkit.Session, Result<Vec<u8>, i64>>(handle) { mut sess =>
         let resp = sess.exec_raw_binary(input)
@@ -108,8 +137,30 @@ pub fn bloodkit_session_exec_raw(handle: u64, input: [u8], mut out: [u8]) -> i64
     }
 }
 
-@export("bloodkit_session_read_raw_output")
-pub fn bloodkit_session_read_raw_output(handle: u64, mut out: [u8]) -> i64 {
+priv fn session_exec_batch_raw_impl(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    let cap = out.len()
+    let res = std.hot.try_with_box_mut<bloodkit.Session, Result<Vec<u8>, i64>>(handle) { mut sess =>
+        let resp = sess.exec_batch_raw_binary(input)
+        let n = resp.len()
+        if n > cap {
+            sess.set_pending_raw_output(move resp)
+            .Err(-(n.to_i64()))
+        } else {
+            sess.clear_pending_raw_output()
+            .Ok(resp)
+        }
+    }
+    match res {
+        .Some(.Ok(payload)) => copy_bytes_out(payload.view_of(), mut out)
+        .Some(.Err(neg_need)) => neg_need
+        .None => {
+            let err_frame = bloodkit.encode_raw_batch_error(2, "bloodkit: invalid session handle", "")
+            copy_bytes_out(err_frame.view_of(), mut out)
+        }
+    }
+}
+
+priv fn session_read_raw_output_impl(handle: u64, mut out: [u8]) -> i64 {
     let cap = out.len()
     let res = std.hot.try_with_box_mut<bloodkit.Session, Result<Vec<u8>, i64>>(handle) { mut sess =>
         let pending_len = sess.pending_raw_output_len()
@@ -130,8 +181,7 @@ pub fn bloodkit_session_read_raw_output(handle: u64, mut out: [u8]) -> i64 {
     }
 }
 
-@export("bloodkit_session_snapshot")
-pub fn bloodkit_session_snapshot(handle: u64, mut out: [u8]) -> i64 {
+priv fn session_snapshot_impl(handle: u64, mut out: [u8]) -> i64 {
     let cap = out.len()
     let res = std.hot.try_with_box_mut<bloodkit.Session, Result<str, i64>>(handle) { mut sess =>
         let snap = sess.snapshot_json()
@@ -151,8 +201,7 @@ pub fn bloodkit_session_snapshot(handle: u64, mut out: [u8]) -> i64 {
     }
 }
 
-@export("bloodkit_session_reset")
-pub fn bloodkit_session_reset(handle: u64) -> i32 {
+priv fn session_reset_impl(handle: u64) -> i32 {
     let res = std.hot.try_with_box_mut<bloodkit.Session, i32>(handle) { mut sess =>
         sess.reset()
         1
@@ -160,9 +209,150 @@ pub fn bloodkit_session_reset(handle: u64) -> i32 {
     res ?? 0
 }
 
+priv fn session_destroy_impl(handle: u64) -> i32 {
+    if std.hot.try_box_drop<bloodkit.Session>(handle) { 1 } else { 0 }
+}
+
+@export("bloodkit_run_json")
+pub fn bloodkit_run_json(input: [u8], mut out: [u8]) -> i64 {
+    let raw = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { .. } => {
+            let err_msg = "{\"exit_code\":2,\"stdout\":\"\",\"stderr\":\"bloodkit: invalid UTF-8 input\\n\",\"changes\":[]}"
+            return copy_out(err_msg, mut out)
+        }
+    }
+    let resp = bloodkit.run_json(raw)
+    copy_out(resp, mut out)
+}
+
+@export("bloodkit_prewarm_mem")
+pub fn bloodkit_prewarm_mem(bytes: u32) -> u32 {
+    if bytes == 0u32 {
+        return 0u32
+    }
+    let max_bytes: u32 = 16_777_216u32
+    let clamped: u32 = if bytes > max_bytes { max_bytes } else { bytes }
+    let n: u64 = clamped.to_u64()
+    let buf = Vec.filled<u8>(n, 0u8)
+    let page: u64 = 65536u64
+    let off: u64 = 0u64
+    while off < n {
+        let seg = buf.items.slice_mut(off, off + 1u64)
+        std.mem.volatile_zero(mut seg)
+        off += page
+    }
+    let tail = buf.items.slice_mut(n - 1u64, n)
+    std.mem.volatile_zero(mut tail)
+    let prefix = probe_img_prefix()
+    if prefix != 0u64 {
+        let _ = std.sync.latch_process_seed(prefix)
+    }
+    clamped
+}
+
+@export("bloodkit_session_create")
+pub fn bloodkit_session_create(config_json: [u8]) -> u64 {
+    session_create_u64(config_json)
+}
+
+@export("bloodkit_session_exec")
+pub fn bloodkit_session_exec(handle: u64, req_json: [u8], mut out: [u8]) -> i64 {
+    session_exec_json_impl(handle, req_json, mut out)
+}
+
+@export("bloodkit_session_read_output")
+pub fn bloodkit_session_read_output(handle: u64, mut out: [u8]) -> i64 {
+    session_read_output_impl(handle, mut out)
+}
+
+@export("bloodkit_session_exec_raw")
+pub fn bloodkit_session_exec_raw(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    session_exec_raw_impl(handle, input, mut out)
+}
+
+@export("bloodkit_session_exec_batch_raw")
+pub fn bloodkit_session_exec_batch_raw(handle: u64, input: [u8], mut out: [u8]) -> i64 {
+    session_exec_batch_raw_impl(handle, input, mut out)
+}
+
+@export("bloodkit_session_read_raw_output")
+pub fn bloodkit_session_read_raw_output(handle: u64, mut out: [u8]) -> i64 {
+    session_read_raw_output_impl(handle, mut out)
+}
+
+@export("bloodkit_session_snapshot")
+pub fn bloodkit_session_snapshot(handle: u64, mut out: [u8]) -> i64 {
+    session_snapshot_impl(handle, mut out)
+}
+
+@export("bloodkit_session_reset")
+pub fn bloodkit_session_reset(handle: u64) -> i32 {
+    session_reset_impl(handle)
+}
+
 @export("bloodkit_session_destroy")
 pub fn bloodkit_session_destroy(handle: u64) -> i32 {
-    if std.hot.try_box_drop<bloodkit.Session>(handle) { 1 } else { 0 }
+    session_destroy_impl(handle)
+}
+
+@export("bloodkit_session_create32")
+pub fn bloodkit_session_create32(config_json: [u8]) -> u32 {
+    let handle64 = session_create_u64(config_json)
+    if handle64 == 0u64 {
+        return 0u32
+    }
+    if (handle64 & 0x0000_000F_0000_0000u64) != 0u64 {
+        let _ = std.hot.try_box_drop<bloodkit.Session>(handle64)
+        return 0u32
+    }
+    let h32 = handle64.to_u32()
+    if h32 == 0u32 || expand_handle32(h32) != handle64 {
+        let _ = std.hot.try_box_drop<bloodkit.Session>(handle64)
+        return 0u32
+    }
+    h32
+}
+
+@export("bloodkit_session_exec32")
+pub fn bloodkit_session_exec32(h32: u32, req_json: [u8], mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_exec_json_impl(expand_handle32(h32), req_json, mut out))
+}
+
+@export("bloodkit_session_read_output32")
+pub fn bloodkit_session_read_output32(h32: u32, mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_read_output_impl(expand_handle32(h32), mut out))
+}
+
+@export("bloodkit_session_exec_raw32")
+pub fn bloodkit_session_exec_raw32(h32: u32, input: [u8], mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_exec_raw_impl(expand_handle32(h32), input, mut out))
+}
+
+@export("bloodkit_session_exec_batch_raw32")
+pub fn bloodkit_session_exec_batch_raw32(h32: u32, input: [u8], mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_exec_batch_raw_impl(expand_handle32(h32), input, mut out))
+}
+
+@export("bloodkit_session_read_raw_output32")
+pub fn bloodkit_session_read_raw_output32(h32: u32, mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_read_raw_output_impl(expand_handle32(h32), mut out))
+}
+
+@export("bloodkit_session_snapshot32")
+pub fn bloodkit_session_snapshot32(h32: u32, mut out: [u8]) -> i32 {
+    clamp_i64_to_i32(session_snapshot_impl(expand_handle32(h32), mut out))
+}
+
+@export("bloodkit_session_reset32")
+pub fn bloodkit_session_reset32(h32: u32) -> i32 {
+    session_reset_impl(expand_handle32(h32))
+}
+
+@export("bloodkit_session_destroy32")
+pub fn bloodkit_session_destroy32(h32: u32) -> i32 {
+    session_destroy_impl(expand_handle32(h32))
 }
 
 struct GatePendingOutput {
