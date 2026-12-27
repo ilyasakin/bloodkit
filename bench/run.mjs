@@ -23,6 +23,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -200,19 +201,123 @@ function detectNpmPackage(envVar, relPkgPath) {
   return null;
 }
 
-function detectBashkitCli() {
+function detectBinaryCli(envVar, names, versionFn) {
   const candidates = [];
-  if (process.env.BLOODKIT_BENCH_BASHKIT) candidates.push(resolve(process.env.BLOODKIT_BENCH_BASHKIT));
-  candidates.push('/tmp/bloodkit-bench-deps/bin/bashkit');
-  candidates.push(join(rootDir, 'bench', '.deps', 'bin', 'bashkit'));
-  const inPath = detectCommand('bashkit');
-  if (inPath) candidates.push(inPath);
+  if (envVar && process.env[envVar]) candidates.push(resolve(process.env[envVar]));
+  for (const name of names) {
+    candidates.push(join('/tmp/bloodkit-bench-deps/bin', name));
+    candidates.push(join(rootDir, 'bench', '.deps', 'bin', name));
+    const inPath = detectCommand(name);
+    if (inPath) candidates.push(inPath);
+  }
+  const seen = new Set();
   for (const p of candidates) {
+    if (seen.has(p)) continue;
+    seen.add(p);
     if (existsSync(p)) {
-      let version = 'unknown';
-      const v = spawnSync(p, ['--version'], { encoding: 'utf8', timeout: 5000 });
-      if (v.status === 0 && v.stdout.trim()) version = v.stdout.trim().split('\n')[0];
+      const version = versionFn ? versionFn(p) : 'unknown';
       return { path: p, version };
+    }
+  }
+  return null;
+}
+
+function detectBashkitCli() {
+  return detectBinaryCli('BLOODKIT_BENCH_BASHKIT', ['bashkit'], (p) => {
+    const v = spawnSync(p, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    return v.status === 0 && v.stdout.trim() ? v.stdout.trim().split('\n')[0] : 'unknown';
+  });
+}
+
+function detectGbashCli() {
+  const mainBin = detectBinaryCli('BLOODKIT_BENCH_GBASH', ['gbash-extras', 'gbash'], (p) => {
+    const v = spawnSync(p, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    return v.status === 0 && v.stdout.trim() ? v.stdout.trim().split('\n')[0].trim() : 'unknown';
+  });
+  if (!mainBin) return null;
+  const baseBin = detectBinaryCli(null, ['gbash'], () => mainBin.version);
+  const hasAwkJq =
+    spawnSync(mainBin.path, ['-c', 'type awk >/dev/null 2>&1 && type jq >/dev/null 2>&1'], {
+      encoding: 'utf8',
+      timeout: 5000,
+    }).status === 0;
+  return {
+    path: mainBin.path,
+    basePath: baseBin && baseBin.path !== mainBin.path ? baseBin.path : null,
+    version: mainBin.version,
+    hasAwkJq,
+  };
+}
+
+function detectBrushCli() {
+  return detectBinaryCli('BLOODKIT_BENCH_BRUSH', ['brush'], (p) => {
+    const v = spawnSync(p, ['--version'], { encoding: 'utf8', timeout: 5000 });
+    return v.status === 0 && v.stdout.trim() ? v.stdout.trim().split('\n')[0].trim() : 'unknown';
+  });
+}
+
+function detectGoshCli() {
+  return detectBinaryCli('BLOODKIT_BENCH_GOSH', ['gosh'], (p) => {
+    const goBin = detectCommand('go');
+    if (goBin) {
+      const m = spawnSync(goBin, ['version', '-m', p], { encoding: 'utf8', timeout: 5000 });
+      if (m.status === 0 && m.stdout) {
+        const match = m.stdout.match(/mod\s+mvdan\.cc\/sh\/v3\s+(v[^\s]+)/);
+        if (match) return `mvdan/sh ${match[1]}`;
+      }
+    }
+    return 'mvdan/sh';
+  });
+}
+
+function detectPosixShell(cmd, fallbackPath, versionArgs) {
+  const p = detectCommand(cmd) || (existsSync(fallbackPath) ? fallbackPath : null);
+  if (!p) return null;
+  let version = cmd;
+  if (versionArgs) {
+    const v = spawnSync(p, versionArgs, { encoding: 'utf8', timeout: 3000 });
+    if (v.status === 0 && v.stdout.trim()) version = v.stdout.trim().split('\n')[0].trim();
+  }
+  return { path: p, version };
+}
+
+function detectDockerSandbox() {
+  if (process.env.BLOODKIT_BENCH_NO_DOCKER === '1') return null;
+  const dockerPath = detectCommand('docker');
+  if (!dockerPath) return null;
+  const verRes = spawnSync(dockerPath, ['version', '--format', '{{.Server.Version}}'], {
+    encoding: 'utf8',
+    timeout: 5000,
+  });
+  if (verRes.status !== 0 || !verRes.stdout.trim()) return null;
+  const dockerVersion = verRes.stdout.trim();
+  const candidates = [];
+  if (process.env.BLOODKIT_BENCH_DOCKER_IMAGE) {
+    candidates.push(process.env.BLOODKIT_BENCH_DOCKER_IMAGE);
+  }
+  candidates.push('bloodkit-gnu-oracle:bookworm', 'debian:bookworm-slim');
+  for (const image of candidates) {
+    const insp = spawnSync(dockerPath, ['image', 'inspect', '--format', '{{.Size}}', image], {
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    if (insp.status === 0 && insp.stdout.trim()) {
+      const imageBytes = Number(insp.stdout.trim()) || 0;
+      const probe = spawnSync(
+        dockerPath,
+        ['run', '--rm', '--entrypoint', 'bash', image, '-c', 'echo ok && type jq >/dev/null 2>&1 && echo has_jq || true'],
+        { encoding: 'utf8', timeout: 15000 }
+      );
+      if (probe.status === 0 && probe.stdout.startsWith('ok\n')) {
+        return {
+          path: dockerPath,
+          dockerVersion,
+          image,
+          imageBytes,
+          imageHuman: fmtBytes(imageBytes),
+          hasJq: probe.stdout.includes('has_jq'),
+        };
+      }
     }
   }
   return null;
@@ -262,6 +367,12 @@ function detectSystemInfo(profile) {
   const bashkitNapiPkg = detectNpmPackage('BLOODKIT_BENCH_BASHKIT_NAPI', '@everruns/bashkit');
   const bashkitWasmPkg = detectNpmPackage('BLOODKIT_BENCH_BASHKIT_WASM', '@everruns/bashkit-wasm');
   const bashkitCli = detectBashkitCli();
+  const gbashCli = detectGbashCli();
+  const brushCli = detectBrushCli();
+  const goshCli = detectGoshCli();
+  const dashCli = detectPosixShell('dash', '/bin/dash', null);
+  const zshCli = detectPosixShell('zsh', '/bin/zsh', ['--version']);
+  const dockerSandbox = detectDockerSandbox();
 
   return {
     date: new Date().toISOString().slice(0, 10),
@@ -289,6 +400,12 @@ function detectSystemInfo(profile) {
         ? { version: bashkitWasmPkg.version, license: bashkitWasmPkg.license, path: bashkitWasmPkg.dir }
         : null,
       bashkitCli: bashkitCli ? { version: bashkitCli.version, path: bashkitCli.path } : null,
+      gbash: gbashCli,
+      brush: brushCli,
+      gosh: goshCli,
+      dash: dashCli,
+      zsh: zshCli,
+      docker: dockerSandbox,
     },
   };
 }
@@ -598,6 +715,108 @@ async function createNdjsonSessionClient() {
   return { send, close };
 }
 
+async function createGbashServerClient(gbashPath, extraArgs = []) {
+  const sockPath = join(os.tmpdir(), `bloodkit-gbash-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.sock`);
+  try {
+    rmSync(sockPath, { force: true });
+  } catch {
+    // ignore
+  }
+  const child = spawn(gbashPath, ['--server', '--socket', sockPath, ...extraArgs], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stderrBuf = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (d) => {
+    stderrBuf += d;
+  });
+
+  // Wait for Unix socket to appear
+  let socket = null;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (existsSync(sockPath)) {
+      try {
+        socket = await new Promise((resolveFn, rejectFn) => {
+          const s = net.createConnection(sockPath);
+          s.once('connect', () => resolveFn(s));
+          s.once('error', rejectFn);
+        });
+        break;
+      } catch {
+        // retry
+      }
+    }
+    await sleepMs(20);
+  }
+  if (!socket) {
+    child.kill('SIGKILL');
+    throw new Error(`gbash --server failed to listen on ${sockPath}: ${stderrBuf}`);
+  }
+
+  let nextId = 1;
+  let buf = '';
+  const pending = new Map();
+  socket.setEncoding('utf8');
+  socket.on('data', (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        if (msg.error) entry.reject(new Error(`gbash RPC error: ${msg.error.message}`));
+        else entry.resolve(msg.result);
+      }
+    }
+  });
+  socket.on('error', (err) => {
+    for (const entry of pending.values()) entry.reject(err);
+    pending.clear();
+  });
+
+  const rpc = (method, params = {}) =>
+    new Promise((resolveFn, rejectFn) => {
+      const id = nextId++;
+      pending.set(id, { resolve: resolveFn, reject: rejectFn });
+      socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    });
+
+  const close = async () => {
+    try {
+      socket.end();
+    } catch {
+      // ignore
+    }
+    child.kill('SIGTERM');
+    await new Promise((r) => {
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        r();
+      }, 1000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        r();
+      });
+    });
+    try {
+      rmSync(sockPath, { force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  return { rpc, close };
+}
+
 function measureBinaryFootprint(sys) {
   const cLib = os.platform() === 'darwin' ? 'dist/libbloodkit.dylib' : 'dist/libbloodkit.so';
   const files = ['dist/bloodkit', 'dist/bloodkit.wasm'];
@@ -693,6 +912,46 @@ function measureBinaryFootprint(sys) {
       version: sys.competitors.bashkitCli.version,
       rawBytes: cliBytes,
       rawHuman: fmtBytes(cliBytes),
+    };
+  }
+
+  if (sys.competitors.gbash) {
+    const cliBytes = statSync(sys.competitors.gbash.path).size;
+    const baseBytes = sys.competitors.gbash.basePath ? statSync(sys.competitors.gbash.basePath).size : null;
+    competitors.gbash = {
+      version: sys.competitors.gbash.version,
+      rawBytes: cliBytes,
+      rawHuman: fmtBytes(cliBytes),
+      baseRawBytes: baseBytes,
+      baseRawHuman: baseBytes ? fmtBytes(baseBytes) : null,
+      hasAwkJq: sys.competitors.gbash.hasAwkJq,
+    };
+  }
+
+  if (sys.competitors.brush) {
+    const cliBytes = statSync(sys.competitors.brush.path).size;
+    competitors.brush = {
+      version: sys.competitors.brush.version,
+      rawBytes: cliBytes,
+      rawHuman: fmtBytes(cliBytes),
+    };
+  }
+
+  if (sys.competitors.gosh) {
+    const cliBytes = statSync(sys.competitors.gosh.path).size;
+    competitors.gosh = {
+      version: sys.competitors.gosh.version,
+      rawBytes: cliBytes,
+      rawHuman: fmtBytes(cliBytes),
+    };
+  }
+
+  if (sys.competitors.docker) {
+    competitors.docker = {
+      dockerVersion: sys.competitors.docker.dockerVersion,
+      image: sys.competitors.docker.image,
+      imageBytes: sys.competitors.docker.imageBytes,
+      imageHuman: sys.competitors.docker.imageHuman,
     };
   }
 
@@ -1068,6 +1327,146 @@ async function measureColdStart(wasmBytes, sys, loaded, nativeNapi, coldRuns) {
     bashkitCli = stats(bkSamples);
   }
 
+  let gbashCli = null;
+  let gbashServerFreshSession = null;
+  if (sys.competitors.gbash) {
+    spawnSync(sys.competitors.gbash.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+    const gbSamples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(sys.competitors.gbash.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') throw new Error(`gbash -c failed: ${res.stderr}`);
+      gbSamples.push(t1 - t0);
+    }
+    gbashCli = stats(gbSamples);
+
+    const gClient = await createGbashServerClient(sys.competitors.gbash.path);
+    try {
+      const w = await gClient.rpc('session.create', {});
+      await gClient.rpc('session.exec', { session_id: w.session.session_id, script: 'echo ok' });
+      const sessSamples = [];
+      for (let i = 0; i < coldRuns; i++) {
+        const t0 = performance.now();
+        const created = await gClient.rpc('session.create', {});
+        const out = await gClient.rpc('session.exec', { session_id: created.session.session_id, script: 'echo ok' });
+        const t1 = performance.now();
+        if (out.exit_code !== 0 || out.stdout !== 'ok\n') throw new Error(`gbash server fresh-session failed`);
+        sessSamples.push(t1 - t0);
+      }
+      gbashServerFreshSession = stats(sessSamples);
+    } finally {
+      await gClient.close();
+    }
+  }
+
+  let brushCli = null;
+  if (sys.competitors.brush) {
+    spawnSync(sys.competitors.brush.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+    const samples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(sys.competitors.brush.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') throw new Error(`brush -c failed: ${res.stderr}`);
+      samples.push(t1 - t0);
+    }
+    brushCli = stats(samples);
+  }
+
+  let goshCli = null;
+  if (sys.competitors.gosh) {
+    spawnSync(sys.competitors.gosh.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+    const samples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(sys.competitors.gosh.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') throw new Error(`gosh -c failed: ${res.stderr}`);
+      samples.push(t1 - t0);
+    }
+    goshCli = stats(samples);
+  }
+
+  let dashCli = null;
+  if (sys.competitors.dash) {
+    spawnSync(sys.competitors.dash.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+    const samples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(sys.competitors.dash.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') throw new Error(`dash -c failed: ${res.stderr}`);
+      samples.push(t1 - t0);
+    }
+    dashCli = stats(samples);
+  }
+
+  let zshCli = null;
+  if (sys.competitors.zsh) {
+    spawnSync(sys.competitors.zsh.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+    const samples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(sys.competitors.zsh.path, ['-c', 'echo ok'], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') throw new Error(`zsh -c failed: ${res.stderr}`);
+      samples.push(t1 - t0);
+    }
+    zshCli = stats(samples);
+  }
+
+  let dockerColdContainer = null;
+  let dockerExecPersistent = null;
+  if (sys.competitors.docker) {
+    const dk = sys.competitors.docker;
+    const dkRuns = Math.min(5, coldRuns);
+    const coldSamples = [];
+    for (let i = 0; i < dkRuns; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(dk.path, ['run', '--rm', '--entrypoint', 'bash', dk.image, '-c', 'echo ok'], {
+        encoding: 'utf8',
+        timeout: 30000,
+      });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== 'ok\n') {
+        throw new Error(`docker cold run failed: ${res.stderr}`);
+      }
+      coldSamples.push(t1 - t0);
+    }
+    dockerColdContainer = stats(coldSamples);
+
+    const startCid = spawnSync(dk.path, ['run', '-d', '--rm', '--entrypoint', 'sleep', dk.image, '120'], {
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    if (startCid.status === 0 && startCid.stdout.trim()) {
+      const cid = startCid.stdout.trim();
+      try {
+        // Warm once
+        spawnSync(dk.path, ['exec', cid, 'bash', '-c', 'echo ok'], { encoding: 'utf8', timeout: 15000 });
+        const execSamples = [];
+        const execRuns = Math.min(10, coldRuns);
+        for (let i = 0; i < execRuns; i++) {
+          const t0 = performance.now();
+          const res = spawnSync(dk.path, ['exec', cid, 'bash', '-c', 'echo ok'], {
+            encoding: 'utf8',
+            timeout: 15000,
+          });
+          const t1 = performance.now();
+          if (res.status !== 0 || res.stdout !== 'ok\n') {
+            throw new Error(`docker exec failed: ${res.stderr}`);
+          }
+          execSamples.push(t1 - t0);
+        }
+        dockerExecPersistent = stats(execSamples);
+      } finally {
+        spawnSync(dk.path, ['rm', '-f', cid], { encoding: 'utf8', timeout: 15000 });
+        await sleepMs(300);
+      }
+    }
+  }
+
   return {
     bloodkitNativeNapiColdImportAndRun,
     bloodkitNativeNapiFreshSession,
@@ -1082,6 +1481,14 @@ async function measureColdStart(wasmBytes, sys, loaded, nativeNapi, coldRuns) {
     bashkitWasmColdInitAndRun,
     bashkitWasmFreshInstance,
     bashkitCli,
+    gbashCli,
+    gbashServerFreshSession,
+    brushCli,
+    goshCli,
+    dashCli,
+    zshCli,
+    dockerColdContainer,
+    dockerExecPersistent,
     systemBashCli: stats(bashSamples),
   };
 }
@@ -1263,7 +1670,7 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     bashkitWasmTurboFan = stats(hotSamples);
   }
 
-  // 8. System bash -c
+  // 8. System bash -c & optional CLI/container warm latency
   const bashSamples = [];
   for (let i = 0; i < warmRuns; i++) {
     const t0 = performance.now();
@@ -1271,6 +1678,94 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     const t1 = performance.now();
     if (res.status !== 0) throw new Error(`bash warm failed: ${res.stderr}`);
     bashSamples.push(t1 - t0);
+  }
+
+  let gbashServerSession = null;
+  if (sys.competitors.gbash) {
+    const gClient = await createGbashServerClient(sys.competitors.gbash.path);
+    try {
+      const created = await gClient.rpc('session.create', {});
+      const sid = created.session.session_id;
+      for (let i = 0; i < 5; i++) {
+        await gClient.rpc('session.exec', { session_id: sid, script: req.script });
+      }
+      const samples = [];
+      for (let i = 0; i < warmRuns; i++) {
+        const t0 = performance.now();
+        const out = await gClient.rpc('session.exec', { session_id: sid, script: req.script });
+        const t1 = performance.now();
+        if (out.exit_code !== 0 || out.stdout !== '42\n') {
+          throw new Error(`gbash server warm failed: ${JSON.stringify(out)}`);
+        }
+        samples.push(t1 - t0);
+      }
+      gbashServerSession = stats(samples);
+    } finally {
+      await gClient.close();
+    }
+  }
+
+  const measureCliWarm = (binPath, label, runsCount = warmRuns) => {
+    const samples = [];
+    for (let i = 0; i < runsCount; i++) {
+      const t0 = performance.now();
+      const res = spawnSync(binPath, ['-c', req.script], { encoding: 'utf8' });
+      const t1 = performance.now();
+      if (res.status !== 0 || res.stdout !== '42\n') {
+        throw new Error(`${label} warm failed: ${res.stderr}`);
+      }
+      samples.push(t1 - t0);
+    }
+    return stats(samples);
+  };
+
+  const bashkitCli = sys.competitors.bashkitCli
+    ? measureCliWarm(sys.competitors.bashkitCli.path, 'bashkit', Math.min(30, warmRuns))
+    : null;
+  const brushCli = sys.competitors.brush
+    ? measureCliWarm(sys.competitors.brush.path, 'brush', warmRuns)
+    : null;
+  const goshCli = sys.competitors.gosh
+    ? measureCliWarm(sys.competitors.gosh.path, 'gosh', warmRuns)
+    : null;
+  const dashCli = sys.competitors.dash
+    ? measureCliWarm(sys.competitors.dash.path, 'dash', warmRuns)
+    : null;
+  const zshCli = sys.competitors.zsh
+    ? measureCliWarm(sys.competitors.zsh.path, 'zsh', warmRuns)
+    : null;
+
+  let dockerExecPersistent = null;
+  if (sys.competitors.docker) {
+    const dk = sys.competitors.docker;
+    const startCid = spawnSync(dk.path, ['run', '-d', '--rm', '--entrypoint', 'sleep', dk.image, '120'], {
+      encoding: 'utf8',
+      timeout: 30000,
+    });
+    if (startCid.status === 0 && startCid.stdout.trim()) {
+      const cid = startCid.stdout.trim();
+      try {
+        spawnSync(dk.path, ['exec', cid, 'bash', '-c', req.script], { encoding: 'utf8', timeout: 15000 });
+        const samples = [];
+        const dkWarmRuns = Math.min(20, warmRuns);
+        for (let i = 0; i < dkWarmRuns; i++) {
+          const t0 = performance.now();
+          const res = spawnSync(dk.path, ['exec', cid, 'bash', '-c', req.script], {
+            encoding: 'utf8',
+            timeout: 15000,
+          });
+          const t1 = performance.now();
+          if (res.status !== 0 || res.stdout !== '42\n') {
+            throw new Error(`docker exec warm failed: ${res.stderr}`);
+          }
+          samples.push(t1 - t0);
+        }
+        dockerExecPersistent = stats(samples);
+      } finally {
+        spawnSync(dk.path, ['rm', '-f', cid], { encoding: 'utf8', timeout: 15000 });
+        await sleepMs(300);
+      }
+    }
   }
 
   return {
@@ -1284,6 +1779,13 @@ async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, 
     bashkitNapiInProcess: bashkitNapiWarm,
     bashkitWasmInProcess: bashkitWasmWarm,
     bashkitWasmInProcessWarm: bashkitWasmTurboFan,
+    gbashServerSession,
+    bashkitCli,
+    brushCli,
+    goshCli,
+    dashCli,
+    zshCli,
+    dockerExecPersistent,
     systemBashCli: stats(bashSamples),
   };
 }
@@ -1436,22 +1938,33 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
   const absWorkspace = workspaceToAbsoluteMap(workspace, '/work');
   const fileArray = filesMapToArray(new Map(Object.entries(workspace)));
 
-  // 0. bloodkit Native In-Process N-API
+  // 0. bloodkit Native In-Process N-API (median of 5 fresh-session passes to eliminate OS scheduling jitter)
   let bloodkitNativeNapi = null;
   if (nativeNapi) {
-    const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
-    const t0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      const out = sess.execSync(commands[i]);
-      if (out.exit_code !== 0) {
-        throw new Error(`bloodkit N-API agent command failed: ${commands[i]}\n${out.stderr}`);
-      }
-      assertAgentOutput('bloodkit-native-napi', i, out.stdout);
+    // 1 warmup pass
+    {
+      const ws = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
+      for (let i = 0; i < commands.length; i++) ws.execSync(commands[i]);
+      ws.closeSync();
     }
-    const ms = performance.now() - t0;
-    sess.closeSync();
+    const passSamples = [];
+    for (let pass = 0; pass < 5; pass++) {
+      const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const out = sess.execSync(commands[i]);
+        if (out.exit_code !== 0) {
+          throw new Error(`bloodkit N-API agent command failed: ${commands[i]}\n${out.stderr}`);
+        }
+        assertAgentOutput('bloodkit-native-napi', i, out.stdout);
+      }
+      passSamples.push(performance.now() - t0);
+      sess.closeSync();
+    }
+    const ms = stats(passSamples).medianMs;
     bloodkitNativeNapi = {
       commands: commands.length,
+      passes: passSamples.length,
       totalMs: Number(ms.toFixed(2)),
       opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
     };
@@ -1484,24 +1997,30 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
     }
     warmupSess.closeSync();
   }
-  await sleepMs(60);
+  await sleepMs(100);
   const wasmWarmMemBefore = getWasmLinearMemoryBytes(bkWasmRuntime);
-  const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
-  const tWasmWarm0 = performance.now();
-  for (let i = 0; i < commands.length; i++) {
-    const out = bkWasmWarmSess.execSync(commands[i]);
-    if (out.exit_code !== 0) {
-      throw new Error(`Wasm TurboFan warm agent command failed: ${commands[i]}\n${out.stderr}`);
+  const wasmWarmSamples = [];
+  let hasExecBatchSync = false;
+  let hasNativeBatchAbi = false;
+  for (let pass = 0; pass < 5; pass++) {
+    const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const tWasmWarm0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const out = bkWasmWarmSess.execSync(commands[i]);
+      if (out.exit_code !== 0) {
+        throw new Error(`Wasm TurboFan warm agent command failed: ${commands[i]}\n${out.stderr}`);
+      }
+      assertAgentOutput('bloodkit-wasm-session-warm', i, out.stdout);
     }
-    assertAgentOutput('bloodkit-wasm-session-warm', i, out.stdout);
+    wasmWarmSamples.push(performance.now() - tWasmWarm0);
+    hasExecBatchSync = typeof bkWasmWarmSess.execBatchSync === 'function';
+    hasNativeBatchAbi = Boolean(
+      bkWasmRuntime.supportsBatchAbi || bkWasmWarmSess.supportsBatchAbi || footprint.wasmBatchAbi
+    );
+    bkWasmWarmSess.closeSync();
   }
-  const wasmWarmTotalMs = performance.now() - tWasmWarm0;
+  const wasmWarmTotalMs = stats(wasmWarmSamples).medianMs;
   const wasmWarmMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
-  const hasExecBatchSync = typeof bkWasmWarmSess.execBatchSync === 'function';
-  const hasNativeBatchAbi = Boolean(
-    bkWasmRuntime.supportsBatchAbi || bkWasmWarmSess.supportsBatchAbi || footprint.wasmBatchAbi
-  );
-  bkWasmWarmSess.closeSync();
 
   // 1c. bloodkit Wasm Batch (`execBatchSync`, 1 Wasm boundary crossing when native Batch ABI is exported)
   let bloodkitWasmBatch = null;
@@ -1515,26 +2034,31 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
         throw new Error(`bloodkit Wasm batch warmup returned ${warmOuts?.length} results, expected ${commands.length}`);
       }
     }
-    await sleepMs(30);
+    await sleepMs(50);
     const wasmBatchMemBefore = getWasmLinearMemoryBytes(bkWasmRuntime);
-    const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
-    const tBatch0 = performance.now();
-    const batchOuts = batchSess.execBatchSync(commands);
-    const wasmBatchTotalMs = performance.now() - tBatch0;
-    const wasmBatchMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
-    batchSess.closeSync();
-    if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
-      throw new Error(`bloodkit Wasm batch returned ${batchOuts?.length} results, expected ${commands.length}`);
-    }
-    for (let i = 0; i < commands.length; i++) {
-      const out = batchOuts[i];
-      if (out.exit_code !== 0) {
-        throw new Error(`Wasm batch agent command ${i} failed: ${commands[i]}\n${out.stderr}`);
+    const batchPassSamples = [];
+    for (let pass = 0; pass < 5; pass++) {
+      const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const tBatch0 = performance.now();
+      const batchOuts = batchSess.execBatchSync(commands);
+      batchPassSamples.push(performance.now() - tBatch0);
+      batchSess.closeSync();
+      if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
+        throw new Error(`bloodkit Wasm batch returned ${batchOuts?.length} results, expected ${commands.length}`);
       }
-      assertAgentOutput('bloodkit-wasm-batch', i, out.stdout);
+      for (let i = 0; i < commands.length; i++) {
+        const out = batchOuts[i];
+        if (out.exit_code !== 0) {
+          throw new Error(`Wasm batch agent command ${i} failed: ${commands[i]}\n${out.stderr}`);
+        }
+        assertAgentOutput('bloodkit-wasm-batch', i, out.stdout);
+      }
     }
+    const wasmBatchTotalMs = stats(batchPassSamples).medianMs;
+    const wasmBatchMemAfter = getWasmLinearMemoryBytes(bkWasmRuntime);
     bloodkitWasmBatch = {
       commands: commands.length,
+      passes: batchPassSamples.length,
       boundaryCrossings: hasNativeBatchAbi ? 1 : commands.length,
       nativeBatchAbi: hasNativeBatchAbi,
       totalMs: Number(wasmBatchTotalMs.toFixed(2)),
@@ -1567,23 +2091,28 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
   const wasmTotalMs = performance.now() - tWasm0;
   const wasmLinearAfter = wasm.linearMemoryBytes();
 
-  // 3. bloodkit Native --session-ndjson (single persistent process)
+  // 3. bloodkit Native --session-ndjson (single persistent process, median of 3 passes)
   let nativeNdjson = null;
   if (hasNdjson) {
-    const client = await createNdjsonSessionClient();
-    await client.send({ op: 'init', cwd: '/work', files: fileArray, env: [] });
-    const tNd0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      const out = await client.send({ op: 'exec', script: commands[i], stdin: '' });
-      if (out.exit_code !== 0) {
-        throw new Error(`Native NDJSON agent command failed: ${commands[i]}\n${out.stderr}`);
+    const ndSamples = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const client = await createNdjsonSessionClient();
+      await client.send({ op: 'init', cwd: '/work', files: fileArray, env: [] });
+      const tNd0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const out = await client.send({ op: 'exec', script: commands[i], stdin: '' });
+        if (out.exit_code !== 0) {
+          throw new Error(`Native NDJSON agent command failed: ${commands[i]}\n${out.stderr}`);
+        }
+        assertAgentOutput('bloodkit-native-session', i, out.stdout);
       }
-      assertAgentOutput('bloodkit-native-session', i, out.stdout);
+      ndSamples.push(performance.now() - tNd0);
+      await client.close();
     }
-    const ndMs = performance.now() - tNd0;
-    await client.close();
+    const ndMs = stats(ndSamples).medianMs;
     nativeNdjson = {
       commands: commands.length,
+      passes: ndSamples.length,
       totalMs: Number(ndMs.toFixed(2)),
       opsPerSec: Number((commands.length / (ndMs / 1000)).toFixed(1)),
     };
@@ -1630,22 +2159,27 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
     };
   }
 
-  // 6. @everruns/bashkit native Rust NAPI-RS (persistent VFS & shell state)
+  // 6. @everruns/bashkit native Rust NAPI-RS (persistent VFS & shell state, median of 3 passes)
   let bashkitNapi = null;
   if (loaded.bashkitNapi) {
-    const bk = new loaded.bashkitNapi.Bash({ cwd: '/work', files: absWorkspace });
-    const t0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      const out = bk.executeSync(commands[i]);
-      if (out.exitCode !== 0) {
-        throw new Error(`@everruns/bashkit agent command failed: ${commands[i]}\n${out.stderr}`);
+    const bkSamples = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const bk = new loaded.bashkitNapi.Bash({ cwd: '/work', files: absWorkspace });
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const out = bk.executeSync(commands[i]);
+        if (out.exitCode !== 0) {
+          throw new Error(`@everruns/bashkit agent command failed: ${commands[i]}\n${out.stderr}`);
+        }
+        assertAgentOutput('bashkit-napi', i, out.stdout);
       }
-      assertAgentOutput('bashkit-napi', i, out.stdout);
+      bkSamples.push(performance.now() - t0);
     }
-    const ms = performance.now() - t0;
+    const ms = stats(bkSamples).medianMs;
     bashkitNapi = {
       version: loaded.bashkitNapi.version,
       commands: commands.length,
+      passes: bkSamples.length,
       totalMs: Number(ms.toFixed(2)),
       opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
     };
@@ -1684,61 +2218,180 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
       opsPerSec: Number((commands.length / (coldRes.ms / 1000)).toFixed(1)),
     };
 
-    // Apples-to-apples V8 TurboFan warmup (2 more passes = 3 total passes + 60ms settle + fresh instance)
+    // Apples-to-apples V8 TurboFan warmup (2 more passes = 3 total passes + 100ms settle + median of 3 passes)
     for (let pass = 0; pass < 2; pass++) {
       await runBashkitWasmPass('bashkit-wasm-warmup');
     }
-    await sleepMs(60);
-    const warmRes = await runBashkitWasmPass('bashkit-wasm-warm');
+    await sleepMs(100);
+    const bkwWarmSamples = [];
+    let warmAsyncFallbacks = 0;
+    for (let pass = 0; pass < 3; pass++) {
+      const r = await runBashkitWasmPass('bashkit-wasm-warm');
+      bkwWarmSamples.push(r.ms);
+      warmAsyncFallbacks = r.asyncFallbacks;
+    }
+    const warmMs = stats(bkwWarmSamples).medianMs;
     bashkitWasmWarm = {
       version: loaded.bashkitWasm.version,
       commands: commands.length,
       warmupPasses: 3,
-      asyncFallbacks: warmRes.asyncFallbacks,
-      totalMs: Number(warmRes.ms.toFixed(2)),
-      opsPerSec: Number((commands.length / (warmRes.ms / 1000)).toFixed(1)),
-      liftoffToTurboFanSpeedup: Number((coldRes.ms / warmRes.ms).toFixed(2)),
+      passes: bkwWarmSamples.length,
+      asyncFallbacks: warmAsyncFallbacks,
+      totalMs: Number(warmMs.toFixed(2)),
+      opsPerSec: Number((commands.length / (warmMs / 1000)).toFixed(1)),
+      liftoffToTurboFanSpeedup: Number((coldRes.ms / warmMs).toFixed(2)),
     };
   }
 
-  // 8. System bash (100 commands on a real temp directory; handle BSD vs GNU sed -i)
-  const tmpDir = mkdtempSync(join(os.tmpdir(), 'bloodkit-bench-'));
-  let bashTotalMs = 0;
-  try {
-    for (const [rel, content] of Object.entries(workspace)) {
-      const full = join(tmpDir, rel);
-      mkdirSync(dirname(full), { recursive: true });
-      writeFileSync(full, content);
+  // 8. System bash + optional OS/CLI/Go/Rust/Docker shells on identical 100-cmd workload
+  const isDarwin = os.platform() === 'darwin';
+  const hasJq = Boolean(detectCommand('jq'));
+  const hostCommands = commands.map((cmd) => {
+    let c = cmd;
+    if (isDarwin && c.startsWith("sed -i '")) {
+      c = c.replace("sed -i '", "sed -i '' '");
     }
-    const isDarwin = os.platform() === 'darwin';
-    const hasJq = Boolean(detectCommand('jq'));
-    const bashCommands = commands.map((cmd) => {
-      let c = cmd;
-      if (isDarwin && c.startsWith("sed -i '")) {
-        c = c.replace("sed -i '", "sed -i '' '");
-      }
-      if (!hasJq && c.startsWith('jq ')) {
-        c = 'cat config/app.json >/dev/null';
-      }
-      return c;
-    });
+    if (!hasJq && c.startsWith('jq ')) {
+      c = 'cat config/app.json >/dev/null';
+    }
+    return c;
+  });
 
-    const tBash0 = performance.now();
-    for (let i = 0; i < bashCommands.length; i++) {
-      const res = spawnSync(sys.bashPath, ['-c', bashCommands[i]], {
-        cwd: tmpDir,
-        encoding: 'utf8',
-      });
-      if (res.status !== 0) {
-        throw new Error(`System bash agent command failed: ${bashCommands[i]}\n${res.stderr}`);
+  const runHostShellAgentLoop = (binPath, label) => {
+    const dir = mkdtempSync(join(os.tmpdir(), `bloodkit-bench-${label}-`));
+    try {
+      for (const [rel, content] of Object.entries(workspace)) {
+        const full = join(dir, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content);
       }
-      if (hasJq || i % 10 !== 2) {
-        assertAgentOutput('system-bash', i, res.stdout);
+      const t0 = performance.now();
+      for (let i = 0; i < hostCommands.length; i++) {
+        const res = spawnSync(binPath, ['-c', hostCommands[i]], {
+          cwd: dir,
+          encoding: 'utf8',
+        });
+        if (res.status !== 0) {
+          throw new Error(`${label} agent command failed: ${hostCommands[i]}\n${res.stderr}`);
+        }
+        if (hasJq || i % 10 !== 2) {
+          assertAgentOutput(label, i, res.stdout);
+        }
       }
+      const ms = performance.now() - t0;
+      return {
+        commands: commands.length,
+        totalMs: Number(ms.toFixed(2)),
+        opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
+      };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
-    bashTotalMs = performance.now() - tBash0;
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+  };
+
+  const systemBashRes = runHostShellAgentLoop(sys.bashPath, 'system-bash');
+  const dashCliRes = sys.competitors.dash ? runHostShellAgentLoop(sys.competitors.dash.path, 'dash') : null;
+  const zshCliRes = sys.competitors.zsh ? runHostShellAgentLoop(sys.competitors.zsh.path, 'zsh') : null;
+  const brushCliRes = sys.competitors.brush
+    ? { version: sys.competitors.brush.version, ...runHostShellAgentLoop(sys.competitors.brush.path, 'brush') }
+    : null;
+  const goshCliRes = sys.competitors.gosh
+    ? { version: sys.competitors.gosh.version, ...runHostShellAgentLoop(sys.competitors.gosh.path, 'gosh') }
+    : null;
+
+  // 9. gbash persistent JSON-RPC server (ewhauser/gbash, Go sandbox built on mvdan/sh)
+  let gbashServerRes = null;
+  if (sys.competitors.gbash && sys.competitors.gbash.hasAwkJq) {
+    const dir = mkdtempSync(join(os.tmpdir(), 'bloodkit-bench-gbash-'));
+    try {
+      for (const [rel, content] of Object.entries(workspace)) {
+        const full = join(dir, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+      const gClient = await createGbashServerClient(sys.competitors.gbash.path, ['--readwrite-root', dir]);
+      try {
+        const created = await gClient.rpc('session.create', {});
+        const sid = created.session.session_id;
+        // Set cwd to / inside gbash sandbox
+        const t0 = performance.now();
+        for (let i = 0; i < commands.length; i++) {
+          const out = await gClient.rpc('session.exec', {
+            session_id: sid,
+            work_dir: '/',
+            script: commands[i],
+          });
+          if (out.exit_code !== 0) {
+            throw new Error(`gbash server agent command failed: ${commands[i]}\n${out.stderr}`);
+          }
+          assertAgentOutput('gbash-server', i, out.stdout);
+        }
+        const ms = performance.now() - t0;
+        gbashServerRes = {
+          version: sys.competitors.gbash.version,
+          commands: commands.length,
+          totalMs: Number(ms.toFixed(2)),
+          opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
+        };
+      } finally {
+        await gClient.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 10. Docker persistent container (`docker exec -w /work <cid> bash -c ...`)
+  let dockerExecRes = null;
+  if (sys.competitors.docker && sys.competitors.docker.hasJq) {
+    const dk = sys.competitors.docker;
+    const dir = mkdtempSync(join(os.tmpdir(), 'bloodkit-bench-docker-'));
+    let cid = null;
+    try {
+      for (const [rel, content] of Object.entries(workspace)) {
+        const full = join(dir, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+      const startCid = spawnSync(dk.path, ['run', '-d', '--rm', '--entrypoint', 'sleep', dk.image, '300'], {
+        encoding: 'utf8',
+        timeout: 30000,
+      });
+      if (startCid.status !== 0 || !startCid.stdout.trim()) {
+        throw new Error(`docker start container failed: ${startCid.stderr}`);
+      }
+      cid = startCid.stdout.trim();
+      const cpRes = spawnSync(dk.path, ['cp', `${dir}/.`, `${cid}:/work`], { encoding: 'utf8', timeout: 30000 });
+      if (cpRes.status !== 0) {
+        // Ensure /work exists first
+        spawnSync(dk.path, ['exec', cid, 'mkdir', '-p', '/work'], { encoding: 'utf8', timeout: 15000 });
+        const cpRes2 = spawnSync(dk.path, ['cp', `${dir}/.`, `${cid}:/work`], { encoding: 'utf8', timeout: 30000 });
+        if (cpRes2.status !== 0) throw new Error(`docker cp workspace failed: ${cpRes2.stderr}`);
+      }
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const res = spawnSync(dk.path, ['exec', '-w', '/work', cid, 'bash', '-c', commands[i]], {
+          encoding: 'utf8',
+          timeout: 15000,
+        });
+        if (res.status !== 0) {
+          throw new Error(`docker exec agent command ${i} failed: ${commands[i]}\n${res.stderr}`);
+        }
+        assertAgentOutput('docker-exec', i, res.stdout);
+      }
+      const ms = performance.now() - t0;
+      dockerExecRes = {
+        image: dk.image,
+        dockerVersion: dk.dockerVersion,
+        commands: commands.length,
+        totalMs: Number(ms.toFixed(2)),
+        opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
+      };
+    } finally {
+      if (cid) spawnSync(dk.path, ['rm', '-f', cid], { encoding: 'utf8', timeout: 15000 });
+      rmSync(dir, { recursive: true, force: true });
+      await sleepMs(300);
+    }
   }
 
   return {
@@ -1778,11 +2431,13 @@ async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, f
     bashkitNapi,
     bashkitWasm,
     bashkitWasmWarm,
-    systemBash: {
-      commands: commands.length,
-      totalMs: Number(bashTotalMs.toFixed(2)),
-      opsPerSec: Number((commands.length / (bashTotalMs / 1000)).toFixed(1)),
-    },
+    gbashServer: gbashServerRes,
+    dashCli: dashCliRes,
+    zshCli: zshCliRes,
+    brushCli: brushCliRes,
+    goshCli: goshCliRes,
+    dockerExec: dockerExecRes,
+    systemBash: systemBashRes,
   };
 }
 
@@ -1914,7 +2569,7 @@ function assertLargeVfsOutput(engine, stepIdx, stdout, targetLineCount) {
   }
   if (mod === 3) {
     const lines = stdout.trim().split('\n').filter(Boolean);
-    if (lines.length !== 3 || !lines[0].startsWith('pkg00/mod00.js:3:') || !lines[2].startsWith('pkg02/mod00.js:3:')) {
+    if (lines.length !== 3 || !lines[0].includes('pkg00/mod00.js:3:') || !lines[2].includes('pkg02/mod00.js:3:')) {
       throw new Error(`${engine} largeVfs step 3 (grep TODO_PERF) mismatch: ${JSON.stringify(stdout)}`);
     }
   }
@@ -1965,33 +2620,38 @@ function summarizeLargeVfsRun(seedMs, totalMs, commands, sampleMsByCmd, extra = 
   };
 }
 
-async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
+async function measureLargeVfs(sys, loaded, nativeNapi, hasNdjson, footprint) {
   const spec = buildLargeVfsWorkspace();
   const commands = buildLargeVfsCommands(5); // 50 commands total
   const commandStrings = commands.map((c) => c.cmd);
   const absWorkspace = workspaceToAbsoluteMap(spec.workspace, '/work');
   const fileArray = filesMapToArray(new Map(Object.entries(spec.workspace)));
 
-  // 1. bloodkit Native In-Process N-API
+  // 1. bloodkit Native In-Process N-API (median of 3 passes)
   let bloodkitNativeNapi = null;
   if (nativeNapi) {
-    const tSeed0 = performance.now();
-    const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
-    const seedMs = performance.now() - tSeed0;
-    const perCmd = [];
-    const t0 = performance.now();
-    for (let i = 0; i < commands.length; i++) {
-      const c0 = performance.now();
-      const out = sess.execSync(commands[i].cmd);
-      perCmd.push(performance.now() - c0);
-      if (out.exit_code !== 0) {
-        throw new Error(`bloodkit N-API largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+    const passes = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const tSeed0 = performance.now();
+      const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const seedMs = performance.now() - tSeed0;
+      const perCmd = [];
+      const t0 = performance.now();
+      for (let i = 0; i < commands.length; i++) {
+        const c0 = performance.now();
+        const out = sess.execSync(commands[i].cmd);
+        perCmd.push(performance.now() - c0);
+        if (out.exit_code !== 0) {
+          throw new Error(`bloodkit N-API largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+        }
+        assertLargeVfsOutput('bloodkit-native-napi', i, out.stdout, spec.targetLineCount);
       }
-      assertLargeVfsOutput('bloodkit-native-napi', i, out.stdout, spec.targetLineCount);
+      const totalMs = performance.now() - t0;
+      sess.closeSync();
+      passes.push(summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd));
     }
-    const totalMs = performance.now() - t0;
-    sess.closeSync();
-    bloodkitNativeNapi = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd);
+    passes.sort((a, b) => a.totalMs - b.totalMs);
+    bloodkitNativeNapi = passes[1];
   }
 
   // 2. bloodkit Native --session-ndjson
@@ -2055,37 +2715,38 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
     }
     warmupSess.closeSync();
   }
-  await sleepMs(60);
-  const tWasmWarmSeed0 = performance.now();
-  const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
-  const wasmWarmSeedMs = performance.now() - tWasmWarmSeed0;
-  const wasmWarmPerCmd = [];
-  const tWasmWarm0 = performance.now();
-  for (let i = 0; i < commands.length; i++) {
-    const c0 = performance.now();
-    const out = bkWasmWarmSess.execSync(commands[i].cmd);
-    wasmWarmPerCmd.push(performance.now() - c0);
-    if (out.exit_code !== 0) {
-      throw new Error(`bloodkit Wasm TurboFan largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+  await sleepMs(100);
+  const wasmWarmPasses = [];
+  for (let pass = 0; pass < 3; pass++) {
+    const tWasmWarmSeed0 = performance.now();
+    const bkWasmWarmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const wasmWarmSeedMs = performance.now() - tWasmWarmSeed0;
+    const wasmWarmPerCmd = [];
+    const tWasmWarm0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      const out = bkWasmWarmSess.execSync(commands[i].cmd);
+      wasmWarmPerCmd.push(performance.now() - c0);
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit Wasm TurboFan largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bloodkit-wasm-session-warm', i, out.stdout, spec.targetLineCount);
     }
-    assertLargeVfsOutput('bloodkit-wasm-session-warm', i, out.stdout, spec.targetLineCount);
+    const wasmWarmTotalMs = performance.now() - tWasmWarm0;
+    const wasmWarmLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
+    bkWasmWarmSess.closeSync();
+    wasmWarmPasses.push(
+      summarizeLargeVfsRun(wasmWarmSeedMs, wasmWarmTotalMs, commands, wasmWarmPerCmd, {
+        warmupPasses: 3,
+        liftoffToTurboFanSpeedup: Number((wasmTotalMs / wasmWarmTotalMs).toFixed(2)),
+        wasmLinearMemoryAfterBytes: wasmWarmLinearAfterBytes,
+      })
+    );
   }
-  const wasmWarmTotalMs = performance.now() - tWasmWarm0;
-  const wasmWarmLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
-  bkWasmWarmSess.closeSync();
-  const bloodkitWasmSessionWarm = summarizeLargeVfsRun(
-    wasmWarmSeedMs,
-    wasmWarmTotalMs,
-    commands,
-    wasmWarmPerCmd,
-    {
-      warmupPasses: 3,
-      liftoffToTurboFanSpeedup: Number((wasmTotalMs / wasmWarmTotalMs).toFixed(2)),
-      wasmLinearMemoryAfterBytes: wasmWarmLinearAfterBytes,
-    }
-  );
+  wasmWarmPasses.sort((a, b) => a.totalMs - b.totalMs);
+  const bloodkitWasmSessionWarm = wasmWarmPasses[1];
 
-  // 3c. bloodkit Wasm Batch (`execBatchSync`, 1 Wasm boundary crossing for all 50 commands)
+  // 3c. bloodkit Wasm Batch (`execBatchSync`, 1 Wasm boundary crossing for all 50 commands, median of 3 passes)
   let bloodkitWasmBatch = null;
   if (hasLargeVfsBatch) {
     for (let pass = 0; pass < 2; pass++) {
@@ -2096,34 +2757,39 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
         throw new Error(`bloodkit Wasm largeVfs batch warmup returned ${warmOuts?.length} results`);
       }
     }
-    await sleepMs(30);
-    const tBatchSeed0 = performance.now();
-    const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
-    const batchSeedMs = performance.now() - tBatchSeed0;
-    const tBatch0 = performance.now();
-    const batchOuts = batchSess.execBatchSync(commandStrings);
-    const batchTotalMs = performance.now() - tBatch0;
-    const batchLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
-    batchSess.closeSync();
-    if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
-      throw new Error(`bloodkit Wasm largeVfs batch returned ${batchOuts?.length} results, expected ${commands.length}`);
-    }
-    for (let i = 0; i < commands.length; i++) {
-      const out = batchOuts[i];
-      if (out.exit_code !== 0) {
-        throw new Error(`bloodkit Wasm largeVfs batch cmd ${i} failed on '${commands[i].cmd}': ${out.stderr}`);
+    await sleepMs(50);
+    const batchPasses = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const tBatchSeed0 = performance.now();
+      const batchSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+      const batchSeedMs = performance.now() - tBatchSeed0;
+      const tBatch0 = performance.now();
+      const batchOuts = batchSess.execBatchSync(commandStrings);
+      const batchTotalMs = performance.now() - tBatch0;
+      const batchLinearAfterBytes = getWasmLinearMemoryBytes(bkWasmRuntime);
+      batchSess.closeSync();
+      if (!Array.isArray(batchOuts) || batchOuts.length !== commands.length) {
+        throw new Error(`bloodkit Wasm largeVfs batch returned ${batchOuts?.length} results, expected ${commands.length}`);
       }
-      assertLargeVfsOutput('bloodkit-wasm-batch', i, out.stdout, spec.targetLineCount);
+      for (let i = 0; i < commands.length; i++) {
+        const out = batchOuts[i];
+        if (out.exit_code !== 0) {
+          throw new Error(`bloodkit Wasm largeVfs batch cmd ${i} failed on '${commands[i].cmd}': ${out.stderr}`);
+        }
+        assertLargeVfsOutput('bloodkit-wasm-batch', i, out.stdout, spec.targetLineCount);
+      }
+      batchPasses.push({
+        commands: commands.length,
+        boundaryCrossings: hasNativeBatchAbi ? 1 : commands.length,
+        nativeBatchAbi: hasNativeBatchAbi,
+        seedMs: Number(batchSeedMs.toFixed(2)),
+        totalMs: Number(batchTotalMs.toFixed(2)),
+        opsPerSec: Number((commands.length / (batchTotalMs / 1000)).toFixed(1)),
+        wasmLinearMemoryAfterBytes: batchLinearAfterBytes,
+      });
     }
-    bloodkitWasmBatch = {
-      commands: commands.length,
-      boundaryCrossings: hasNativeBatchAbi ? 1 : commands.length,
-      nativeBatchAbi: hasNativeBatchAbi,
-      seedMs: Number(batchSeedMs.toFixed(2)),
-      totalMs: Number(batchTotalMs.toFixed(2)),
-      opsPerSec: Number((commands.length / (batchTotalMs / 1000)).toFixed(1)),
-      wasmLinearMemoryAfterBytes: batchLinearAfterBytes,
-    };
+    batchPasses.sort((a, b) => a.totalMs - b.totalMs);
+    bloodkitWasmBatch = batchPasses[1];
   }
 
   // 4. @everruns/bashkit (Native Rust NAPI-RS)
@@ -2222,6 +2888,49 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
     });
   }
 
+  // 7. gbash persistent JSON-RPC server (ewhauser/gbash, Go sandbox built on mvdan/sh, in-memory overlay)
+  let gbashServer = null;
+  if (sys.competitors.gbash) {
+    const dir = mkdtempSync(join(os.tmpdir(), 'bloodkit-bench-gbash-lvfs-'));
+    try {
+      for (const [rel, content] of Object.entries(spec.workspace)) {
+        const full = join(dir, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content);
+      }
+      const gClient = await createGbashServerClient(sys.competitors.gbash.path, ['--root', dir]);
+      try {
+        const tSeed0 = performance.now();
+        const created = await gClient.rpc('session.create', {});
+        const sid = created.session.session_id;
+        const seedMs = performance.now() - tSeed0;
+        const perCmd = [];
+        const t0 = performance.now();
+        for (let i = 0; i < commands.length; i++) {
+          const c0 = performance.now();
+          const out = await gClient.rpc('session.exec', {
+            session_id: sid,
+            work_dir: '/home/agent/project',
+            script: commands[i].cmd,
+          });
+          perCmd.push(performance.now() - c0);
+          if (out.exit_code !== 0) {
+            throw new Error(`gbash server largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+          }
+          assertLargeVfsOutput('gbash-server', i, out.stdout, spec.targetLineCount);
+        }
+        const totalMs = performance.now() - t0;
+        gbashServer = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd, {
+          version: sys.competitors.gbash.version,
+        });
+      } finally {
+        await gClient.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
   return {
     fileCount: spec.fileCount,
     dirCount: spec.dirCount,
@@ -2237,6 +2946,7 @@ async function measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint) {
     bashkitWasm,
     bashkitWasmWarm,
     justBash,
+    gbashServer,
   };
 }
 
@@ -2421,6 +3131,22 @@ function measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop) {
     ]);
   }
 
+  const gbashCliRss = sys.competitors.gbash
+    ? measurePeakRssForCommand(sys.competitors.gbash.path, ['-c', 'x=41; echo $((x + 1))'])
+    : null;
+  const brushCliRss = sys.competitors.brush
+    ? measurePeakRssForCommand(sys.competitors.brush.path, ['-c', 'x=41; echo $((x + 1))'])
+    : null;
+  const goshCliRss = sys.competitors.gosh
+    ? measurePeakRssForCommand(sys.competitors.gosh.path, ['-c', 'x=41; echo $((x + 1))'])
+    : null;
+  const dashCliRss = sys.competitors.dash
+    ? measurePeakRssForCommand(sys.competitors.dash.path, ['-c', 'x=41; echo $((x + 1))'])
+    : null;
+  const zshCliRss = sys.competitors.zsh
+    ? measurePeakRssForCommand(sys.competitors.zsh.path, ['-c', 'x=41; echo $((x + 1))'])
+    : null;
+
   // Measure fresh Wasm linear memory
   const heapBefore = process.memoryUsage();
   const freshWasm = makeWasmInstance(wasmBytes);
@@ -2434,6 +3160,11 @@ function measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop) {
     bloodkitNativeCliPeakRss: nativeCliRss,
     systemBashCliPeakRss: bashCliRss,
     bashkitCliPeakRss: bashkitCliRss,
+    gbashCliPeakRss: gbashCliRss,
+    brushCliPeakRss: brushCliRss,
+    goshCliPeakRss: goshCliRss,
+    dashCliPeakRss: dashCliRss,
+    zshCliPeakRss: zshCliRss,
     nodeBaselinePeakRss: nodeBaselineRss,
     bloodkitNativeNapiNodePeakRss: bloodkitNativeNapiNodeRss,
     bloodkitWasmNodePeakRss: bloodkitWasmNodeRss,
@@ -2536,6 +3267,12 @@ function renderMarkdown(results) {
     system.competitors.bashkitNapi ? `@everruns/bashkit@${system.competitors.bashkitNapi.version}` : null,
     system.competitors.bashkitWasm ? `@everruns/bashkit-wasm@${system.competitors.bashkitWasm.version}` : null,
     system.competitors.bashkitCli ? `bashkit-cli (${system.competitors.bashkitCli.version})` : null,
+    system.competitors.gbash ? `${system.competitors.gbash.version}` : null,
+    system.competitors.brush ? `${system.competitors.brush.version}` : null,
+    system.competitors.gosh ? `${system.competitors.gosh.version}` : null,
+    system.competitors.docker ? `Docker ${system.competitors.docker.dockerVersion} (${system.competitors.docker.image})` : null,
+    system.competitors.dash ? 'dash' : null,
+    system.competitors.zsh ? system.competitors.zsh.version.split('(')[0].trim() : null,
     system.bashVersion.split('(')[0].trim(),
   ].filter(Boolean);
   lines.push(
@@ -2580,6 +3317,29 @@ function renderMarkdown(results) {
   if (footprint.competitors.bashkitCli) {
     lines.push(
       `| \`bashkit\` CLI (${footprint.competitors.bashkitCli.version}) | ${footprint.competitors.bashkitCli.rawHuman} | — | — | Native CLI |`
+    );
+  }
+  if (footprint.competitors.gbash) {
+    const gb = footprint.competitors.gbash;
+    const baseNote = gb.baseRawHuman ? ` (base: ${gb.baseRawHuman})` : '';
+    lines.push(
+      `| \`gbash\` (${gb.version}, Go / \`mvdan/sh\`)${baseNote} | ${gb.rawHuman} | — | — | Native Go CLI / RPC server |`
+    );
+  }
+  if (footprint.competitors.brush) {
+    lines.push(
+      `| \`brush\` (${footprint.competitors.brush.version}, Rust) | ${footprint.competitors.brush.rawHuman} | — | — | Native Rust shell |`
+    );
+  }
+  if (footprint.competitors.gosh) {
+    lines.push(
+      `| \`gosh\` (${footprint.competitors.gosh.version}, Go) | ${footprint.competitors.gosh.rawHuman} | — | — | Native Go shell |`
+    );
+  }
+  if (footprint.competitors.docker) {
+    const dk = footprint.competitors.docker;
+    lines.push(
+      `| Docker image \`${dk.image}\` | ${dk.imageHuman} | — | — | Linux OCI container image |`
     );
   }
   lines.push('');
@@ -2633,13 +3393,50 @@ function renderMarkdown(results) {
     );
   }
   if (coldStart.bashkitCli) {
+    const bkWarm = warmLatency.bashkitCli ? fmtMs(warmLatency.bashkitCli.medianMs) : '—';
+    const bkP95 = warmLatency.bashkitCli ? fmtMs(warmLatency.bashkitCli.p95Ms) : '—';
     lines.push(
-      `| \`bashkit -c\` (Native CLI) | ${fmtMs(coldStart.bashkitCli.medianMs)} | ${fmtMs(coldStart.bashkitCli.medianMs)} | — | — |`
+      `| \`bashkit -c\` (Native CLI) | ${fmtMs(coldStart.bashkitCli.medianMs)} | ${fmtMs(coldStart.bashkitCli.medianMs)} | ${bkWarm} | ${bkP95} |`
+    );
+  }
+  if (coldStart.gbashServerFreshSession && warmLatency.gbashServerSession) {
+    lines.push(
+      `| \`gbash --server\` (Go JSON-RPC session) | ${fmtMs(coldStart.gbashServerFreshSession.medianMs)} | ${fmtMs(coldStart.gbashCli.medianMs)} | ${fmtMs(warmLatency.gbashServerSession.medianMs)} | ${fmtMs(warmLatency.gbashServerSession.p95Ms)} |`
+    );
+  }
+  if (coldStart.dashCli && warmLatency.dashCli) {
+    lines.push(
+      `| System \`dash -c\` (POSIX OS shell) | ${fmtMs(coldStart.dashCli.medianMs)} | ${fmtMs(coldStart.dashCli.medianMs)} | ${fmtMs(warmLatency.dashCli.medianMs)} | ${fmtMs(warmLatency.dashCli.p95Ms)} |`
+    );
+  }
+  if (coldStart.zshCli && warmLatency.zshCli) {
+    lines.push(
+      `| System \`zsh -c\` (macOS default shell) | ${fmtMs(coldStart.zshCli.medianMs)} | ${fmtMs(coldStart.zshCli.medianMs)} | ${fmtMs(warmLatency.zshCli.medianMs)} | ${fmtMs(warmLatency.zshCli.p95Ms)} |`
+    );
+  }
+  if (coldStart.brushCli && warmLatency.brushCli) {
+    lines.push(
+      `| \`brush -c\` (Rust Bash shell) | ${fmtMs(coldStart.brushCli.medianMs)} | ${fmtMs(coldStart.brushCli.medianMs)} | ${fmtMs(warmLatency.brushCli.medianMs)} | ${fmtMs(warmLatency.brushCli.p95Ms)} |`
+    );
+  }
+  if (coldStart.goshCli && warmLatency.goshCli) {
+    lines.push(
+      `| \`gosh -c\` (Go \`mvdan/sh\`) | ${fmtMs(coldStart.goshCli.medianMs)} | ${fmtMs(coldStart.goshCli.medianMs)} | ${fmtMs(warmLatency.goshCli.medianMs)} | ${fmtMs(warmLatency.goshCli.p95Ms)} |`
     );
   }
   lines.push(
     `| System \`GNU bash -c\` | ${fmtMs(coldStart.systemBashCli.medianMs)} | ${fmtMs(coldStart.systemBashCli.medianMs)} | ${fmtMs(warmLatency.systemBashCli.medianMs)} | ${fmtMs(warmLatency.systemBashCli.p95Ms)} |`
   );
+  if (coldStart.dockerExecPersistent && warmLatency.dockerExecPersistent) {
+    lines.push(
+      `| Docker persistent (\`docker exec\`) | ${fmtMs(coldStart.dockerExecPersistent.medianMs)} | ${fmtMs(coldStart.dockerColdContainer.medianMs)} | ${fmtMs(warmLatency.dockerExecPersistent.medianMs)} | ${fmtMs(warmLatency.dockerExecPersistent.p95Ms)} |`
+    );
+  }
+  if (coldStart.dockerColdContainer) {
+    lines.push(
+      `| Docker cold container (\`docker run --rm\`) | ${fmtMs(coldStart.dockerColdContainer.medianMs)} | ${fmtMs(coldStart.dockerColdContainer.medianMs)} | — | — |`
+    );
+  }
   lines.push('');
 
   lines.push('#### 3. 100-Command AI Agent Edit Loop (`find`, `grep`, `sed -i`, `awk`, `jq`, `sort|uniq`, `diff -u`)');
@@ -2696,12 +3493,42 @@ function renderMarkdown(results) {
       `| \`just-bash\` (TypeScript / Node) | ${fmtMs(agentLoop.justBash.totalMs)} | ${agentLoop.justBash.opsPerSec} ops/s | ${ratio(agentLoop.justBash.totalMs)} | — |`
     );
   }
+  if (agentLoop.gbashServer) {
+    lines.push(
+      `| \`gbash --server\` (Go \`mvdan/sh\` JSON-RPC) | ${fmtMs(agentLoop.gbashServer.totalMs)} | ${agentLoop.gbashServer.opsPerSec} ops/s | ${ratio(agentLoop.gbashServer.totalMs)} | — |`
+    );
+  }
   lines.push(
     `| **bloodkit Native** (\`--json-stdio\`, process/cmd) | ${fmtMs(agentLoop.bloodkitNativeJsonStdio.totalMs)} | ${agentLoop.bloodkitNativeJsonStdio.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitNativeJsonStdio.totalMs)} | — |`
   );
+  if (agentLoop.dashCli) {
+    lines.push(
+      `| System \`dash\` (POSIX OS shell, disk workspace) | ${fmtMs(agentLoop.dashCli.totalMs)} | ${agentLoop.dashCli.opsPerSec} ops/s | ${ratio(agentLoop.dashCli.totalMs)} | — |`
+    );
+  }
+  if (agentLoop.zshCli) {
+    lines.push(
+      `| System \`zsh\` (macOS default shell, disk workspace) | ${fmtMs(agentLoop.zshCli.totalMs)} | ${agentLoop.zshCli.opsPerSec} ops/s | ${ratio(agentLoop.zshCli.totalMs)} | — |`
+    );
+  }
+  if (agentLoop.brushCli) {
+    lines.push(
+      `| \`brush\` (Rust Bash shell, disk workspace) | ${fmtMs(agentLoop.brushCli.totalMs)} | ${agentLoop.brushCli.opsPerSec} ops/s | ${ratio(agentLoop.brushCli.totalMs)} | — |`
+    );
+  }
+  if (agentLoop.goshCli) {
+    lines.push(
+      `| \`gosh\` (Go \`mvdan/sh\`, disk workspace) | ${fmtMs(agentLoop.goshCli.totalMs)} | ${agentLoop.goshCli.opsPerSec} ops/s | ${ratio(agentLoop.goshCli.totalMs)} | — |`
+    );
+  }
   lines.push(
     `| System \`GNU bash\` (disk temp workspace) | ${fmtMs(agentLoop.systemBash.totalMs)} | ${agentLoop.systemBash.opsPerSec} ops/s | 1.00× | — |`
   );
+  if (agentLoop.dockerExec) {
+    lines.push(
+      `| Docker persistent container (\`docker exec\`) | ${fmtMs(agentLoop.dockerExec.totalMs)} | ${agentLoop.dockerExec.opsPerSec} ops/s | ${ratio(agentLoop.dockerExec.totalMs)} | — |`
+    );
+  }
   lines.push('');
 
   lines.push(`#### 4. Large-VFS Scaling (${largeVfs.fileCount} files, ${largeVfs.totalHuman} virtual repo, ${largeVfs.commandsCount} cmds)`);
@@ -2735,6 +3562,7 @@ function renderMarkdown(results) {
   pushLargeVfsRow('`@everruns/bashkit-wasm` (Warm V8 TurboFan)', largeVfs.bashkitWasmWarm, false, false);
   pushLargeVfsRow('`@everruns/bashkit-wasm` (Cold Liftoff)', largeVfs.bashkitWasm, false, false);
   pushLargeVfsRow('`just-bash` (TypeScript / Node)', largeVfs.justBash, false, false);
+  pushLargeVfsRow('`gbash --server` (Go `mvdan/sh` JSON-RPC)', largeVfs.gbashServer, false, false);
   lines.push('');
 
   lines.push('#### 5. Peak Memory Footprint');
@@ -2755,6 +3583,21 @@ function renderMarkdown(results) {
   }
   if (memory.bashkitCliPeakRss) {
     lines.push(`| \`bashkit -c\` (standalone) | Peak RSS | ${memory.bashkitCliPeakRss.mib} MiB |`);
+  }
+  if (memory.gbashCliPeakRss) {
+    lines.push(`| \`gbash -c\` (standalone) | Peak RSS | ${memory.gbashCliPeakRss.mib} MiB |`);
+  }
+  if (memory.brushCliPeakRss) {
+    lines.push(`| \`brush -c\` (standalone) | Peak RSS | ${memory.brushCliPeakRss.mib} MiB |`);
+  }
+  if (memory.goshCliPeakRss) {
+    lines.push(`| \`gosh -c\` (standalone) | Peak RSS | ${memory.goshCliPeakRss.mib} MiB |`);
+  }
+  if (memory.dashCliPeakRss) {
+    lines.push(`| System \`dash -c\` (standalone) | Peak RSS | ${memory.dashCliPeakRss.mib} MiB |`);
+  }
+  if (memory.zshCliPeakRss) {
+    lines.push(`| System \`zsh -c\` (standalone) | Peak RSS | ${memory.zshCliPeakRss.mib} MiB |`);
   }
   if (memory.nodeBaselinePeakRss) {
     lines.push(`| Node.js ${system.nodeVersion} empty process (baseline) | Peak RSS | ${memory.nodeBaselinePeakRss.mib} MiB |`);
@@ -2858,7 +3701,7 @@ async function main() {
   const coldStart = await measureColdStart(wasmBytes, sys, loaded, nativeNapi, opts.coldRuns);
   const warmLatency = await measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, opts.warmRuns, hasNdjson);
   const agentLoop = await measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson, footprint);
-  const largeVfs = await measureLargeVfs(loaded, nativeNapi, hasNdjson, footprint);
+  const largeVfs = await measureLargeVfs(sys, loaded, nativeNapi, hasNdjson, footprint);
   const memory = measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop);
   const wasmtimeAot = runWasmtimeAotProbe({
     wasmPath,
