@@ -8,6 +8,10 @@ pub struct Vfs {
     symlinks: Map<str, str>
     initial: Map<str, Vec<u8>>
     root: str
+    dir_children: Map<str, Set<str>> = Map.new<str, Set<str>>()
+    journal_active: bool = false
+    journal_before: Map<str, Option<Vec<u8>>> = Map.new<str, Option<Vec<u8>>>()
+    journal_touched: Vec<str> = []
     max_vfs_bytes: u64 = 0
     max_file_size: u64 = 0
     max_file_count: u64 = 0
@@ -109,17 +113,195 @@ priv fn bytes_to_str_safe(bytes: [u8]) -> str {
     }
 }
 
+priv fn dir_children_insert(mut dir_children: Map<str, Set<str>>, parent: str, name: str) -> () {
+    if name.is_empty() || name == "/" {
+        return
+    }
+    let updated = dir_children.modify(parent, { mut children =>
+        let _ = children.insert(name.clone())
+    })
+    if !updated {
+        let children = Set.new<str>()
+        let _ = children.insert(name.clone())
+        dir_children.insert(parent.clone(), children)
+    }
+}
+
+priv fn split_parent_child(abs_path: str) -> Option<(str, str)> {
+    let n = abs_path.len()
+    if n <= 1 || abs_path == "/" {
+        return .None
+    }
+    let end = n
+    while end > 1 && abs_path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end <= 1 {
+        return .None
+    }
+    let idx = end - 1
+    while idx > 0 && abs_path.byte(idx) != '/' {
+        idx -= 1
+    }
+    if abs_path.byte(idx) != '/' {
+        return .None
+    }
+    let parent = if idx == 0 { "/" } else { slice_str(abs_path, 0, idx) }
+    let name = slice_str(abs_path, idx + 1, end)
+    if name.is_empty() {
+        return .None
+    }
+    .Some((parent, name))
+}
+
+priv fn Vfs.index_add_child_pair(mut v: Vfs, parent: str, name: str) -> () {
+    dir_children_insert(mut v.dir_children, parent, name)
+}
+
+priv fn Vfs.index_add_child(mut v: Vfs, abs_path: str) -> () {
+    if split_parent_child(abs_path) is .Some((parent, name)) {
+        dir_children_insert(mut v.dir_children, parent, name)
+    }
+}
+
+priv fn Vfs.index_remove_child(mut v: Vfs, abs_path: str) -> () {
+    if v.files.contains(abs_path) || v.dirs.contains(abs_path) || v.symlinks.contains(abs_path) {
+        return
+    }
+    if split_parent_child(abs_path) is .Some((parent, name)) {
+        let _ = v.dir_children.modify(parent, { mut children =>
+            let _ = children.remove(name)
+        })
+    }
+}
+
+priv fn Vfs.journal_record(mut v: Vfs, abs_path: str) -> () {
+    if !v.journal_active {
+        return
+    }
+    if v.journal_before.contains(abs_path) {
+        return
+    }
+    let prev = v.files.lookup(abs_path)
+    v.journal_before.insert(abs_path.clone(), prev)
+    v.journal_touched.push(abs_path.clone())
+}
+
+pub fn Vfs.begin_journal(mut v: Vfs) -> () {
+    v.journal_active = true
+    if !v.journal_touched.is_empty() {
+        v.journal_before.clear()
+        v.journal_touched.clear()
+    }
+}
+
+pub fn Vfs.has_journal_changes(v: Vfs) -> bool {
+    !v.journal_touched.is_empty()
+}
+
+priv fn format_journal_path(root: str, abs_path: str) -> str {
+    let prefix = if root == "/" { "/" } else { "${root}/" }
+    if abs_path.starts_with(prefix) {
+        return slice_str(abs_path, prefix.len(), abs_path.len())
+    }
+    abs_path.clone()
+}
+
+pub fn Vfs.finish_journal_changes(mut v: Vfs) -> Vec<ChangeEntry> {
+    v.journal_active = false
+    if v.journal_touched.is_empty() {
+        return []
+    }
+    let changes: Vec<ChangeEntry> = []
+    for k in v.journal_touched {
+        let .Some(before_opt) = v.journal_before.get_view(k) else {
+            continue
+        }
+        let now_opt = v.files.get_view(k)
+        let disp = format_journal_path(v.root, k)
+        match (before_opt, now_opt) {
+            (.None, .Some(c)) => {
+                let text = match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => s
+                    .None => "base64:${encode_base64(c.view_of())}"
+                }
+                changes.push(ChangeEntry { path: disp, deleted: false, content: text })
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    let text = match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => s
+                        .None => "base64:${encode_base64(c.view_of())}"
+                    }
+                    changes.push(ChangeEntry { path: disp, deleted: false, content: text })
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(ChangeEntry { path: disp, deleted: true, content: "" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    v.journal_before.clear()
+    v.journal_touched.clear()
+    changes.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    changes
+}
+
+pub fn Vfs.finish_journal_binary_changes(mut v: Vfs) -> Vec<BinaryChangeEntry> {
+    v.journal_active = false
+    if v.journal_touched.is_empty() {
+        return []
+    }
+    let changes: Vec<BinaryChangeEntry> = []
+    for k in v.journal_touched {
+        let .Some(before_opt) = v.journal_before.get_view(k) else {
+            continue
+        }
+        let now_opt = v.files.get_view(k)
+        let disp = format_journal_path(v.root, k)
+        match (before_opt, now_opt) {
+            (.None, .Some(c)) => {
+                match bytes_to_utf8_opt(c.view_of()) {
+                    .Some(s) => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: s, encoding: "utf8" })
+                    .None => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                }
+            }
+            (.Some(old), .Some(c)) => {
+                if !bytes_eq(old.view_of(), c.view_of()) {
+                    match bytes_to_utf8_opt(c.view_of()) {
+                        .Some(s) => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: s, encoding: "utf8" })
+                        .None => changes.push(BinaryChangeEntry { path: disp, deleted: false, content: encode_base64(c.view_of()), encoding: "base64" })
+                    }
+                }
+            }
+            (.Some(_), .None) => {
+                changes.push(BinaryChangeEntry { path: disp, deleted: true, content: "", encoding: "utf8" })
+            }
+            (.None, .None) => {}
+        }
+    }
+    v.journal_before.clear()
+    v.journal_touched.clear()
+    changes.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    changes
+}
+
 pub fn Vfs.new(root: str) -> Vfs {
     let norm_root = normalize_path("/", root)
     let dirs = Set.new<str>()
-    dirs.insert("/")
-    dirs.insert("/tmp")
+    let dir_children = Map.new<str, Set<str>>()
+    let _ = dirs.insert("/")
+    let _ = dirs.insert("/tmp")
+    dir_children_insert(mut dir_children, "/", "tmp")
     let parts = split_segments(norm_root)
     let cur = ""
     for seg in parts {
+        let parent = if cur.is_empty() { "/" } else { cur.clone() }
         cur.push("/")
         cur.push(seg)
-        dirs.insert(cur.clone())
+        let _ = dirs.insert(cur.clone())
+        dir_children_insert(mut dir_children, parent, seg)
     }
     Vfs {
         files: Map.new<str, Vec<u8>>()
@@ -127,6 +309,7 @@ pub fn Vfs.new(root: str) -> Vfs {
         symlinks: Map.new<str, str>()
         initial: Map.new<str, Vec<u8>>()
         root: norm_root
+        dir_children
     }
 }
 
@@ -154,6 +337,9 @@ pub fn Vfs.set_read_only(mut v: Vfs, paths: Vec<str>, prefixes: Vec<str>) -> () 
 }
 
 pub fn Vfs.is_read_only(v: Vfs, abs_path: str) -> bool {
+    if v.read_only_paths.is_empty() && v.read_only_prefixes.is_empty() {
+        return false
+    }
     let norm = normalize_path("/", abs_path)
     for p in v.read_only_paths {
         if norm == p {
@@ -268,6 +454,8 @@ priv fn vfs_check_write_guard(v: Vfs, target_abs: str, new_len: u64) -> Result<(
 }
 
 priv fn vfs_update_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () {
+    v.journal_record(abs_path)
+    let is_new = !v.files.contains(abs_path)
     let old_len: u64 = match v.files.get_view(abs_path) {
         .Some(existing) => existing.len()
         .None => 0
@@ -276,6 +464,9 @@ priv fn vfs_update_file_bytes(mut v: Vfs, abs_path: str, data: Vec<u8>) -> () {
     let base_total = if v.total_bytes >= old_len { v.total_bytes - old_len } else { 0 }
     v.total_bytes = base_total + new_len
     v.files.insert(abs_path.clone(), data.clone())
+    if is_new {
+        v.index_add_child(abs_path)
+    }
 }
 
 pub fn Vfs.seed_file_bytes(mut v: Vfs, path: str, data: Vec<u8>) -> () {
@@ -307,9 +498,12 @@ pub fn Vfs.ensure_parent_dirs(mut v: Vfs, abs_path: str) -> () {
     }
     let cur = ""
     for i in 0..(parts.len() - 1) {
+        let parent = if cur.is_empty() { "/" } else { cur.clone() }
         cur.push("/")
         cur.push(parts[i])
-        v.dirs.insert(cur.clone())
+        if v.dirs.insert(cur.clone()) {
+            v.index_add_child_pair(parent, parts[i])
+        }
     }
 }
 
@@ -455,7 +649,8 @@ pub fn Vfs.make_symlink(mut v: Vfs, target: str, link_path: str) -> () fails { V
         v.last_guard_error = .Some(ge.clone())
         fail ge
     }
-    v.symlinks.insert(real_link, target.clone())
+    v.symlinks.insert(real_link.clone(), target.clone())
+    v.index_add_child(real_link)
 }
 
 pub fn Vfs.exists(v: Vfs, abs_path: str) -> bool {
@@ -491,6 +686,20 @@ pub fn Vfs.file_size(v: Vfs, abs_path: str) -> Option<u64> {
         .Some(content) => .Some(content.len())
         .None => .None
     }
+}
+
+pub fn Vfs.read_bytes_view(v: Vfs, abs_path: str) -> Option<view Vec<u8>> {
+    let .Some(resolved) = vfs_resolve_follow_opt(v, abs_path) else {
+        return .None
+    }
+    if v.dirs.contains(resolved) {
+        return .None
+    }
+    v.files.get_view(resolved)
+}
+
+pub fn Vfs.file_count(v: Vfs) -> u64 {
+    v.files.len()
 }
 
 pub fn Vfs.read_file_bytes_checked(v: Vfs, abs_path: str) -> Vec<u8> fails { VfsError, VfsGuardError } {
@@ -660,6 +869,7 @@ pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails {
         let parts = split_segments(real_path)
         let cur = ""
         for seg in parts {
+            let parent = if cur.is_empty() { "/" } else { cur.clone() }
             cur.push("/")
             cur.push(seg)
             if v.files.contains(cur) {
@@ -670,7 +880,8 @@ pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails {
                     v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur.clone() })
                     fail VfsGuardError.ReadOnly { path: cur }
                 }
-                v.dirs.insert(cur.clone())
+                let _ = v.dirs.insert(cur.clone())
+                v.index_add_child_pair(parent, seg)
             }
         }
         return
@@ -683,7 +894,8 @@ pub fn Vfs.mkdir_checked(mut v: Vfs, abs_path: str, parents: bool) -> () fails {
         v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
         fail VfsGuardError.ReadOnly { path: real_path }
     }
-    let _ = v.dirs.insert(real_path)
+    let _ = v.dirs.insert(real_path.clone())
+    v.index_add_child(real_path)
 }
 
 pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsError } {
@@ -716,6 +928,7 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
         let parts = split_segments(real_path)
         let cur = ""
         for seg in parts {
+            let parent = if cur.is_empty() { "/" } else { cur.clone() }
             cur.push("/")
             cur.push(seg)
             if v.files.contains(cur) {
@@ -726,7 +939,8 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
                     v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: cur })
                     fail VfsError.NotFound { path: abs_path.clone() }
                 }
-                v.dirs.insert(cur.clone())
+                let _ = v.dirs.insert(cur.clone())
+                v.index_add_child_pair(parent, seg)
             }
         }
         return
@@ -739,7 +953,8 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
         v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path })
         fail VfsError.NotFound { path: abs_path.clone() }
     }
-    let _ = v.dirs.insert(real_path)
+    let _ = v.dirs.insert(real_path.clone())
+    v.index_add_child(real_path)
 }
 
 pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: bool) -> () fails { VfsError, VfsGuardError } {
@@ -757,6 +972,7 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
             fail VfsGuardError.ReadOnly { path: real_path }
         }
         let _ = v.symlinks.remove(real_path)
+        v.index_remove_child(real_path)
         return
     }
     if v.files.contains(real_path) {
@@ -765,9 +981,11 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
+        v.journal_record(real_path)
         if v.files.remove(real_path) is .Some(old) {
             v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
         }
+        v.index_remove_child(real_path)
         return
     }
     if v.dirs.contains(real_path) {
@@ -779,52 +997,68 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: real_path.clone() })
             fail VfsGuardError.ReadOnly { path: real_path }
         }
-        let prefix = if real_path == "/" { "/" } else { "${real_path}/" }
         let blocked_ro: Option<str> = .None
         let files_to_rm: Vec<str> = []
-        for k in v.files.keys_view() {
-            if k.starts_with(prefix) {
-                if v.is_read_only(k) {
-                    v.record_refused(k)
-                    if blocked_ro.is_none() {
-                        blocked_ro = .Some(k.clone())
-                    }
-                } else {
-                    files_to_rm.push(k.clone())
+        let links_to_rm: Vec<str> = []
+        let sub_dirs: Vec<str> = []
+        let stack: Vec<str> = [real_path.clone()]
+        while !stack.is_empty() {
+            let cur_dir = stack.pop() catch { NotFound {} => break }
+            sub_dirs.push(cur_dir.clone())
+            let child_paths: Vec<str> = []
+            if v.dir_children.get_view(cur_dir) is .Some(children) {
+                for name in children.items_view() {
+                    let cp = if cur_dir == "/" { "/${name}" } else { "${cur_dir}/${name}" }
+                    child_paths.push(cp)
                 }
             }
-        }
-        let links_to_rm: Vec<str> = []
-        for k in v.symlinks.keys_view() {
-            if k.starts_with(prefix) {
-                if v.is_read_only(k) {
-                    v.record_refused(k)
-                    if blocked_ro.is_none() {
-                        blocked_ro = .Some(k.clone())
+            for cp in child_paths {
+                if v.files.contains(cp) {
+                    if v.is_read_only(cp) {
+                        v.record_refused(cp)
+                        if blocked_ro.is_none() {
+                            blocked_ro = .Some(cp.clone())
+                        }
+                    } else {
+                        files_to_rm.push(cp.clone())
                     }
-                } else {
-                    links_to_rm.push(k.clone())
+                }
+                if v.symlinks.contains(cp) {
+                    if v.is_read_only(cp) {
+                        v.record_refused(cp)
+                        if blocked_ro.is_none() {
+                            blocked_ro = .Some(cp.clone())
+                        }
+                    } else {
+                        links_to_rm.push(cp.clone())
+                    }
+                }
+                if v.dirs.contains(cp) {
+                    stack.push(cp.clone())
                 }
             }
         }
         for k in files_to_rm {
+            v.journal_record(k)
             if v.files.remove(k) is .Some(old) {
                 v.total_bytes = if v.total_bytes >= old.len() { v.total_bytes - old.len() } else { 0 }
             }
+            v.index_remove_child(k)
         }
         for k in links_to_rm {
             let _ = v.symlinks.remove(k)
+            v.index_remove_child(k)
         }
         let dirs_to_rm: Vec<str> = []
-        for d in v.dirs.items_view() {
-            if d == real_path || d.starts_with(prefix) {
-                if d != "/" && !v.tree_has_read_only(d) {
-                    dirs_to_rm.push(d.clone())
-                }
+        for d in sub_dirs {
+            if d != "/" && !v.tree_has_read_only(d) {
+                dirs_to_rm.push(d.clone())
             }
         }
         for d in dirs_to_rm {
             let _ = v.dirs.remove(d)
+            let _ = v.dir_children.remove(d)
+            v.index_remove_child(d)
         }
         if blocked_ro is .Some(ro_path) {
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path: ro_path.clone() })
@@ -872,42 +1106,11 @@ pub fn Vfs.list_dir(v: Vfs, abs_path: str, include_hidden: bool) -> Vec<str> fai
         }
         fail VfsError.NotFound { path: abs_path.clone() }
     }
-    let prefix = if resolved == "/" { "/" } else { "${resolved}/" }
-    let seen = Set.new<str>()
     let out: Vec<str> = []
-    for k in v.files.keys_view() {
-        if k.starts_with(prefix) {
-            let rest = slice_str(k, prefix.len(), k.len())
-            if !rest.contains("/") && !rest.is_empty() {
-                if include_hidden || !rest.starts_with(".") {
-                    if seen.insert(rest.clone()) {
-                        out.push(rest)
-                    }
-                }
-            }
-        }
-    }
-    for k in v.symlinks.keys_view() {
-        if k.starts_with(prefix) {
-            let rest = slice_str(k, prefix.len(), k.len())
-            if !rest.contains("/") && !rest.is_empty() {
-                if include_hidden || !rest.starts_with(".") {
-                    if seen.insert(rest.clone()) {
-                        out.push(rest)
-                    }
-                }
-            }
-        }
-    }
-    for d in v.dirs.items_view() {
-        if d.starts_with(prefix) {
-            let rest = slice_str(d, prefix.len(), d.len())
-            if !rest.contains("/") && !rest.is_empty() {
-                if include_hidden || !rest.starts_with(".") {
-                    if seen.insert(rest.clone()) {
-                        out.push(rest)
-                    }
-                }
+    if v.dir_children.get_view(resolved) is .Some(children) {
+        for name in children.items_view() {
+            if include_hidden || !name.starts_with(".") {
+                out.push(name.clone())
             }
         }
     }
@@ -933,8 +1136,8 @@ pub fn Vfs.diff_changes(v: Vfs) -> Vec<ChangeEntry> {
     let changes: Vec<ChangeEntry> = []
     for k in keys {
         let rel = slice_str(k, prefix.len(), k.len())
-        let now = v.files.lookup(k)
-        let before = v.initial.lookup(k)
+        let now = v.files.get_view(k)
+        let before = v.initial.get_view(k)
         match (before, now) {
             (.None, .Some(c)) => {
                 let text = match bytes_to_utf8_opt(c.view_of()) {
@@ -979,8 +1182,8 @@ pub fn Vfs.diff_changes_binary(v: Vfs) -> Vec<BinaryChangeEntry> {
     let changes: Vec<BinaryChangeEntry> = []
     for k in keys {
         let rel = slice_str(k, prefix.len(), k.len())
-        let now = v.files.lookup(k)
-        let before = v.initial.lookup(k)
+        let now = v.files.get_view(k)
+        let before = v.initial.get_view(k)
         match (before, now) {
             (.None, .Some(c)) => {
                 match bytes_to_utf8_opt(c.view_of()) {
@@ -1005,13 +1208,54 @@ pub fn Vfs.diff_changes_binary(v: Vfs) -> Vec<BinaryChangeEntry> {
     changes
 }
 
+priv fn is_clean_abs_path(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || s.byte(0) != '/' {
+        return false
+    }
+    if n == 1 {
+        return true
+    }
+    if s.byte(n - 1) == '/' {
+        return false
+    }
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '/' {
+            let next = i + 1
+            if next < n {
+                let c = s.byte(next)
+                if c == '/' {
+                    return false
+                }
+                if c == '.' {
+                    if next + 1 == n || s.byte(next + 1) == '/' {
+                        return false
+                    }
+                    if s.byte(next + 1) == '.' && (next + 2 == n || s.byte(next + 2) == '/') {
+                        return false
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn normalize_path(cwd: str, input: str) -> str {
+    if input.starts_with("/") && is_clean_abs_path(input) {
+        return input.clone()
+    }
     let combined = if input.starts_with("/") {
         input.clone()
     } else if cwd == "/" {
         "/${input}"
     } else {
         "${cwd}/${input}"
+    }
+    if is_clean_abs_path(combined) {
+        return combined
     }
     let raw_segs = split_segments(combined)
     let stack: Vec<str> = []
@@ -1039,6 +1283,19 @@ pub fn normalize_path(cwd: str, input: str) -> str {
 }
 
 pub fn parent_path(abs_path: str) -> str {
+    if is_clean_abs_path(abs_path) {
+        if abs_path == "/" {
+            return "/"
+        }
+        let idx = abs_path.len() - 1
+        while idx > 0 && abs_path.byte(idx) != '/' {
+            idx -= 1
+        }
+        if idx == 0 {
+            return "/"
+        }
+        return slice_str(abs_path, 0, idx)
+    }
     let parts = split_segments(abs_path)
     if parts.len() <= 1 {
         return "/"
