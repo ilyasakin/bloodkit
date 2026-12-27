@@ -3,8 +3,8 @@
  * bloodkit reproducible head-to-head benchmark suite.
  *
  * Compares all available engines on identical hardware & identical workloads:
- *   1. bloodkit Native (--session-ndjson persistent session, --json-stdio, -c)
- *   2. bloodkit Wasm (zero-import WasmBloodkitSession persistent session,
+ *   1. bloodkit Native (In-Process N-API addon if built, --session-ndjson persistent session, --json-stdio, -c)
+ *   2. bloodkit Wasm (zero-import WasmBloodkitSession persistent session w/ Binary ABI auto-detect,
  *      stateless bloodkit_run_json, fresh WebAssembly.Instance, uncached cold compile)
  *   3. just-bash (Vercel Labs, real npm package if installed)
  *   4. @everruns/bashkit (Everruns native Rust NAPI-RS package if installed)
@@ -13,7 +13,7 @@
  *   7. System GNU bash baseline
  *
  * Usage:
- *   node bench/run.mjs [--cold-runs 20] [--warm-runs 100] [--out bench/results.json]
+ *   node bench/run.mjs [--cold-runs 20] [--warm-runs 100] [--profile auto] [--out bench/results.json] [--no-write]
  *
  * Optional competitor install (isolated outside the repo):
  *   mkdir -p /tmp/bloodkit-bench-deps && cd /tmp/bloodkit-bench-deps && npm init -y
@@ -22,6 +22,7 @@
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -34,6 +35,8 @@ const __dirname = dirname(__filename);
 const rootDir = resolve(__dirname, '..');
 const nativeBin = join(rootDir, 'dist', 'bloodkit');
 const wasmPath = join(rootDir, 'dist', 'bloodkit.wasm');
+const napiAddonPath = join(rootDir, 'dist', 'bloodkit_napi.node');
+const sdkNativeEntryPath = join(rootDir, 'sdk', 'native', 'index.mjs');
 const defaultOutPath = join(__dirname, 'results.json');
 
 function parseArgs(argv) {
@@ -41,17 +44,22 @@ function parseArgs(argv) {
     coldRuns: 20,
     warmRuns: 100,
     outPath: defaultOutPath,
+    profile: 'auto',
+    noWrite: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
+    else if (a === '--no-write') opts.noWrite = true;
     else if (a === '--cold-runs') opts.coldRuns = Math.max(3, Number(argv[++i]) || 20);
     else if (a.startsWith('--cold-runs=')) opts.coldRuns = Math.max(3, Number(a.split('=')[1]) || 20);
     else if (a === '--warm-runs') opts.warmRuns = Math.max(10, Number(argv[++i]) || 100);
     else if (a.startsWith('--warm-runs=')) opts.warmRuns = Math.max(10, Number(a.split('=')[1]) || 100);
+    else if (a === '--profile') opts.profile = String(argv[++i] || 'auto');
+    else if (a.startsWith('--profile=')) opts.profile = a.slice('--profile='.length) || 'auto';
     else if (a === '--out') opts.outPath = resolve(argv[++i]);
-    else if (a.startsWith('--out=')) opts.outPath = resolve(a.split('=')[1]);
+    else if (a.startsWith('--out=')) opts.outPath = resolve(a.slice('--out='.length));
     else throw new Error(`Unknown option: ${a}`);
   }
   return opts;
@@ -76,6 +84,25 @@ function stats(samples) {
   };
 }
 
+function statsUs(samplesMs) {
+  const sorted = samplesMs.map((ms) => ms * 1000).sort((a, b) => a - b);
+  const n = sorted.length;
+  const pick = (p) => {
+    const idx = Math.min(n - 1, Math.max(0, Math.ceil((p / 100) * n) - 1));
+    return sorted[idx];
+  };
+  const sum = sorted.reduce((acc, v) => acc + v, 0);
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  return {
+    runs: n,
+    minUs: Number(sorted[0].toFixed(1)),
+    medianUs: Number(median.toFixed(1)),
+    meanUs: Number((sum / n).toFixed(1)),
+    p95Us: Number(pick(95).toFixed(1)),
+    maxUs: Number(sorted[n - 1].toFixed(1)),
+  };
+}
+
 function fmtBytes(bytes) {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
   return `${(bytes / 1024).toFixed(1)} KiB`;
@@ -85,6 +112,11 @@ function fmtMs(ms) {
   if (ms < 1) return `${ms.toFixed(3)} ms`;
   if (ms < 10) return `${ms.toFixed(2)} ms`;
   return `${ms.toFixed(1)} ms`;
+}
+
+function fmtUs(us) {
+  if (us < 100) return `${us.toFixed(1)} µs`;
+  return `${Math.round(us).toLocaleString('en-US')} µs`;
 }
 
 function dirSizeBytes(dirPath) {
@@ -176,7 +208,7 @@ function detectBashkitCli() {
   return null;
 }
 
-function detectSystemInfo() {
+function detectSystemInfo(profile) {
   let cpuModel = os.cpus()?.[0]?.model || 'unknown';
   let osLabel = `${os.platform()} ${os.release()} (${os.arch()})`;
   if (os.platform() === 'darwin') {
@@ -233,6 +265,7 @@ function detectSystemInfo() {
     nodeVersion: process.version,
     bloodVersion,
     bloodkitVersion,
+    buildProfile: profile,
     bashPath,
     bashVersion,
     competitors: {
@@ -247,6 +280,197 @@ function detectSystemInfo() {
         : null,
       bashkitCli: bashkitCli ? { version: bashkitCli.version, path: bashkitCli.path } : null,
     },
+  };
+}
+
+/**
+ * Decodes a 24-byte LE binary exec response frame from bloodkit_session_exec_raw
+ * when calling the raw N-API addon directly without the JS wrapper.
+ */
+function decodeRawBinaryFrame(buf, fallbackCwd = '/work') {
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const dec = new TextDecoder();
+  const exitCode = dv.getInt32(0, true);
+  const flags = dv.getUint32(4, true);
+  const stdoutLen = dv.getUint32(8, true);
+  const stderrLen = dv.getUint32(12, true);
+  const cwdLen = dv.getUint32(16, true);
+  const changesCount = dv.getUint32(20, true);
+  let off = 24;
+  const stdout = dec.decode(u8.subarray(off, off + stdoutLen));
+  off += stdoutLen;
+  const stderr = dec.decode(u8.subarray(off, off + stderrLen));
+  off += stderrLen;
+  const cwd = cwdLen > 0 ? dec.decode(u8.subarray(off, off + cwdLen)) : fallbackCwd;
+  off += cwdLen;
+  const changes = [];
+  for (let i = 0; i < changesCount; i++) {
+    const pathLen = dv.getUint32(off, true);
+    off += 4;
+    const deleted = u8[off] !== 0;
+    const encoding = u8[off + 1];
+    off += 2;
+    const contentLen = dv.getUint32(off, true);
+    off += 4;
+    const path = dec.decode(u8.subarray(off, off + pathLen));
+    off += pathLen;
+    const content = dec.decode(u8.subarray(off, off + contentLen));
+    off += contentLen;
+    changes.push({ path, deleted, encoding, content });
+  }
+  return {
+    exit_code: exitCode,
+    stdout,
+    stderr,
+    cwd,
+    changes,
+    stdout_truncated: Boolean(flags & 1),
+    stderr_truncated: Boolean(flags & 2),
+  };
+}
+
+function normalizeExecResult(res) {
+  if (!res) throw new Error('Empty execution result');
+  return {
+    exit_code: res.exit_code ?? res.exitCode ?? 0,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+    cwd: res.cwd ?? '/work',
+    changes: res.changes ?? [],
+  };
+}
+
+/**
+ * Auto-detects bloodkit's in-process Native N-API addon (`dist/bloodkit_napi.node`
+ * and/or `sdk/native/index.mjs`) and exposes a uniform synchronous session factory.
+ */
+async function loadBloodkitNativeNapi() {
+  const hasAddon = existsSync(napiAddonPath);
+  const hasWrapper = existsSync(sdkNativeEntryPath);
+  if (!hasAddon && !hasWrapper) return null;
+
+  let createSessionFn = null;
+  let sourceLabel = null;
+
+  if (hasWrapper) {
+    try {
+      const mod = await import(pathToFileURL(sdkNativeEntryPath).href);
+      const factory =
+        (typeof mod.createNapiSession === 'function' && mod.createNapiSession) ||
+        (typeof mod.createNativeSession === 'function' && mod.createNativeSession) ||
+        (typeof mod.createSession === 'function' && mod.createSession) ||
+        (typeof mod.default?.createNapiSession === 'function' && mod.default.createNapiSession) ||
+        (typeof mod.default?.createNativeSession === 'function' && mod.default.createNativeSession) ||
+        (typeof mod.default?.createSession === 'function' && mod.default.createSession) ||
+        null;
+      const Cls =
+        mod.NativeNapiSession ||
+        mod.NativeBloodkitSession ||
+        mod.BloodkitNativeSession ||
+        mod.NativeSession ||
+        (typeof mod.default === 'function' ? mod.default : null);
+
+      if (factory) {
+        sourceLabel = 'sdk/native/index.mjs';
+        createSessionFn = (cfg) => {
+          const s = factory(cfg);
+          return {
+            execSync(script, opts = {}) {
+              const r = typeof s.execSync === 'function' ? s.execSync(script, opts) : s.exec(script, opts);
+              if (r && typeof r.then === 'function') {
+                throw new Error('Expected synchronous N-API execSync');
+              }
+              return normalizeExecResult(r);
+            },
+            closeSync() {
+              if (typeof s.closeSync === 'function') s.closeSync();
+              else if (typeof s.close === 'function') s.close();
+              else if (typeof s.destroy === 'function') s.destroy();
+            },
+          };
+        };
+      } else if (Cls) {
+        sourceLabel = 'sdk/native/index.mjs';
+        createSessionFn = (cfg) => {
+          const s = typeof Cls.create === 'function' ? Cls.create(cfg) : new Cls(cfg);
+          return {
+            execSync(script, opts = {}) {
+              const r = typeof s.execSync === 'function' ? s.execSync(script, opts) : s.exec(script, opts);
+              if (r && typeof r.then === 'function') {
+                throw new Error('Expected synchronous N-API execSync');
+              }
+              return normalizeExecResult(r);
+            },
+            closeSync() {
+              if (typeof s.closeSync === 'function') s.closeSync();
+              else if (typeof s.close === 'function') s.close();
+              else if (typeof s.destroy === 'function') s.destroy();
+            },
+          };
+        };
+      }
+    } catch (err) {
+      console.error(`[bench] Warning: failed to load sdk/native/index.mjs (${err.message}); trying raw addon.`);
+    }
+  }
+
+  if (!createSessionFn && hasAddon) {
+    try {
+      const req = createRequire(import.meta.url);
+      const addon = req(napiAddonPath);
+      if (typeof addon.createSession === 'function' && typeof addon.execRaw === 'function') {
+        sourceLabel = 'dist/bloodkit_napi.node';
+        createSessionFn = (cfg) => {
+          const wireCfg = {
+            cwd: cfg.cwd || '/work',
+            files: cfg.files || [],
+            env: cfg.env || [],
+          };
+          const handle = addon.createSession(JSON.stringify(wireCfg));
+          let closed = false;
+          return {
+            execSync(script, opts = {}) {
+              const raw = addon.execRaw(handle, script, opts.stdin ?? '');
+              if (raw instanceof Uint8Array || Buffer.isBuffer(raw)) {
+                return decodeRawBinaryFrame(raw, wireCfg.cwd);
+              }
+              return normalizeExecResult(raw);
+            },
+            closeSync() {
+              if (closed) return;
+              closed = true;
+              if (typeof addon.destroySession === 'function') addon.destroySession(handle);
+            },
+          };
+        };
+      }
+    } catch (err) {
+      console.error(`[bench] Warning: failed to load dist/bloodkit_napi.node (${err.message}).`);
+    }
+  }
+
+  if (!createSessionFn) return null;
+
+  // Smoke-verify the N-API session before benchmarking
+  try {
+    const probe = createSessionFn({ cwd: '/work', files: [], env: [] });
+    const out = probe.execSync('echo ok');
+    probe.closeSync();
+    if (out.exit_code !== 0 || out.stdout !== 'ok\n') {
+      console.error(`[bench] Warning: bloodkit N-API smoke check failed: ${JSON.stringify(out)}`);
+      return null;
+    }
+  } catch (err) {
+    console.error(`[bench] Warning: bloodkit N-API smoke check threw: ${err.message}`);
+    return null;
+  }
+
+  return {
+    source: sourceLabel,
+    addonPath: hasAddon ? napiAddonPath : null,
+    wrapperPath: hasWrapper ? sdkNativeEntryPath : null,
+    createSession: createSessionFn,
   };
 }
 
@@ -368,6 +592,7 @@ function measureBinaryFootprint(sys) {
   const cLib = os.platform() === 'darwin' ? 'dist/libbloodkit.dylib' : 'dist/libbloodkit.so';
   const files = ['dist/bloodkit', 'dist/bloodkit.wasm'];
   if (existsSync(join(rootDir, cLib))) files.push(cLib);
+  if (existsSync(napiAddonPath)) files.push('dist/bloodkit_napi.node');
 
   const artifacts = {};
   for (const rel of files) {
@@ -381,6 +606,7 @@ function measureBinaryFootprint(sys) {
   if (imports.length !== 0) {
     throw new Error(`Expected 0 Wasm host imports, found ${imports.length}`);
   }
+  const wasmBinaryAbi = exportsList.some((ex) => ex.name === 'bloodkit_session_exec_raw');
 
   const competitors = {};
 
@@ -454,6 +680,7 @@ function measureBinaryFootprint(sys) {
     artifacts,
     wasmImports: imports.length,
     wasmExports: exportsList.length,
+    wasmBinaryAbi,
     competitors,
   };
 }
@@ -467,6 +694,54 @@ function runIsolatedNodeProbe(code, args = []) {
     throw new Error(`Node isolate probe failed (${res.status}): ${res.stderr}`);
   }
   return JSON.parse(res.stdout.trim());
+}
+
+function measureBloodkitNapiColdIsolate(napiInfo) {
+  const script = `
+    import { createRequire } from 'node:module';
+    import { performance } from 'node:perf_hooks';
+    import { pathToFileURL } from 'node:url';
+    const wrapperPath = process.argv[1];
+    const addonPath = process.argv[2];
+    const t0 = performance.now();
+    let ok = false;
+    if (wrapperPath) {
+      const mod = await import(pathToFileURL(wrapperPath).href);
+      const factory = mod.createNapiSession || mod.createNativeSession || mod.createSession || mod.default?.createNapiSession || mod.default?.createNativeSession || mod.default?.createSession;
+      const Cls = mod.NativeNapiSession || mod.NativeBloodkitSession || mod.BloodkitNativeSession || mod.NativeSession || (typeof mod.default === 'function' ? mod.default : null);
+      const s = factory ? factory({ cwd: '/work', files: [], env: [] }) : (Cls.create ? Cls.create({ cwd: '/work', files: [], env: [] }) : new Cls({ cwd: '/work', files: [], env: [] }));
+      const t1 = performance.now();
+      const res = typeof s.execSync === 'function' ? s.execSync('echo ok') : s.exec('echo ok');
+      const t2 = performance.now();
+      if (typeof s.closeSync === 'function') s.closeSync();
+      else if (typeof s.close === 'function') s.close();
+      else if (typeof s.destroy === 'function') s.destroy();
+      const code = res.exit_code ?? res.exitCode;
+      if (code === 0 && res.stdout === 'ok\\n') {
+        ok = true;
+        console.log(JSON.stringify({ importMs: t1 - t0, totalMs: t2 - t0 }));
+      }
+    }
+    if (!ok && addonPath) {
+      const req = createRequire(import.meta.url);
+      const addon = req(addonPath);
+      const h = addon.createSession(JSON.stringify({ cwd: '/work', files: [], env: [] }));
+      const t1 = performance.now();
+      const raw = addon.execRaw(h, 'echo ok', '');
+      const t2 = performance.now();
+      if (typeof addon.destroySession === 'function') addon.destroySession(h);
+      if (raw instanceof Uint8Array || Buffer.isBuffer(raw)) {
+        const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (dv.getInt32(0, true) !== 0) process.exit(2);
+      } else if ((raw.exit_code ?? raw.exitCode) !== 0 || raw.stdout !== 'ok\\n') {
+        process.exit(2);
+      }
+      console.log(JSON.stringify({ importMs: t1 - t0, totalMs: t2 - t0 }));
+      ok = true;
+    }
+    if (!ok) process.exit(2);
+  `;
+  return runIsolatedNodeProbe(script, [napiInfo.wrapperPath || '', napiInfo.addonPath || '']);
 }
 
 function measureWasmFirstColdCompile(wasmPathStr) {
@@ -587,7 +862,7 @@ async function loadCompetitors(sys) {
   return loaded;
 }
 
-async function measureColdStart(wasmBytes, sys, loaded, coldRuns) {
+async function measureColdStart(wasmBytes, sys, loaded, nativeNapi, coldRuns) {
   const simpleReq = { script: 'echo ok', stdin: '', cwd: '/work', files: [], env: [] };
   const simplePayload = JSON.stringify(simpleReq);
   const isolateRuns = Math.min(5, coldRuns);
@@ -596,6 +871,35 @@ async function measureColdStart(wasmBytes, sys, loaded, coldRuns) {
   const wasmColdIsolateSamples = [];
   for (let i = 0; i < isolateRuns; i++) {
     wasmColdIsolateSamples.push(measureWasmFirstColdCompile(wasmPath).totalMs);
+  }
+
+  // bloodkit Native In-Process N-API cold isolate + fresh session
+  let bloodkitNativeNapiColdImportAndRun = null;
+  let bloodkitNativeNapiFreshSession = null;
+  if (nativeNapi) {
+    const coldSamples = [];
+    for (let i = 0; i < isolateRuns; i++) {
+      coldSamples.push(measureBloodkitNapiColdIsolate(nativeNapi).totalMs);
+    }
+    bloodkitNativeNapiColdImportAndRun = stats(coldSamples);
+
+    const warmProbe = nativeNapi.createSession({ cwd: '/work', files: [], env: [] });
+    warmProbe.execSync('echo ok');
+    warmProbe.closeSync();
+
+    const freshSamples = [];
+    for (let i = 0; i < coldRuns; i++) {
+      const t0 = performance.now();
+      const s = nativeNapi.createSession({ cwd: '/work', files: [], env: [] });
+      const res = s.execSync('echo ok');
+      s.closeSync();
+      const t1 = performance.now();
+      if (res.exit_code !== 0 || res.stdout !== 'ok\n') {
+        throw new Error(`bloodkit N-API fresh-session failed: ${JSON.stringify(res)}`);
+      }
+      freshSamples.push(t1 - t0);
+    }
+    bloodkitNativeNapiFreshSession = stats(freshSamples);
   }
 
   let justBashColdImportAndRun = null;
@@ -607,7 +911,6 @@ async function measureColdStart(wasmBytes, sys, loaded, coldRuns) {
     }
     justBashColdImportAndRun = stats(coldSamples);
 
-    // Warm up once, then measure fresh `new Bash()` + 1st `exec`
     await new loaded.justBash.Bash({ cwd: '/work' }).exec('echo ok');
     const freshSamples = [];
     for (let i = 0; i < coldRuns; i++) {
@@ -743,6 +1046,8 @@ async function measureColdStart(wasmBytes, sys, loaded, coldRuns) {
   }
 
   return {
+    bloodkitNativeNapiColdImportAndRun,
+    bloodkitNativeNapiFreshSession,
     bloodkitWasmColdCompileAndRun: stats(wasmColdIsolateSamples),
     bloodkitWasmInstantiateAndRun: stats(wasmSamples),
     bloodkitNativeJsonStdio: stats(nativeJsonSamples),
@@ -758,11 +1063,30 @@ async function measureColdStart(wasmBytes, sys, loaded, coldRuns) {
   };
 }
 
-async function measureWarmLatency(wasmBytes, sys, loaded, warmRuns, hasNdjson) {
+async function measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, warmRuns, hasNdjson) {
   const req = { script: 'x=41; echo $((x + 1))', stdin: '', cwd: '/work', files: [], env: [] };
   const payload = JSON.stringify(req);
 
-  // 1. bloodkit Wasm Session (persistent stateful WasmBloodkitSession)
+  // 0. bloodkit Native In-Process N-API
+  let bloodkitNativeNapi = null;
+  if (nativeNapi) {
+    const sess = nativeNapi.createSession({ cwd: '/work', files: [], env: [] });
+    for (let i = 0; i < 5; i++) sess.execSync(req.script);
+    const samples = [];
+    for (let i = 0; i < warmRuns; i++) {
+      const t0 = performance.now();
+      const out = sess.execSync(req.script);
+      const t1 = performance.now();
+      if (out.exit_code !== 0 || out.stdout !== '42\n') {
+        throw new Error(`bloodkit N-API warm run failed: ${JSON.stringify(out)}`);
+      }
+      samples.push(t1 - t0);
+    }
+    sess.closeSync();
+    bloodkitNativeNapi = stats(samples);
+  }
+
+  // 1. bloodkit Wasm Session (persistent stateful WasmBloodkitSession; uses Binary ABI when exported)
   const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
   const bkWasmSess = bkWasmRuntime.createSession({ cwd: '/work', files: [], env: [] });
   for (let i = 0; i < 5; i++) bkWasmSess.execSync(req.script);
@@ -889,6 +1213,7 @@ async function measureWarmLatency(wasmBytes, sys, loaded, warmRuns, hasNdjson) {
   }
 
   return {
+    bloodkitNativeNapi,
     bloodkitWasmSession: stats(wasmSessionSamples),
     bloodkitWasmInProcess: stats(wasmSamples),
     bloodkitNativeSessionNdjson: nativeNdjson,
@@ -1042,11 +1367,32 @@ function workspaceToAbsoluteMap(workspace, rootPrefix = '/work') {
   return out;
 }
 
-async function measureAgentLoop(wasmBytes, sys, loaded, hasNdjson) {
+async function measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson) {
   const workspace = buildAgentWorkspace();
   const commands = buildAgentCommands(10); // 100 commands total
   const absWorkspace = workspaceToAbsoluteMap(workspace, '/work');
   const fileArray = filesMapToArray(new Map(Object.entries(workspace)));
+
+  // 0. bloodkit Native In-Process N-API
+  let bloodkitNativeNapi = null;
+  if (nativeNapi) {
+    const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const out = sess.execSync(commands[i]);
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit N-API agent command failed: ${commands[i]}\n${out.stderr}`);
+      }
+      assertAgentOutput('bloodkit-native-napi', i, out.stdout);
+    }
+    const ms = performance.now() - t0;
+    sess.closeSync();
+    bloodkitNativeNapi = {
+      commands: commands.length,
+      totalMs: Number(ms.toFixed(2)),
+      opsPerSec: Number((commands.length / (ms / 1000)).toFixed(1)),
+    };
+  }
 
   // 1. bloodkit Wasm Persistent Session (WasmBloodkitSession — apples-to-apples with just-bash & bashkit)
   const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
@@ -1242,6 +1588,7 @@ async function measureAgentLoop(wasmBytes, sys, loaded, hasNdjson) {
 
   return {
     commandsCount: commands.length,
+    bloodkitNativeNapi,
     bloodkitNativeSessionNdjson: nativeNdjson,
     bloodkitWasmSession: {
       commands: commands.length,
@@ -1273,6 +1620,351 @@ async function measureAgentLoop(wasmBytes, sys, loaded, hasNdjson) {
   };
 }
 
+/**
+ * Benchmark 5: Large-VFS Scaling (500 files across 10 dirs, ~2 KiB each ≈ 1 MiB virtual repo).
+ */
+function buildLargeVfsWorkspace() {
+  const dirs = 10;
+  const filesPerDir = 50;
+  const workspace = {};
+
+  const makeJsFile = (pkgName, fileName, isFirstInDir, isEditTarget) => {
+    const lines = [
+      `// ${pkgName}/${fileName} — synthetic benchmark module`,
+      isEditTarget
+        ? 'export const MODULE_TAG = "MARKER_V1";'
+        : `export const MODULE_TAG = "${pkgName}_${fileName}";`,
+      isFirstInDir
+        ? `// TODO_PERF: optimize hot path in ${pkgName}/${fileName}`
+        : `// module status: stable (${pkgName}/${fileName})`,
+    ];
+    for (let i = 0; i < 28; i++) {
+      lines.push(
+        `export function handler_${String(i).padStart(2, '0')}(req) { return { pkg: "${pkgName}", idx: ${i}, ok: req !== null }; }`
+      );
+    }
+    return lines.join('\n') + '\n';
+  };
+
+  const makeJsonFile = (pkgName, fileName) => {
+    const endpoints = [];
+    for (let i = 0; i < 18; i++) {
+      endpoints.push({
+        name: `${pkgName}-ep-${String(i).padStart(2, '0')}`,
+        path: `/api/${pkgName}/v1/resource-${i}`,
+        timeoutMs: 250 + i * 10,
+        retries: (i % 3) + 1,
+      });
+    }
+    return JSON.stringify({ package: pkgName, file: fileName, version: '1.1.0', endpoints }, null, 2) + '\n';
+  };
+
+  const makeLogFile = (pkgName, fileName) => {
+    const lines = [];
+    for (let i = 0; i < 28; i++) {
+      const level = i % 9 === 0 ? 'ERROR' : i % 4 === 0 ? 'WARN' : 'INFO';
+      const sec = String(i % 60).padStart(2, '0');
+      lines.push(
+        `2026-12-27T01:00:${sec}Z ${level} ${pkgName}/${fileName} request_id=${pkgName}-${i} latency_ms=${(3.1 + i * 0.4).toFixed(1)} status=200`
+      );
+    }
+    return lines.join('\n') + '\n';
+  };
+
+  for (let d = 0; d < dirs; d++) {
+    const pkgName = `pkg${String(d).padStart(2, '0')}`;
+    for (let f = 0; f < filesPerDir; f++) {
+      const idx = String(f).padStart(2, '0');
+      if (d === 3 && f === 49) {
+        // Exact original copy of pkg03/mod00.js so diff -u works cleanly within exact 500 files
+        workspace[`${pkgName}/mod00.js.orig`] = makeJsFile('pkg03', 'mod00.js', true, true);
+        continue;
+      }
+      if (f === 49 || f % 3 === 0) {
+        const name = `mod${idx}.js`;
+        workspace[`${pkgName}/${name}`] = makeJsFile(pkgName, name, f === 0, d === 3 && f === 0);
+      } else if (f % 3 === 1) {
+        const name = `cfg${idx}.json`;
+        workspace[`${pkgName}/${name}`] = makeJsonFile(pkgName, name);
+      } else {
+        const name = `app${idx}.log`;
+        workspace[`${pkgName}/${name}`] = makeLogFile(pkgName, name);
+      }
+    }
+  }
+
+  let totalBytes = 0;
+  for (const content of Object.values(workspace)) {
+    totalBytes += Buffer.byteLength(content, 'utf8');
+  }
+  const targetLineCount = workspace['pkg03/mod00.js'].split('\n').length - 1;
+
+  return {
+    workspace,
+    fileCount: Object.keys(workspace).length,
+    dirCount: dirs,
+    totalBytes,
+    totalHuman: fmtBytes(totalBytes),
+    targetLineCount,
+  };
+}
+
+function buildLargeVfsCommands(cycles = 5) {
+  const singleCycle = [
+    { cmd: 'echo ready', kind: 'readOnly', subtype: 'echo' },
+    { cmd: 'ls pkg03', kind: 'readOnly', subtype: 'ls' },
+    { cmd: "find pkg05 -type f -name '*.js' | sort", kind: 'readOnly', subtype: 'find' },
+    { cmd: "grep -rn 'TODO_PERF' pkg00 pkg01 pkg02 | sort", kind: 'readOnly', subtype: 'grep' },
+    { cmd: 'wc -l pkg03/mod00.js', kind: 'readOnly', subtype: 'wc' },
+    { cmd: "sed -i 's/MARKER_V1/MARKER_V2/g' pkg03/mod00.js", kind: 'edit', subtype: 'sed' },
+    { cmd: 'diff -u pkg03/mod00.js.orig pkg03/mod00.js || true', kind: 'readOnly', subtype: 'diff' },
+    { cmd: "grep -rn 'MARKER_V2' pkg03 | sort", kind: 'readOnly', subtype: 'grep' },
+    { cmd: 'x=41; echo $((x + 1))', kind: 'readOnly', subtype: 'echo' },
+    { cmd: "sed -i 's/MARKER_V2/MARKER_V1/g' pkg03/mod00.js", kind: 'edit', subtype: 'sed' },
+  ];
+  const cmds = [];
+  for (let i = 0; i < cycles; i++) {
+    cmds.push(...singleCycle);
+  }
+  return cmds;
+}
+
+function assertLargeVfsOutput(engine, stepIdx, stdout, targetLineCount) {
+  const mod = stepIdx % 10;
+  if (mod === 0 && stdout !== 'ready\n') {
+    throw new Error(`${engine} largeVfs step 0 mismatch: ${JSON.stringify(stdout)}`);
+  }
+  if (mod === 1) {
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    if (lines.length !== 50 || !lines.includes('mod00.js') || !lines.includes('mod00.js.orig')) {
+      throw new Error(`${engine} largeVfs step 1 (ls pkg03) mismatch: got ${lines.length} entries`);
+    }
+  }
+  if (mod === 2) {
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    if (lines.length !== 18 || lines[0] !== 'pkg05/mod00.js' || lines[17] !== 'pkg05/mod49.js') {
+      throw new Error(`${engine} largeVfs step 2 (find pkg05) mismatch: got ${lines.length} entries (${lines[0]}..${lines[lines.length - 1]})`);
+    }
+  }
+  if (mod === 3) {
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    if (lines.length !== 3 || !lines[0].startsWith('pkg00/mod00.js:3:') || !lines[2].startsWith('pkg02/mod00.js:3:')) {
+      throw new Error(`${engine} largeVfs step 3 (grep TODO_PERF) mismatch: ${JSON.stringify(stdout)}`);
+    }
+  }
+  if (mod === 4 && stdout.trim() !== `${targetLineCount} pkg03/mod00.js`) {
+    throw new Error(`${engine} largeVfs step 4 (wc -l) mismatch: ${JSON.stringify(stdout)}`);
+  }
+  if (mod === 6 && (!stdout.includes('-export const MODULE_TAG = "MARKER_V1";') || !stdout.includes('+export const MODULE_TAG = "MARKER_V2";'))) {
+    throw new Error(`${engine} largeVfs step 6 (diff -u) mismatch: ${JSON.stringify(stdout)}`);
+  }
+  if (mod === 7) {
+    const lines = stdout.trim().split('\n').filter(Boolean);
+    if (lines.length !== 1 || !lines[0].includes('pkg03/mod00.js:2:')) {
+      throw new Error(`${engine} largeVfs step 7 (grep MARKER_V2) mismatch: ${JSON.stringify(stdout)}`);
+    }
+  }
+  if (mod === 8 && stdout !== '42\n') {
+    throw new Error(`${engine} largeVfs step 8 (echo math) mismatch: ${JSON.stringify(stdout)}`);
+  }
+}
+
+function summarizeLargeVfsRun(seedMs, totalMs, commands, sampleMsByCmd, extra = {}) {
+  const readOnlySamples = [];
+  const echoOnlySamples = [];
+  const editSamples = [];
+  for (let i = 0; i < commands.length; i++) {
+    const dt = sampleMsByCmd[i];
+    if (commands[i].kind === 'edit') {
+      editSamples.push(dt);
+    } else {
+      readOnlySamples.push(dt);
+      if (commands[i].subtype === 'echo') echoOnlySamples.push(dt);
+    }
+  }
+  const readOnly = statsUs(readOnlySamples);
+  const echoOnly = statsUs(echoOnlySamples);
+  const singleFileEdit = statsUs(editSamples);
+  return {
+    commands: commands.length,
+    seedMs: Number(seedMs.toFixed(2)),
+    totalMs: Number(totalMs.toFixed(2)),
+    opsPerSec: Number((commands.length / (totalMs / 1000)).toFixed(1)),
+    readOnlyMedianUs: readOnly.medianUs,
+    readOnlyP95Us: readOnly.p95Us,
+    echoOnlyMedianUs: echoOnly.medianUs,
+    singleFileEditMedianUs: singleFileEdit.medianUs,
+    singleFileEditP95Us: singleFileEdit.p95Us,
+    ...extra,
+  };
+}
+
+async function measureLargeVfs(loaded, nativeNapi, hasNdjson) {
+  const spec = buildLargeVfsWorkspace();
+  const commands = buildLargeVfsCommands(5); // 50 commands total
+  const absWorkspace = workspaceToAbsoluteMap(spec.workspace, '/work');
+  const fileArray = filesMapToArray(new Map(Object.entries(spec.workspace)));
+
+  // 1. bloodkit Native In-Process N-API
+  let bloodkitNativeNapi = null;
+  if (nativeNapi) {
+    const tSeed0 = performance.now();
+    const sess = nativeNapi.createSession({ cwd: '/work', files: fileArray, env: [] });
+    const seedMs = performance.now() - tSeed0;
+    const perCmd = [];
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      const out = sess.execSync(commands[i].cmd);
+      perCmd.push(performance.now() - c0);
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit N-API largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bloodkit-native-napi', i, out.stdout, spec.targetLineCount);
+    }
+    const totalMs = performance.now() - t0;
+    sess.closeSync();
+    bloodkitNativeNapi = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd);
+  }
+
+  // 2. bloodkit Native --session-ndjson
+  let bloodkitNativeSessionNdjson = null;
+  if (hasNdjson) {
+    const client = await createNdjsonSessionClient();
+    const tSeed0 = performance.now();
+    await client.send({ op: 'init', cwd: '/work', files: fileArray, env: [] });
+    const seedMs = performance.now() - tSeed0;
+    const perCmd = [];
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      const out = await client.send({ op: 'exec', script: commands[i].cmd, stdin: '' });
+      perCmd.push(performance.now() - c0);
+      if (out.exit_code !== 0) {
+        throw new Error(`bloodkit NDJSON largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bloodkit-native-ndjson', i, out.stdout, spec.targetLineCount);
+    }
+    const totalMs = performance.now() - t0;
+    await client.close();
+    bloodkitNativeSessionNdjson = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd);
+  }
+
+  // 3. bloodkit Wasm Persistent Session
+  const bkWasmRuntime = await BloodkitWasm.load(wasmPath);
+  const tWasmSeed0 = performance.now();
+  const bkWasmSess = bkWasmRuntime.createSession({ cwd: '/work', files: fileArray, env: [] });
+  const wasmSeedMs = performance.now() - tWasmSeed0;
+  const wasmPerCmd = [];
+  const tWasm0 = performance.now();
+  for (let i = 0; i < commands.length; i++) {
+    const c0 = performance.now();
+    const out = bkWasmSess.execSync(commands[i].cmd);
+    wasmPerCmd.push(performance.now() - c0);
+    if (out.exit_code !== 0) {
+      throw new Error(`bloodkit Wasm session largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+    }
+    assertLargeVfsOutput('bloodkit-wasm-session', i, out.stdout, spec.targetLineCount);
+  }
+  const wasmTotalMs = performance.now() - tWasm0;
+  const wasmLinearAfterBytes = bkWasmRuntime.e.memory.buffer.byteLength;
+  bkWasmSess.closeSync();
+  const bloodkitWasmSession = summarizeLargeVfsRun(wasmSeedMs, wasmTotalMs, commands, wasmPerCmd, {
+    wasmLinearMemoryAfterBytes: wasmLinearAfterBytes,
+  });
+
+  // 4. @everruns/bashkit (Native Rust NAPI-RS)
+  let bashkitNapi = null;
+  if (loaded.bashkitNapi) {
+    const tSeed0 = performance.now();
+    const bk = new loaded.bashkitNapi.Bash({ cwd: '/work', files: absWorkspace });
+    const seedMs = performance.now() - tSeed0;
+    const perCmd = [];
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      const out = bk.executeSync(commands[i].cmd);
+      perCmd.push(performance.now() - c0);
+      if (out.exitCode !== 0) {
+        throw new Error(`@everruns/bashkit largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bashkit-napi', i, out.stdout, spec.targetLineCount);
+    }
+    const totalMs = performance.now() - t0;
+    bashkitNapi = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd, {
+      version: loaded.bashkitNapi.version,
+    });
+  }
+
+  // 5. @everruns/bashkit-wasm (Rust Wasm)
+  let bashkitWasm = null;
+  if (loaded.bashkitWasm) {
+    const tSeed0 = performance.now();
+    const bkw = new loaded.bashkitWasm.Bash({ cwd: '/work', files: absWorkspace });
+    const seedMs = performance.now() - tSeed0;
+    let asyncFallbacks = 0;
+    const perCmd = [];
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      let out;
+      try {
+        out = bkw.executeSync(commands[i].cmd);
+      } catch {
+        asyncFallbacks++;
+        out = await bkw.execute(commands[i].cmd);
+      }
+      perCmd.push(performance.now() - c0);
+      if (out.exitCode !== 0) {
+        throw new Error(`@everruns/bashkit-wasm largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('bashkit-wasm', i, out.stdout, spec.targetLineCount);
+    }
+    const totalMs = performance.now() - t0;
+    bashkitWasm = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd, {
+      version: loaded.bashkitWasm.version,
+      asyncFallbacks,
+    });
+  }
+
+  // 6. just-bash (TypeScript / Node)
+  let justBash = null;
+  if (loaded.justBash) {
+    const tSeed0 = performance.now();
+    const jb = new loaded.justBash.Bash({ cwd: '/work', files: absWorkspace });
+    const seedMs = performance.now() - tSeed0;
+    const perCmd = [];
+    const t0 = performance.now();
+    for (let i = 0; i < commands.length; i++) {
+      const c0 = performance.now();
+      const out = await jb.exec(commands[i].cmd);
+      perCmd.push(performance.now() - c0);
+      if (out.exitCode !== 0) {
+        throw new Error(`just-bash largeVfs failed on '${commands[i].cmd}': ${out.stderr}`);
+      }
+      assertLargeVfsOutput('just-bash', i, out.stdout, spec.targetLineCount);
+    }
+    const totalMs = performance.now() - t0;
+    justBash = summarizeLargeVfsRun(seedMs, totalMs, commands, perCmd, {
+      version: loaded.justBash.version,
+    });
+  }
+
+  return {
+    fileCount: spec.fileCount,
+    dirCount: spec.dirCount,
+    totalBytes: spec.totalBytes,
+    totalHuman: spec.totalHuman,
+    commandsCount: commands.length,
+    bloodkitNativeNapi,
+    bloodkitNativeSessionNdjson,
+    bloodkitWasmSession,
+    bashkitNapi,
+    bashkitWasm,
+    justBash,
+  };
+}
+
 function measurePeakRssForCommand(cmd, args, input = undefined) {
   const isDarwin = os.platform() === 'darwin';
   const timeFlag = isDarwin ? '-l' : '-v';
@@ -1297,7 +1989,7 @@ function measurePeakRssForCommand(cmd, args, input = undefined) {
   return { bytes, mib: Number((bytes / (1024 * 1024)).toFixed(2)) };
 }
 
-function measureMemory(wasmBytes, sys, loaded, agentLoop) {
+function measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop) {
   const workspace = buildAgentWorkspace();
   const sampleReq = JSON.stringify({
     script: "grep -rn 'TODO' src/ | sort",
@@ -1311,6 +2003,58 @@ function measureMemory(wasmBytes, sys, loaded, agentLoop) {
   const nativeCliRss = measurePeakRssForCommand(nativeBin, ['-c', 'seq 1 500 | awk "{s+=\\$1} END {print s}"']);
   const bashCliRss = measurePeakRssForCommand(sys.bashPath, ['-c', 'seq 1 500 | awk "{s+=\\$1} END {print s}"']);
   const nodeBaselineRss = measurePeakRssForCommand(process.execPath, ['-e', '']);
+
+  // Fresh Node isolate Peak RSS for bloodkit Native N-API
+  let bloodkitNativeNapiNodeRss = null;
+  if (nativeNapi) {
+    bloodkitNativeNapiNodeRss = measurePeakRssForCommand(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `
+          import { createRequire } from 'node:module';
+          import { pathToFileURL } from 'node:url';
+          const req = JSON.parse(process.argv[1]);
+          const wrapperPath = process.argv[2];
+          const addonPath = process.argv[3];
+          let done = false;
+          if (wrapperPath) {
+            const mod = await import(pathToFileURL(wrapperPath).href);
+            const factory = mod.createNapiSession || mod.createNativeSession || mod.createSession || mod.default?.createNapiSession || mod.default?.createNativeSession || mod.default?.createSession;
+            const Cls = mod.NativeNapiSession || mod.NativeBloodkitSession || mod.BloodkitNativeSession || mod.NativeSession || (typeof mod.default === 'function' ? mod.default : null);
+            if (factory || Cls) {
+              const s = factory ? factory({ cwd: req.cwd, files: req.files, env: [] }) : (Cls.create ? Cls.create({ cwd: req.cwd, files: req.files, env: [] }) : new Cls({ cwd: req.cwd, files: req.files, env: [] }));
+              const out = typeof s.execSync === 'function' ? s.execSync(req.script) : s.exec(req.script);
+              if (typeof s.closeSync === 'function') s.closeSync();
+              else if (typeof s.close === 'function') s.close();
+              else if (typeof s.destroy === 'function') s.destroy();
+              if ((out.exit_code ?? out.exitCode) !== 0) process.exit(2);
+              done = true;
+            }
+          }
+          if (!done && addonPath) {
+            const r = createRequire(import.meta.url);
+            const addon = r(addonPath);
+            const h = addon.createSession(JSON.stringify({ cwd: req.cwd, files: req.files, env: [] }));
+            const out = addon.execRaw(h, req.script, '');
+            if (typeof addon.destroySession === 'function') addon.destroySession(h);
+            if (out instanceof Uint8Array || Buffer.isBuffer(out)) {
+              const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+              if (dv.getInt32(0, true) !== 0) process.exit(2);
+            } else if ((out.exit_code ?? out.exitCode) !== 0) {
+              process.exit(2);
+            }
+            done = true;
+          }
+          if (!done) process.exit(2);
+        `,
+        sampleReq,
+        nativeNapi.wrapperPath || '',
+        nativeNapi.addonPath || '',
+      ]
+    );
+  }
 
   // Fresh Node isolate Peak RSS for each in-Node runtime running the same grep workload
   const bloodkitWasmNodeRss = measurePeakRssForCommand(
@@ -1416,6 +2160,7 @@ function measureMemory(wasmBytes, sys, loaded, agentLoop) {
     systemBashCliPeakRss: bashCliRss,
     bashkitCliPeakRss: bashkitCliRss,
     nodeBaselinePeakRss: nodeBaselineRss,
+    bloodkitNativeNapiNodePeakRss: bloodkitNativeNapiNodeRss,
     bloodkitWasmNodePeakRss: bloodkitWasmNodeRss,
     justBashNodePeakRss: justBashNodeRss,
     bashkitNapiNodePeakRss: bashkitNapiNodeRss,
@@ -1438,12 +2183,19 @@ function measureMemory(wasmBytes, sys, loaded, agentLoop) {
 }
 
 function renderMarkdown(results) {
-  const { system, footprint, coldStart, warmLatency, agentLoop, memory } = results;
+  const { system, config, footprint, coldStart, warmLatency, agentLoop, largeVfs, memory } = results;
+  const wasmSessionLabel = config.wasmBinaryAbiDetected
+    ? '**bloodkit Wasm** (Session Binary ABI, 0 imports)'
+    : '**bloodkit Wasm** (`WasmBloodkitSession` JSON, 0 imports)';
+
   const lines = [];
   lines.push('### bloodkit Head-to-Head Benchmark Results');
   lines.push('');
   const verTags = [
     `bloodkit v${system.bloodkitVersion}`,
+    `profile: ${config.buildProfile}`,
+    config.wasmBinaryAbiDetected ? 'Wasm Binary ABI: active' : 'Wasm Binary ABI: fallback JSON',
+    config.nativeNapiDetected ? 'Native N-API: active' : null,
     system.competitors.justBash ? `just-bash@${system.competitors.justBash.version}` : null,
     system.competitors.bashkitNapi ? `@everruns/bashkit@${system.competitors.bashkitNapi.version}` : null,
     system.competitors.bashkitWasm ? `@everruns/bashkit-wasm@${system.competitors.bashkitWasm.version}` : null,
@@ -1461,7 +2213,13 @@ function renderMarkdown(results) {
   lines.push('| Artifact / Runtime | Raw | Gzip (-9) | Brotli | Wasm Host Imports |');
   lines.push('|---|---:|---:|---:|---:|');
   for (const [name, info] of Object.entries(footprint.artifacts)) {
-    const imp = name.endsWith('.wasm') ? `**${footprint.wasmImports}** (${footprint.wasmExports} exports)` : '—';
+    let imp = '—';
+    if (name.endsWith('.wasm')) {
+      const abiTag = footprint.wasmBinaryAbi ? ', Binary ABI' : '';
+      imp = `**${footprint.wasmImports}** (${footprint.wasmExports} exports${abiTag})`;
+    } else if (name.endsWith('.node')) {
+      imp = 'Native N-API addon';
+    }
     lines.push(`| **bloodkit** \`${name}\` | ${info.rawHuman} | ${info.gzipHuman} | ${info.brotliHuman} | ${imp} |`);
   }
   if (footprint.competitors.justBash?.browserBundle) {
@@ -1493,13 +2251,18 @@ function renderMarkdown(results) {
   lines.push('');
   lines.push('| Engine | Fresh Sandbox / Spawn Median | Cold Load + 1st Run (Fresh Isolate) | Warm Median (100 runs) | Warm p95 |');
   lines.push('|---|---:|---:|---:|---:|');
+  if (coldStart.bloodkitNativeNapiFreshSession && warmLatency.bloodkitNativeNapi) {
+    lines.push(
+      `| **bloodkit Native** (In-Process N-API) | **${fmtMs(coldStart.bloodkitNativeNapiFreshSession.medianMs)}** | **${fmtMs(coldStart.bloodkitNativeNapiColdImportAndRun.medianMs)}** | **${fmtMs(warmLatency.bloodkitNativeNapi.medianMs)}** | **${fmtMs(warmLatency.bloodkitNativeNapi.p95Ms)}** |`
+    );
+  }
   if (warmLatency.bloodkitNativeSessionNdjson) {
     lines.push(
       `| **bloodkit Native** (\`--session-ndjson\`) | ${fmtMs(coldStart.bloodkitNativeJsonStdio.medianMs)} | ${fmtMs(coldStart.bloodkitNativeJsonStdio.medianMs)} | **${fmtMs(warmLatency.bloodkitNativeSessionNdjson.medianMs)}** | **${fmtMs(warmLatency.bloodkitNativeSessionNdjson.p95Ms)}** |`
     );
   }
   lines.push(
-    `| **bloodkit Wasm** (\`WasmBloodkitSession\`, 0 imports) | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.p95Ms)}** |`
+    `| ${wasmSessionLabel} | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.medianMs)}** | **${fmtMs(warmLatency.bloodkitWasmSession.p95Ms)}** |`
   );
   lines.push(
     `| **bloodkit Wasm** (stateless \`run_json\`) | **${fmtMs(coldStart.bloodkitWasmInstantiateAndRun.medianMs)}** | **${fmtMs(coldStart.bloodkitWasmColdCompileAndRun.medianMs)}** | ${fmtMs(warmLatency.bloodkitWasmInProcess.medianMs)} | ${fmtMs(warmLatency.bloodkitWasmInProcess.p95Ms)} |`
@@ -1538,13 +2301,18 @@ function renderMarkdown(results) {
   lines.push('|---|---:|---:|---:|');
   const bashMs = agentLoop.systemBash.totalMs;
   const ratio = (ms) => `${(bashMs / ms).toFixed(2)}×`;
+  if (agentLoop.bloodkitNativeNapi) {
+    lines.push(
+      `| **bloodkit Native** (In-Process N-API) | **${fmtMs(agentLoop.bloodkitNativeNapi.totalMs)}** | **${agentLoop.bloodkitNativeNapi.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeNapi.totalMs)}** |`
+    );
+  }
   if (agentLoop.bloodkitNativeSessionNdjson) {
     lines.push(
       `| **bloodkit Native** (\`--session-ndjson\`) | **${fmtMs(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** | **${agentLoop.bloodkitNativeSessionNdjson.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitNativeSessionNdjson.totalMs)}** |`
     );
   }
   lines.push(
-    `| **bloodkit Wasm** (\`WasmBloodkitSession\`, 0 imports) | **${fmtMs(agentLoop.bloodkitWasmSession.totalMs)}** | **${agentLoop.bloodkitWasmSession.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitWasmSession.totalMs)}** |`
+    `| ${wasmSessionLabel} | **${fmtMs(agentLoop.bloodkitWasmSession.totalMs)}** | **${agentLoop.bloodkitWasmSession.opsPerSec} ops/s** | **${ratio(agentLoop.bloodkitWasmSession.totalMs)}** |`
   );
   lines.push(
     `| **bloodkit Wasm** (stateless \`run_json\`) | ${fmtMs(agentLoop.bloodkitWasmStateless.totalMs)} | ${agentLoop.bloodkitWasmStateless.opsPerSec} ops/s | ${ratio(agentLoop.bloodkitWasmStateless.totalMs)} |`
@@ -1572,7 +2340,26 @@ function renderMarkdown(results) {
   );
   lines.push('');
 
-  lines.push('#### 4. Peak Memory Footprint');
+  lines.push(`#### 4. Large-VFS Scaling (${largeVfs.fileCount} files, ${largeVfs.totalHuman} virtual repo, ${largeVfs.commandsCount} cmds)`);
+  lines.push('');
+  lines.push('| Engine | Read-Only `echo` Median | Read-Only Mix Median | Single-File `sed -i` Median | Total (50 cmds) | Throughput |');
+  lines.push('|---|---:|---:|---:|---:|---:|');
+  const pushLargeVfsRow = (label, r, bold = false) => {
+    if (!r) return;
+    const b = (s) => (bold ? `**${s}**` : s);
+    lines.push(
+      `| ${label} | ${b(fmtUs(r.echoOnlyMedianUs))} | ${b(fmtUs(r.readOnlyMedianUs))} | ${b(fmtUs(r.singleFileEditMedianUs))} | ${b(fmtMs(r.totalMs))} | ${b(`${r.opsPerSec} ops/s`)} |`
+    );
+  };
+  pushLargeVfsRow('**bloodkit Native** (In-Process N-API)', largeVfs.bloodkitNativeNapi, true);
+  pushLargeVfsRow('**bloodkit Native** (`--session-ndjson`)', largeVfs.bloodkitNativeSessionNdjson, true);
+  pushLargeVfsRow(wasmSessionLabel, largeVfs.bloodkitWasmSession, true);
+  pushLargeVfsRow('`@everruns/bashkit` (Native Rust NAPI-RS)', largeVfs.bashkitNapi, false);
+  pushLargeVfsRow('`@everruns/bashkit-wasm` (Rust Wasm)', largeVfs.bashkitWasm, false);
+  pushLargeVfsRow('`just-bash` (TypeScript / Node)', largeVfs.justBash, false);
+  lines.push('');
+
+  lines.push('#### 5. Peak Memory Footprint');
   lines.push('');
   lines.push('| Target | Metric | Value |');
   lines.push('|---|---|---:|');
@@ -1594,6 +2381,9 @@ function renderMarkdown(results) {
   if (memory.nodeBaselinePeakRss) {
     lines.push(`| Node.js ${system.nodeVersion} empty process (baseline) | Peak RSS | ${memory.nodeBaselinePeakRss.mib} MiB |`);
   }
+  if (memory.bloodkitNativeNapiNodePeakRss) {
+    lines.push(`| **bloodkit Native (N-API)** inside Node.js (fresh isolate) | Peak RSS | **${memory.bloodkitNativeNapiNodePeakRss.mib} MiB** |`);
+  }
   if (memory.bloodkitWasmNodePeakRss) {
     lines.push(`| **bloodkit Wasm** inside Node.js (fresh isolate) | Peak RSS | ${memory.bloodkitWasmNodePeakRss.mib} MiB |`);
   }
@@ -1613,16 +2403,18 @@ function renderMarkdown(results) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
-    console.log('Usage: node bench/run.mjs [--cold-runs 20] [--warm-runs 100] [--out bench/results.json]');
+    console.log(
+      'Usage: node bench/run.mjs [--cold-runs 20] [--warm-runs 100] [--profile auto] [--out bench/results.json] [--no-write]'
+    );
     return;
   }
 
   if (!existsSync(nativeBin) || !existsSync(wasmPath)) {
-    console.error('Missing dist/bloodkit or dist/bloodkit.wasm. Run `./scripts/build.sh --release` first.');
+    console.error('Missing dist/bloodkit or dist/bloodkit.wasm. Run `./scripts/build.sh --speed --emit-c` first.');
     process.exit(1);
   }
 
-  const sys = detectSystemInfo();
+  const sys = detectSystemInfo(opts.profile);
   const missing = [];
   if (!sys.competitors.justBash) missing.push('just-bash');
   if (!sys.competitors.bashkitNapi) missing.push('@everruns/bashkit');
@@ -1637,35 +2429,48 @@ async function main() {
 
   const wasmBytes = readFileSync(wasmPath);
   const hasNdjson = supportsSessionNdjson();
+  const nativeNapi = await loadBloodkitNativeNapi();
   const loaded = await loadCompetitors(sys);
 
   const footprint = measureBinaryFootprint(sys);
-  const coldStart = await measureColdStart(wasmBytes, sys, loaded, opts.coldRuns);
-  const warmLatency = await measureWarmLatency(wasmBytes, sys, loaded, opts.warmRuns, hasNdjson);
-  const agentLoop = await measureAgentLoop(wasmBytes, sys, loaded, hasNdjson);
-  const memory = measureMemory(wasmBytes, sys, loaded, agentLoop);
+  const coldStart = await measureColdStart(wasmBytes, sys, loaded, nativeNapi, opts.coldRuns);
+  const warmLatency = await measureWarmLatency(wasmBytes, sys, loaded, nativeNapi, opts.warmRuns, hasNdjson);
+  const agentLoop = await measureAgentLoop(wasmBytes, sys, loaded, nativeNapi, hasNdjson);
+  const largeVfs = await measureLargeVfs(loaded, nativeNapi, hasNdjson);
+  const memory = measureMemory(wasmBytes, sys, loaded, nativeNapi, agentLoop);
 
   const results = {
-    schemaVersion: 2,
+    schemaVersion: 3,
     system: sys,
     config: {
       coldRuns: opts.coldRuns,
       warmRuns: opts.warmRuns,
+      buildProfile: opts.profile,
       ndjsonSessionDetected: hasNdjson,
+      nativeNapiDetected: Boolean(nativeNapi),
+      nativeNapiSource: nativeNapi ? nativeNapi.source : null,
+      wasmBinaryAbiDetected: footprint.wasmBinaryAbi,
     },
     footprint,
     coldStart,
     warmLatency,
     agentLoop,
+    largeVfs,
     memory,
   };
 
-  mkdirSync(dirname(opts.outPath), { recursive: true });
-  writeFileSync(opts.outPath, JSON.stringify(results, null, 2) + '\n');
+  if (!opts.noWrite) {
+    mkdirSync(dirname(opts.outPath), { recursive: true });
+    writeFileSync(opts.outPath, JSON.stringify(results, null, 2) + '\n');
+  }
 
   const md = renderMarkdown(results);
   console.log(md);
-  console.log(`Wrote JSON benchmark results -> ${opts.outPath}`);
+  if (opts.noWrite) {
+    console.log('Dry-run (--no-write): skipped writing JSON results.');
+  } else {
+    console.log(`Wrote JSON benchmark results -> ${opts.outPath}`);
+  }
 }
 
 main().catch((err) => {
