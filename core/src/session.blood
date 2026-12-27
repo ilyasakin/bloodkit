@@ -161,11 +161,9 @@ pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
         }
     }
 
-    // HOOK: vfs-journal-begin
-    let before_files = s.state.vfs.files.clone()
+    s.state.vfs.begin_journal()
     let res = s.state.eval_program(prog, req.stdin)
-    // HOOK: vfs-journal-finish
-    let changes = diff_file_maps(s.state.vfs.root, before_files, s.state.vfs.files)
+    let changes = s.state.vfs.finish_journal_changes()
     RunResponse {
         exit_code: res.exit_code
         stdout: res.stdout
