@@ -127,17 +127,19 @@ pub fn Session.cwd(s: Session) -> str {
     s.state.cwd.clone()
 }
 
-pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
+priv fn Session.exec_borrowed(mut s: Session, script: str, stdin: str) -> RunResponse {
     s.state.steps = 0
     s.state.loop_iters = 0
     s.state.stdout_truncated = false
     s.state.stderr_truncated = false
-    s.state.local_frames.clear()
+    if !s.state.local_frames.is_empty() {
+        s.state.local_frames.clear()
+    }
     s.state.call_depth = 0
     s.state.loop_depth = 0
 
     s.state.vfs.begin_journal()
-    let res = s.state.eval_script_cached(req.script, req.stdin)
+    let res = s.state.eval_script_cached(script, stdin)
     let changes = s.state.vfs.finish_journal_changes()
     RunResponse {
         exit_code: res.exit_code
@@ -147,6 +149,10 @@ pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
         stdout_truncated: s.state.stdout_truncated
         stderr_truncated: s.state.stderr_truncated
     }
+}
+
+pub fn Session.exec(mut s: Session, req: ExecRequest) -> RunResponse {
+    s.exec_borrowed(req.script, req.stdin)
 }
 
 pub fn Session.reset(mut s: Session) -> () {
@@ -246,9 +252,7 @@ pub fn Session.clear_pending_raw_output(mut s: Session) -> () {
 //   [stdout bytes][stderr bytes][cwd bytes]
 //   followed by changes_count entries, each:
 //     [path_len: u32 LE][deleted: u8][encoding: u8 (0=utf8, 1=base64, 2=hex)][content_len: u32 LE][path bytes][content bytes]
-pub fn encode_raw_exec_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
-    let total = 24 + err_msg.len() + cwd.len()
-    let out = std.bytes.Bytes.with_capacity(total)
+priv fn append_raw_exec_error(mut out: std.bytes.Bytes, exit_code: i32, err_msg: str, cwd: str) -> () {
     out.push_u32_le(std.i32.cast_unsigned(exit_code))
     out.push_u32_le(4u32)
     out.push_u32_le(0u32)
@@ -257,18 +261,37 @@ pub fn encode_raw_exec_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> 
     out.push_u32_le(0u32)
     out.push_str(err_msg)
     out.push_str(cwd)
+}
+
+pub fn encode_raw_exec_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
+    let total = 24 + err_msg.len() + cwd.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    append_raw_exec_error(mut out, exit_code, err_msg, cwd)
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn encode_raw_exec_response(resp: RunResponse, cwd: str) -> Vec<u8> {
+pub fn encode_raw_batch_error(exit_code: i32, err_msg: str, cwd: str) -> Vec<u8> {
+    let total = 4 + 24 + err_msg.len() + cwd.len()
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(1u32)
+    append_raw_exec_error(mut out, exit_code, err_msg, cwd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn raw_exec_response_size(resp: RunResponse, cwd: str) -> u64 {
     let total: u64 = 24 + resp.stdout.len() + resp.stderr.len() + cwd.len()
-    for ch in resp.changes {
-        total += 10 + ch.path.len()
-        if !ch.deleted {
-            total += ch.content.len()
+    if !resp.changes.is_empty() {
+        for ch in resp.changes {
+            total += 10 + ch.path.len()
+            if !ch.deleted {
+                total += ch.content.len()
+            }
         }
     }
-    let out = std.bytes.Bytes.with_capacity(total)
+    total
+}
+
+priv fn append_raw_exec_response(mut out: std.bytes.Bytes, resp: RunResponse, cwd: str) -> () {
     let flags: u32 = (if resp.stdout_truncated { 1u32 } else { 0u32 })
         | (if resp.stderr_truncated { 2u32 } else { 0u32 })
     out.push_u32_le(std.i32.cast_unsigned(resp.exit_code))
@@ -277,34 +300,46 @@ priv fn encode_raw_exec_response(resp: RunResponse, cwd: str) -> Vec<u8> {
     out.push_u32_le(resp.stderr.len().to_u32())
     out.push_u32_le(cwd.len().to_u32())
     out.push_u32_le(resp.changes.len().to_u32())
-    out.push_str(resp.stdout)
-    out.push_str(resp.stderr)
-    out.push_str(cwd)
-    for ch in resp.changes {
-        out.push_u32_le(ch.path.len().to_u32())
-        if ch.deleted {
-            out.push_byte(1u8)
-            out.push_byte(0u8)
-            out.push_u32_le(0u32)
-            out.push_str(ch.path)
-        } else {
-            out.push_byte(0u8)
-            out.push_byte(0u8)
-            out.push_u32_le(ch.content.len().to_u32())
-            out.push_str(ch.path)
-            out.push_str(ch.content)
+    if !resp.stdout.is_empty() {
+        out.push_str(resp.stdout)
+    }
+    if !resp.stderr.is_empty() {
+        out.push_str(resp.stderr)
+    }
+    if !cwd.is_empty() {
+        out.push_str(cwd)
+    }
+    if !resp.changes.is_empty() {
+        for ch in resp.changes {
+            out.push_u32_le(ch.path.len().to_u32())
+            if ch.deleted {
+                out.push_byte(1u8)
+                out.push_byte(0u8)
+                out.push_u32_le(0u32)
+                out.push_str(ch.path)
+            } else {
+                out.push_byte(0u8)
+                out.push_byte(0u8)
+                out.push_u32_le(ch.content.len().to_u32())
+                out.push_str(ch.path)
+                if !ch.content.is_empty() {
+                    out.push_str(ch.content)
+                }
+            }
         }
     }
+}
+
+priv fn encode_raw_exec_response(resp: RunResponse, cwd: str) -> Vec<u8> {
+    let total = raw_exec_response_size(resp, cwd)
+    let out = std.bytes.Bytes.with_capacity(total)
+    append_raw_exec_response(mut out, resp, cwd)
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn Session.exec_raw_owned(mut s: Session, move script: str, move stdin: str) -> Vec<u8> {
-    let resp = s.exec(ExecRequest { script, stdin })
-    encode_raw_exec_response(resp, s.state.cwd)
-}
-
 pub fn Session.exec_raw_parts(mut s: Session, script: str, stdin: str) -> Vec<u8> {
-    s.exec_raw_owned(script.clone(), stdin.clone())
+    let resp = s.exec_borrowed(script, stdin)
+    encode_raw_exec_response(resp, s.state.cwd)
 }
 
 // Binary wire request format (all little-endian):
@@ -328,30 +363,187 @@ pub fn Session.exec_raw_binary(mut s: Session, input: [u8]) -> Vec<u8> {
         )
     }
     let script_end = 8 + script_len
-    let script = try {
-        std.text.from_utf8_slice(input[8..script_end])?
-    } catch {
-        std.Malformed { .. } => {
-            return encode_raw_exec_error(
-                2,
-                "bloodkit: invalid UTF-8 script in binary exec request\n",
-                s.state.cwd
-            )
+    let script = if script_len == 0 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(input[8..script_end])?
+        } catch {
+            std.Malformed { .. } => {
+                return encode_raw_exec_error(
+                    2,
+                    "bloodkit: invalid UTF-8 script in binary exec request\n",
+                    s.state.cwd
+                )
+            }
         }
     }
     let stdin_end = script_end + stdin_len
-    let stdin = try {
-        std.text.from_utf8_slice(input[script_end..stdin_end])?
-    } catch {
-        std.Malformed { .. } => {
-            return encode_raw_exec_error(
+    let stdin = if stdin_len == 0 {
+        ""
+    } else {
+        try {
+            std.text.from_utf8_slice(input[script_end..stdin_end])?
+        } catch {
+            std.Malformed { .. } => {
+                return encode_raw_exec_error(
+                    2,
+                    "bloodkit: invalid UTF-8 stdin in binary exec request\n",
+                    s.state.cwd
+                )
+            }
+        }
+    }
+    let resp = s.exec_borrowed(script, stdin)
+    encode_raw_exec_response(resp, s.state.cwd)
+}
+
+// Binary batch wire request format (all little-endian):
+//   [count: u32 LE]
+//   followed by count entries of:
+//     [script_len: u32 LE][stdin_len: u32 LE][script UTF-8 bytes][stdin UTF-8 bytes]
+//
+// Binary batch wire response format (all little-endian):
+//   [count: u32 LE]
+//   followed by count standard 24-byte-header raw exec response frames.
+//   Malformed batch requests return [1u32 LE] followed by 1 error frame (exit_code=2, flags=4).
+pub fn Session.exec_batch_raw_binary(mut s: Session, input: [u8]) -> Vec<u8> {
+    if input.len() < 4 {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (truncated header)\n",
+            s.state.cwd
+        )
+    }
+    let count_u32 = std.bytes.load_u32_le(input, 0)
+    let count = count_u32.to_u64()
+    if count == 0 {
+        if input.len() != 4 {
+            return encode_raw_batch_error(
                 2,
-                "bloodkit: invalid UTF-8 stdin in binary exec request\n",
+                "bloodkit: malformed binary batch request (trailing bytes)\n",
                 s.state.cwd
             )
         }
+        return [0u8, 0u8, 0u8, 0u8]
     }
-    s.exec_raw_owned(move script, move stdin)
+    let body_len = input.len() - 4
+    if count > body_len / 8 {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (length mismatch)\n",
+            s.state.cwd
+        )
+    }
+
+    // Pass 1: validate all entry lengths and UTF-8 in-place before mutating session state.
+    let check_pos: u64 = 4
+    for _ in 0..count {
+        if check_pos > input.len() || input.len() - check_pos < 8 {
+            return encode_raw_batch_error(
+                2,
+                "bloodkit: malformed binary batch request (truncated entry header)\n",
+                s.state.cwd
+            )
+        }
+        let slen = std.bytes.load_u32_le(input, check_pos).to_u64()
+        let ilen = std.bytes.load_u32_le(input, check_pos + 4).to_u64()
+        check_pos += 8
+        let rem = input.len() - check_pos
+        if slen > rem || ilen > rem - slen {
+            return encode_raw_batch_error(
+                2,
+                "bloodkit: malformed binary batch request (entry length mismatch)\n",
+                s.state.cwd
+            )
+        }
+        if slen > 0 {
+            try {
+                std.bytes.validate_utf8(input[check_pos..(check_pos + slen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 script in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        check_pos += slen
+        if ilen > 0 {
+            try {
+                std.bytes.validate_utf8(input[check_pos..(check_pos + ilen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 stdin in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        check_pos += ilen
+    }
+    if check_pos != input.len() {
+        return encode_raw_batch_error(
+            2,
+            "bloodkit: malformed binary batch request (trailing bytes)\n",
+            s.state.cwd
+        )
+    }
+
+    // Pass 2: execute all commands sequentially into one pre-sized Bytes buffer,
+    // reusing scratch script/stdin string blocks to avoid per-command heap churn.
+    let est_cap: u64 = 4 + count * 96
+    let out = std.bytes.Bytes.with_capacity(est_cap)
+    out.push_u32_le(count_u32)
+
+    let script_buf = std.text.with_capacity(256)
+    let stdin_buf = std.text.with_capacity(64)
+    let pos: u64 = 4
+    for _ in 0..count {
+        let slen = std.bytes.load_u32_le(input, pos).to_u64()
+        let ilen = std.bytes.load_u32_le(input, pos + 4).to_u64()
+        pos += 8
+        std.text.clear(mut script_buf)
+        if slen > 0 {
+            try {
+                std.text.push_utf8(mut script_buf, input[pos..(pos + slen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 script in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        pos += slen
+        if !stdin_buf.is_empty() {
+            std.text.clear(mut stdin_buf)
+        }
+        if ilen > 0 {
+            try {
+                std.text.push_utf8(mut stdin_buf, input[pos..(pos + ilen)])?
+            } catch {
+                std.Malformed { .. } => {
+                    return encode_raw_batch_error(
+                        2,
+                        "bloodkit: invalid UTF-8 stdin in binary batch request\n",
+                        s.state.cwd
+                    )
+                }
+            }
+        }
+        pos += ilen
+        let resp = s.exec_borrowed(script_buf, stdin_buf)
+        append_raw_exec_response(mut out, resp, s.state.cwd)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn session_rpc_handle(mut sess: Session, raw_line: str) -> SessionRpcReply {
@@ -767,4 +959,182 @@ test "session binary wire abi roundtrip stdout stderr truncation changes and err
     let taken = s.take_pending_raw_output()
     assert taken.len() >= 24
     assert s.pending_raw_output_len() == 0
+}
+
+priv fn make_raw_batch_req(entries: Vec<(str, str)>) -> Vec<u8> {
+    let total: u64 = 4
+    for e in entries {
+        total += 8 + e.0.len() + e.1.len()
+    }
+    let b = std.bytes.Bytes.with_capacity(total)
+    b.push_u32_le(entries.len().to_u32())
+    for e in entries {
+        b.push_u32_le(e.0.len().to_u32())
+        b.push_u32_le(e.1.len().to_u32())
+        b.push_str(e.0)
+        b.push_str(e.1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "session binary batch wire abi multi-command persistence changes empty and errors" {
+    let s = Session.new(SessionConfig {
+        cwd: "/work"
+        files: [FileEntry { path: "seed.txt", content: "initial\n" }]
+        limits: SandboxLimits { max_output_bytes: 64 }
+    })
+
+    // 1. Empty batch (count = 0) returns 4-byte [0u32 LE]
+    let empty_req = make_raw_batch_req([])
+    let empty_raw = s.exec_batch_raw_binary(empty_req.view_of())
+    assert empty_raw.len() == 4
+    assert std.bytes.load_u32_le(empty_raw.view_of(), 0) == 0u32
+
+    // 2. Multi-command batch with persistent cwd/env/files, stdin, per-command ChangeSets, stderr, and truncation
+    let batch_req = make_raw_batch_req([
+        ("mkdir -p batch && cd batch && export BVAR=42 && echo first > a.txt", ""),
+        ("pwd && echo \"$$BVAR\" && cat && echo second > b.txt && rm ../seed.txt", "batch-in\n"),
+        ("echo err_line >&2 && false", ""),
+        ("seq 1 50", ""),
+    ])
+    let raw = s.exec_batch_raw_binary(batch_req.view_of())
+    let v = raw.view_of()
+    assert v.len() >= 4
+    assert std.bytes.load_u32_le(v, 0) == 4u32
+
+    let p: u64 = 4
+
+    // Frame 0: mkdir, cd, export, create a.txt
+    assert std.bytes.load_i32_le(v, p) == 0
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f0_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f0_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f0_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f0_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24
+    assert f0_out_len == 0
+    assert f0_err_len == 0
+    let f0_cwd = std.text.from_utf8_slice(v[p..(p + f0_cwd_len)])?
+    p += f0_cwd_len
+    assert f0_cwd == "/work/batch"
+    assert f0_chg_cnt == 1
+    let f0_c0_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f0_c0_del = v[p + 4]
+    let f0_c0_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f0_c0_path = std.text.from_utf8_slice(v[p..(p + f0_c0_plen)])?
+    p += f0_c0_plen
+    let f0_c0_body = std.text.from_utf8_slice(v[p..(p + f0_c0_clen)])?
+    p += f0_c0_clen
+    assert f0_c0_del == 0u8
+    assert f0_c0_path == "batch/a.txt"
+    assert f0_c0_body == "first\n"
+
+    // Frame 1: persisted cwd + BVAR + stdin + per-command changes (b.txt created, seed.txt deleted)
+    assert std.bytes.load_i32_le(v, p) == 0
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f1_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f1_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f1_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f1_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24
+    let f1_out = std.text.from_utf8_slice(v[p..(p + f1_out_len)])?
+    p += f1_out_len
+    assert f1_out == "/work/batch\n42\nbatch-in\n"
+    assert f1_err_len == 0
+    let f1_cwd = std.text.from_utf8_slice(v[p..(p + f1_cwd_len)])?
+    p += f1_cwd_len
+    assert f1_cwd == "/work/batch"
+    assert f1_chg_cnt == 2
+
+    let f1_c0_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f1_c0_del = v[p + 4]
+    let f1_c0_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f1_c0_path = std.text.from_utf8_slice(v[p..(p + f1_c0_plen)])?
+    p += f1_c0_plen
+    let f1_c0_body = std.text.from_utf8_slice(v[p..(p + f1_c0_clen)])?
+    p += f1_c0_clen
+    assert f1_c0_path == "batch/b.txt"
+    assert f1_c0_del == 0u8
+    assert f1_c0_body == "second\n"
+
+    let f1_c1_plen = std.bytes.load_u32_le(v, p).to_u64()
+    let f1_c1_del = v[p + 4]
+    let f1_c1_clen = std.bytes.load_u32_le(v, p + 6).to_u64()
+    p += 10
+    let f1_c1_path = std.text.from_utf8_slice(v[p..(p + f1_c1_plen)])?
+    p += f1_c1_plen + f1_c1_clen
+    assert f1_c1_path == "seed.txt"
+    assert f1_c1_del == 1u8
+    assert f1_c1_clen == 0
+
+    // Frame 2: non-zero exit code + stderr + 0 changes
+    assert std.bytes.load_i32_le(v, p) == 1
+    assert std.bytes.load_u32_le(v, p + 4) == 0u32
+    let f2_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f2_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f2_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f2_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24 + f2_out_len
+    let f2_err = std.text.from_utf8_slice(v[p..(p + f2_err_len)])?
+    p += f2_err_len + f2_cwd_len
+    assert f2_out_len == 0
+    assert f2_err == "err_line\n"
+    assert f2_chg_cnt == 0
+
+    // Frame 3: truncated stdout flag
+    assert std.bytes.load_i32_le(v, p) == 0
+    let f3_flags = std.bytes.load_u32_le(v, p + 4)
+    let f3_out_len = std.bytes.load_u32_le(v, p + 8).to_u64()
+    let f3_err_len = std.bytes.load_u32_le(v, p + 12).to_u64()
+    let f3_cwd_len = std.bytes.load_u32_le(v, p + 16).to_u64()
+    let f3_chg_cnt = std.bytes.load_u32_le(v, p + 20).to_u64()
+    p += 24 + f3_out_len + f3_err_len + f3_cwd_len
+    assert (f3_flags & 1u32) == 1u32
+    assert (f3_flags & 4u32) == 0u32
+    assert f3_out_len == 64
+    assert f3_chg_cnt == 0
+    assert p == v.len()
+
+    // 3. Malformed batch requests return [1u32 LE] + error frame (exit_code=2, flags=4)
+    let trunc_hdr: Vec<u8> = [1u8, 2u8]
+    let e_hdr = s.exec_batch_raw_binary(trunc_hdr.view_of())
+    assert std.bytes.load_u32_le(e_hdr.view_of(), 0) == 1u32
+    assert std.bytes.load_i32_le(e_hdr.view_of(), 4) == 2
+    assert (std.bytes.load_u32_le(e_hdr.view_of(), 8) & 4u32) == 4u32
+
+    let trailing_empty: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 99u8]
+    let e_trail = s.exec_batch_raw_binary(trailing_empty.view_of())
+    assert std.bytes.load_u32_le(e_trail.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_trail.view_of(), 8) & 4u32) == 4u32
+
+    let huge_cnt: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8, 0u8, 0u8, 0u8, 0u8]
+    let e_huge = s.exec_batch_raw_binary(huge_cnt.view_of())
+    assert std.bytes.load_u32_le(e_huge.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_huge.view_of(), 8) & 4u32) == 4u32
+
+    let bad_entry_len: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 50u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 'a']
+    let e_elen = s.exec_batch_raw_binary(bad_entry_len.view_of())
+    assert std.bytes.load_u32_le(e_elen.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_elen.view_of(), 8) & 4u32) == 4u32
+
+    // Invalid UTF-8 in 2nd command must reject upfront before running 1st command
+    let bad_utf8_batch = std.bytes.Bytes.new()
+    bad_utf8_batch.push_u32_le(2u32)
+    let first_cmd = "echo should_not_run > nope.txt"
+    bad_utf8_batch.push_u32_le(first_cmd.len().to_u32())
+    bad_utf8_batch.push_u32_le(0u32)
+    bad_utf8_batch.push_str(first_cmd)
+    bad_utf8_batch.push_u32_le(2u32)
+    bad_utf8_batch.push_u32_le(0u32)
+    bad_utf8_batch.push_byte(0xFFu8)
+    bad_utf8_batch.push_byte(0xFEu8)
+    let e_utf8 = s.exec_batch_raw_binary(bad_utf8_batch.view_of())
+    assert std.bytes.load_u32_le(e_utf8.view_of(), 0) == 1u32
+    assert (std.bytes.load_u32_le(e_utf8.view_of(), 8) & 4u32) == 4u32
+
+    // Confirm 1st command did not mutate VFS
+    let verify_no_nope = s.exec(ExecRequest { script: "test ! -e nope.txt" })
+    assert verify_no_nope.exit_code == 0
 }

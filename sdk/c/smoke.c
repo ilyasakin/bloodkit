@@ -48,6 +48,93 @@ static int32_t read_i32_le(const uint8_t *p) {
     return s;
 }
 
+static uint8_t *build_batch_req(const char **scripts, const char **stdins, size_t count, size_t *req_len_out) {
+    size_t total = 4u;
+    for (size_t i = 0u; i < count; i++) {
+        total += 8u + strlen(scripts[i]) + strlen(stdins[i]);
+    }
+    uint8_t *req = (uint8_t *)malloc(total);
+    if (!req) fail_msg("oom batch req");
+    write_u32_le(req, (uint32_t)count);
+    size_t pos = 4u;
+    for (size_t i = 0u; i < count; i++) {
+        size_t slen = strlen(scripts[i]);
+        size_t ilen = strlen(stdins[i]);
+        write_u32_le(req + pos, (uint32_t)slen);
+        write_u32_le(req + pos + 4u, (uint32_t)ilen);
+        pos += 8u;
+        if (slen > 0u) {
+            memcpy(req + pos, scripts[i], slen);
+            pos += slen;
+        }
+        if (ilen > 0u) {
+            memcpy(req + pos, stdins[i], ilen);
+            pos += ilen;
+        }
+    }
+    *req_len_out = total;
+    return req;
+}
+
+static uint8_t *exec_session_raw32(uint32_t h32, const char *script, const char *stdin_str,
+                                   size_t initial_cap, size_t *out_len) {
+    size_t slen = strlen(script);
+    size_t ilen = strlen(stdin_str);
+    size_t req_len = 8u + slen + ilen;
+    uint8_t *req = (uint8_t *)malloc(req_len);
+    if (!req) fail_msg("oom req32");
+    write_u32_le(req, (uint32_t)slen);
+    write_u32_le(req + 4u, (uint32_t)ilen);
+    memcpy(req + 8u, script, slen);
+    memcpy(req + 8u + slen, stdin_str, ilen);
+
+    size_t cap = initial_cap > 0 ? initial_cap : 4096u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) fail_msg("oom raw32 buf");
+
+    int32_t n = bloodkit_session_exec_raw32(h32, req, req_len, buf, cap);
+    free(req);
+    if (blood_last_trap_code() != 0) fail_msg("trap during bloodkit_session_exec_raw32");
+
+    if (n < 0) {
+        size_t need = (size_t)(-(int64_t)n);
+        free(buf);
+        buf = (uint8_t *)malloc(need);
+        if (!buf) fail_msg("oom raw32 retry");
+        n = bloodkit_session_read_raw_output32(h32, buf, need);
+        if (blood_last_trap_code() != 0) fail_msg("trap during bloodkit_session_read_raw_output32");
+        if (n < 0) fail_msg("bloodkit_session_read_raw_output32 returned negative");
+    }
+    *out_len = (size_t)n;
+    return buf;
+}
+
+static uint8_t *exec_session_batch_raw32(uint32_t h32, const char **scripts, const char **stdins,
+                                         size_t count, size_t initial_cap, size_t *out_len) {
+    size_t req_len = 0u;
+    uint8_t *req = build_batch_req(scripts, stdins, count, &req_len);
+
+    size_t cap = initial_cap > 0 ? initial_cap : 4096u;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) fail_msg("oom batch32 buf");
+
+    int32_t n = bloodkit_session_exec_batch_raw32(h32, req, req_len, buf, cap);
+    free(req);
+    if (blood_last_trap_code() != 0) fail_msg("trap during bloodkit_session_exec_batch_raw32");
+
+    if (n < 0) {
+        size_t need = (size_t)(-(int64_t)n);
+        free(buf);
+        buf = (uint8_t *)malloc(need);
+        if (!buf) fail_msg("oom batch32 retry");
+        n = bloodkit_session_read_raw_output32(h32, buf, need);
+        if (blood_last_trap_code() != 0) fail_msg("trap during batch32 read_raw_output32");
+        if (n < 0) fail_msg("batch32 read_raw_output32 returned negative");
+    }
+    *out_len = (size_t)n;
+    return buf;
+}
+
 static uint8_t *exec_session_raw(uint64_t handle, const char *script, const char *stdin_str,
                                  size_t initial_cap, size_t *out_len) {
     size_t slen = strlen(script);
@@ -315,6 +402,176 @@ int main(void) {
         }
         free(raw3);
         printf("[pass] #9 Zero-JSON Binary ABI (bloodkit_session_exec_raw + read_raw_output + stale handle)\n");
+    }
+
+    /* 10. Wasm Turbo u32 No-BigInt ABI + Batch Execution + Prewarm */
+    {
+        /* Prewarm checks: 0 -> 0, 1 MiB -> 1 MiB, 64 MiB -> clamped 16 MiB */
+        uint32_t pw0 = bloodkit_prewarm_mem(0u);
+        uint32_t pw1 = bloodkit_prewarm_mem(1024u * 1024u);
+        uint32_t pw_clamped = bloodkit_prewarm_mem(64u * 1024u * 1024u);
+        if (blood_last_trap_code() != 0) fail_msg("trap in bloodkit_prewarm_mem");
+        if (pw0 != 0u || pw1 != 1024u * 1024u || pw_clamped != 16u * 1024u * 1024u) {
+            fail_msg("bloodkit_prewarm_mem return value mismatch");
+        }
+
+        const char *cfg32 =
+            "{\"cwd\":\"/work\",\"files\":[{\"path\":\"seed32.txt\",\"content\":\"init\\n\"}]}";
+        uint32_t h32 = bloodkit_session_create32((const uint8_t *)cfg32, strlen(cfg32));
+        if (blood_last_trap_code() != 0 || h32 == 0u) {
+            fail_msg("bloodkit_session_create32 failed");
+        }
+
+        /* Single raw exec via u32 handle + tiny buffer overflow read_raw_output32 */
+        size_t len32 = 0u;
+        uint8_t *r32 = exec_session_raw32(
+            h32,
+            "mkdir -p t32 && cd t32 && export K32=turbo && echo one > a.txt && pwd",
+            "",
+            12u,
+            &len32);
+        if (len32 < 24u || read_i32_le(r32) != 0 || read_u32_le(r32 + 4u) != 0u) {
+            fail_msg("bloodkit_session_exec_raw32 failed");
+        }
+        uint32_t out32_len = read_u32_le(r32 + 8u);
+        uint32_t cwd32_len = read_u32_le(r32 + 16u);
+        uint32_t chg32_cnt = read_u32_le(r32 + 20u);
+        if (out32_len != strlen("/work/t32\n") ||
+            memcmp(r32 + 24u, "/work/t32\n", out32_len) != 0 ||
+            cwd32_len != strlen("/work/t32") ||
+            chg32_cnt != 1u) {
+            fail_msg("bloodkit_session_exec_raw32 payload mismatch");
+        }
+        free(r32);
+
+        /* Batch exec via u32 handle (3 commands, forced tiny 16-byte buffer -> read_raw_output32) */
+        const char *scripts[3] = {
+            "echo \"$K32\" && cat && echo two > b.txt",
+            "rm ../seed32.txt && cat a.txt b.txt",
+            "false"
+        };
+        const char *stdins[3] = {
+            "in32\n",
+            "",
+            ""
+        };
+        size_t blen32 = 0u;
+        uint8_t *batch32 = exec_session_batch_raw32(h32, scripts, stdins, 3u, 16u, &blen32);
+        if (blen32 < 4u || read_u32_le(batch32) != 3u) {
+            fail_msg("bloodkit_session_exec_batch_raw32 count mismatch");
+        }
+        size_t bp = 4u;
+
+        /* Frame 0 */
+        if (read_i32_le(batch32 + bp) != 0) fail_msg("batch32 frame 0 exit_code != 0");
+        uint32_t f0_out = read_u32_le(batch32 + bp + 8u);
+        uint32_t f0_err = read_u32_le(batch32 + bp + 12u);
+        uint32_t f0_cwd = read_u32_le(batch32 + bp + 16u);
+        uint32_t f0_chg = read_u32_le(batch32 + bp + 20u);
+        bp += 24u;
+        if (f0_out != strlen("turbo\nin32\n") ||
+            memcmp(batch32 + bp, "turbo\nin32\n", f0_out) != 0 ||
+            f0_err != 0u || f0_chg != 1u) {
+            fail_msg("batch32 frame 0 mismatch");
+        }
+        bp += f0_out + f0_err + f0_cwd;
+        uint32_t f0_c0_pl = read_u32_le(batch32 + bp);
+        uint32_t f0_c0_cl = read_u32_le(batch32 + bp + 6u);
+        bp += 10u + f0_c0_pl + f0_c0_cl;
+
+        /* Frame 1 */
+        if (read_i32_le(batch32 + bp) != 0) fail_msg("batch32 frame 1 exit_code != 0");
+        uint32_t f1_out = read_u32_le(batch32 + bp + 8u);
+        uint32_t f1_err = read_u32_le(batch32 + bp + 12u);
+        uint32_t f1_cwd = read_u32_le(batch32 + bp + 16u);
+        uint32_t f1_chg = read_u32_le(batch32 + bp + 20u);
+        bp += 24u;
+        if (f1_out != strlen("one\ntwo\n") ||
+            memcmp(batch32 + bp, "one\ntwo\n", f1_out) != 0 ||
+            f1_err != 0u || f1_chg != 1u) {
+            fail_msg("batch32 frame 1 mismatch");
+        }
+        bp += f1_out + f1_err + f1_cwd;
+        uint32_t f1_c0_pl = read_u32_le(batch32 + bp);
+        uint8_t f1_c0_del = batch32[bp + 4u];
+        uint32_t f1_c0_cl = read_u32_le(batch32 + bp + 6u);
+        if (f1_c0_del != 1u || f1_c0_cl != 0u || f1_c0_pl != strlen("seed32.txt") ||
+            memcmp(batch32 + bp + 10u, "seed32.txt", f1_c0_pl) != 0) {
+            fail_msg("batch32 frame 1 delete change mismatch");
+        }
+        bp += 10u + f1_c0_pl + f1_c0_cl;
+
+        /* Frame 2 */
+        if (read_i32_le(batch32 + bp) != 1) fail_msg("batch32 frame 2 exit_code != 1");
+        uint32_t f2_out = read_u32_le(batch32 + bp + 8u);
+        uint32_t f2_err = read_u32_le(batch32 + bp + 12u);
+        uint32_t f2_cwd = read_u32_le(batch32 + bp + 16u);
+        uint32_t f2_chg = read_u32_le(batch32 + bp + 20u);
+        bp += 24u + f2_out + f2_err + f2_cwd;
+        if (f2_out != 0u || f2_err != 0u || f2_chg != 0u || bp != blen32) {
+            fail_msg("batch32 frame 2 / trailing bytes mismatch");
+        }
+        free(batch32);
+
+        /* Snapshot32 + Reset32 */
+        {
+            uint8_t sbuf[4096];
+            int32_t sn = bloodkit_session_snapshot32(h32, sbuf, sizeof(sbuf) - 1u);
+            if (blood_last_trap_code() != 0 || sn <= 0) fail_msg("bloodkit_session_snapshot32 failed");
+            sbuf[sn] = '\0';
+            assert_contains((const char *)sbuf, "\"cwd\":\"/work/t32\"", "snapshot32 cwd");
+            assert_contains((const char *)sbuf, "\"path\":\"t32/b.txt\"", "snapshot32 file");
+
+            if (bloodkit_session_reset32(h32) != 1 || blood_last_trap_code() != 0) {
+                fail_msg("bloodkit_session_reset32 failed");
+            }
+            size_t rlen = 0u;
+            uint8_t *after_reset = exec_session_raw32(h32, "pwd && cat seed32.txt", "", 512u, &rlen);
+            if (rlen < 24u || read_i32_le(after_reset) != 0) fail_msg("exec_raw32 after reset32 failed");
+            uint32_t ao = read_u32_le(after_reset + 8u);
+            if (ao != strlen("/work\ninit\n") || memcmp(after_reset + 24u, "/work\ninit\n", ao) != 0) {
+                fail_msg("reset32 state restore mismatch");
+            }
+            free(after_reset);
+        }
+
+        /* 64-bit batch ABI check */
+        {
+            uint64_t h64 = bloodkit_session_create((const uint8_t *)cfg32, strlen(cfg32));
+            if (h64 == 0u) fail_msg("session_create for 64-bit batch failed");
+            const char *b64_scripts[2] = { "echo a", "echo b" };
+            const char *b64_stdins[2] = { "", "" };
+            size_t req64_len = 0u;
+            uint8_t *req64 = build_batch_req(b64_scripts, b64_stdins, 2u, &req64_len);
+            uint8_t out64[1024];
+            int64_t n64 = bloodkit_session_exec_batch_raw(h64, req64, req64_len, out64, sizeof(out64));
+            free(req64);
+            if (blood_last_trap_code() != 0 || n64 <= 4 || read_u32_le(out64) != 2u) {
+                fail_msg("bloodkit_session_exec_batch_raw failed");
+            }
+            if (bloodkit_session_destroy(h64) != 1) fail_msg("destroy 64-bit batch handle failed");
+        }
+
+        /* Destroy32 + double destroy32 + stale handle rejection */
+        if (bloodkit_session_destroy32(h32) != 1) fail_msg("first destroy32 expected 1");
+        if (bloodkit_session_destroy32(h32) != 0) fail_msg("second destroy32 expected 0");
+        size_t stale_len = 0u;
+        uint8_t *stale_raw = exec_session_raw32(h32, "echo stale", "", 256u, &stale_len);
+        if (stale_len < 24u || (read_u32_le(stale_raw + 4u) & 4u) == 0u) {
+            fail_msg("stale h32 exec_raw32 did not set error flag bit 2");
+        }
+        free(stale_raw);
+
+        const char *stale_scripts[1] = { "echo stale" };
+        const char *stale_stdins[1] = { "" };
+        size_t stale_blen = 0u;
+        uint8_t *stale_batch = exec_session_batch_raw32(h32, stale_scripts, stale_stdins, 1u, 256u, &stale_blen);
+        if (stale_blen < 28u || read_u32_le(stale_batch) != 1u || (read_u32_le(stale_batch + 8u) & 4u) == 0u) {
+            fail_msg("stale h32 exec_batch_raw32 did not return 1-frame error");
+        }
+        free(stale_batch);
+
+        printf("[pass] #10 Wasm Turbo u32 ABI + Batch Execution + Prewarm (prewarm/create32/exec_raw32/batch32/snapshot32/reset32/destroy32)\n");
     }
 
     blood_thread_leave();
