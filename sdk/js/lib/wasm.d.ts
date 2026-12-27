@@ -15,6 +15,8 @@ interface BloodkitWasmExports {
     bloodkit_session_create?: (cfgPtr: number, cfgLen: number) => bigint;
     bloodkit_session_exec?: (handle: bigint, reqPtr: number, reqLen: number, outPtr: number, outLen: number) => bigint | number;
     bloodkit_session_read_output?: (handle: bigint, outPtr: number, outLen: number) => bigint | number;
+    bloodkit_session_exec_raw?: (handle: bigint, inPtr: number, inLen: number, outPtr: number, outLen: number) => bigint | number;
+    bloodkit_session_read_raw_output?: (handle: bigint, outPtr: number, outLen: number) => bigint | number;
     bloodkit_session_snapshot?: (handle: bigint, outPtr: number, outLen: number) => bigint | number;
     bloodkit_session_reset?: (handle: bigint) => number;
     bloodkit_session_destroy?: (handle: bigint) => number;
@@ -33,6 +35,10 @@ export declare class BloodkitWasm {
      */
     static load(source: WasmSource, options?: WasmLoadOptions): Promise<BloodkitWasm>;
     /**
+     * Returns true if the loaded Wasm module exports the Zero-JSON Binary ABI.
+     */
+    get supportsBinaryAbi(): boolean;
+    /**
      * Executes a stateless one-shot RunRequest synchronously against the Wasm module.
      */
     run(request: RunRequest): RunResponse;
@@ -47,18 +53,31 @@ export declare class BloodkitWasm {
 }
 /**
  * Persistent stateful session backed by a zero-import bloodkit Wasm module.
+ *
+ * Uses persistent reusable Wasm scratch buffers (allocated once per session and
+ * freed on `close()`) and defaults to the Zero-JSON Binary ABI (`bloodkit_session_exec_raw`)
+ * when exported by the Wasm module, with automatic fallback to `bloodkit_session_exec`.
  */
 export declare class WasmBloodkitSession implements BloodkitSession {
     private readonly e;
     private readonly enc;
     private readonly dec;
     readonly backend: "wasm";
+    readonly usesBinaryAbi: boolean;
     private handle;
     private readonly initialCwd;
     private closed;
+    private inCap;
+    private inPtr;
+    private outCap;
+    private outPtr;
     constructor(e: BloodkitWasmExports, enc: TextEncoder, dec: TextDecoder, handle: bigint, initialCwd: string);
     private assertOpen;
-    private readBufferedOutput;
+    private ensureInCap;
+    private ensureOutCap;
+    private readBufferedJsonOutput;
+    private execBinarySync;
+    private execJsonFallbackSync;
     execSync(script: string, options?: ExecOptions): SessionExecResult;
     exec(script: string, options?: ExecOptions): Promise<SessionExecResult>;
     snapshotSync(): SessionSnapshot;

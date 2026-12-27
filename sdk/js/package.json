@@ -18,6 +18,10 @@
       "types": "./lib/node.d.ts",
       "import": "./lib/node.js"
     },
+    "./napi": {
+      "types": "./lib/napi.d.ts",
+      "import": "./lib/napi.js"
+    },
     "./types": {
       "types": "./lib/types.d.ts",
       "import": "./lib/types.js"

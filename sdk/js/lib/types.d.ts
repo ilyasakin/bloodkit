@@ -94,7 +94,7 @@ export interface WasmMeta {
     source: string;
 }
 export interface BloodkitSession {
-    readonly backend: 'wasm' | 'native';
+    readonly backend: 'wasm' | 'native' | 'napi';
     exec(script: string, options?: ExecOptions): Promise<SessionExecResult>;
     snapshot(): Promise<SessionSnapshot>;
     reset(): Promise<{
