@@ -27,7 +27,7 @@ Purpose-built for AI coding-agent sandboxes, deterministic script execution, and
 | Ecosystem | Command | Package |
 |---|---|---|
 | **JavaScript / TypeScript (npm)** | `npm i bloodkit-wasm` | [`bloodkit-wasm`](sdk/js/) (zero-import Wasm bundled) |
-| **Python (PyPI)** | `pip install bloodkit-wasm` | [`bloodkit-wasm`](sdk/python/) (`wasmtime` + zero-import Wasm) |
+| **Python (PyPI)** | `pip install bloodkit-bash` | [`bloodkit-wasm`](sdk/python/) (`wasmtime` + zero-import Wasm) |
 | **.NET / C# (NuGet)** | `dotnet add package BloodKit` | [`BloodKit`](sdk/dotnet/) (`net6.0` + `Wasmtime` embedded Wasm) |
 | **Native CLI (Homebrew)** | `brew install ilyasakin/tap/bloodkit` | Native `bloodkit` CLI binary |
 
@@ -378,7 +378,7 @@ node --test sdk/native/test.mjs
 ### Python SDK (`bloodkit-wasm`, `sdk/python/`)
 
 ```sh
-pip install bloodkit-wasm
+pip install bloodkit-bash
 ```
 
 ```python

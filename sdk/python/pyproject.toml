@@ -3,7 +3,7 @@ requires = ["hatchling>=1.21.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "bloodkit-wasm"
+name = "bloodkit-bash"
 version = "1.2.0"
 description = "Sandboxed virtual Bash interpreter and in-memory VFS written in pure Blood, running over zero-import WebAssembly via Wasmtime."
 readme = "README.md"
