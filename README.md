@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://ilyasakin.dev/bloodkit/"><img src="https://img.shields.io/badge/Live%20Playground-ilyasakin.dev%2Fbloodkit-e5192e?style=flat-square" alt="Live Playground" /></a>
+  <a href="https://bloodkit.bloodpkgs.org/"><img src="https://img.shields.io/badge/Mirror-bloodkit.bloodpkgs.org-991b1b?style=flat-square" alt="bloodkit.bloodpkgs.org" /></a>
   <img src="https://img.shields.io/badge/version-v1.2.0-e5192e?style=flat-square" alt="v1.2.0" />
   <img src="https://img.shields.io/badge/Blood-caps%3A%20%5B%5D-111827?style=flat-square&labelColor=b91c1c" alt="caps: []" />
   <img src="https://img.shields.io/badge/Wasm%20Imports-0-16a34a?style=flat-square" alt="0 Wasm imports" />
@@ -11,7 +12,15 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://ilyasakin.dev/bloodkit/">Launch Live Wasm Playground &rarr; https://ilyasakin.dev/bloodkit/</a></strong>
+  <a href="https://www.npmjs.com/package/bloodkit-wasm"><img src="https://img.shields.io/npm/v/bloodkit-wasm?style=flat-square&logo=npm&label=npm%20bloodkit-wasm&color=cb3837" alt="npm bloodkit-wasm" /></a>
+  <a href="https://pypi.org/project/bloodkit-bash/"><img src="https://img.shields.io/pypi/v/bloodkit-bash?style=flat-square&logo=pypi&logoColor=white&label=PyPI%20bloodkit-bash&color=3775a9" alt="PyPI bloodkit-bash" /></a>
+  <a href="https://www.nuget.org/packages/BloodKit"><img src="https://img.shields.io/nuget/v/BloodKit?style=flat-square&logo=nuget&label=NuGet%20BloodKit&color=004880" alt="NuGet BloodKit" /></a>
+  <a href="https://github.com/ilyasakin/homebrew-tap"><img src="https://img.shields.io/badge/Homebrew-ilyasakin%2Ftap%2Fbloodkit-fbb040?style=flat-square&logo=homebrew&logoColor=white" alt="Homebrew bloodkit" /></a>
+</p>
+
+<p align="center">
+  <strong><a href="https://ilyasakin.dev/bloodkit/">Launch Live Wasm Playground &rarr; ilyasakin.dev/bloodkit</a></strong> &nbsp;·&nbsp;
+  <strong><a href="https://bloodkit.bloodpkgs.org/">bloodkit.bloodpkgs.org</a></strong>
 </p>
 
 # bloodkit
