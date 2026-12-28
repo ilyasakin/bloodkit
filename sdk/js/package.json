@@ -1,7 +1,20 @@
 {
-  "name": "@bloodkit/sdk",
+  "name": "bloodkit-wasm",
   "version": "1.2.0",
   "description": "Zero-dependency TypeScript/ESM SDK for bloodkit — pure-Blood sandboxed Bash interpreter over zero-import WebAssembly and Native NDJSON sessions.",
+  "author": "İlyas Akın <ashnwor@gmail.com>",
+  "homepage": "https://ilyasakin.dev/bloodkit/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ilyasakin/bloodkit.git",
+    "directory": "sdk/js"
+  },
+  "bugs": {
+    "url": "https://github.com/ilyasakin/bloodkit/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -25,15 +38,20 @@
     "./types": {
       "types": "./lib/types.d.ts",
       "import": "./lib/types.js"
-    }
+    },
+    "./bloodkit.wasm": "./bloodkit.wasm"
   },
   "files": [
     "lib",
     "src",
+    "bloodkit.wasm",
     "README.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "stage-wasm": "node -e \"const fs=require('node:fs');const src=['../../web/bloodkit.wasm','../../dist/bloodkit.wasm'].find(f=>fs.existsSync(f));if(!src)throw new Error('bloodkit.wasm not found; build with ./scripts/build.sh --release --wasm-only');fs.copyFileSync(src,'bloodkit.wasm');\"",
+    "prepack": "npm run build && npm run stage-wasm",
+    "postpack": "node -e \"const fs=require('node:fs');try{fs.unlinkSync('bloodkit.wasm')}catch{}\"",
     "test": "node --test test/session.test.mjs"
   },
   "engines": {

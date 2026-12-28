@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+
+    <PackageId>BloodKit</PackageId>
+    <Version>1.2.0</Version>
+    <Authors>İlyas Akın</Authors>
+    <Description>Sandboxed virtual Bash interpreter and in-memory VFS written in pure Blood, running over zero-import WebAssembly via Wasmtime.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://ilyasakin.dev/bloodkit/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ilyasakin/bloodkit.git</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>bloodkit;bash;sandbox;wasm;webassembly;vfs;ai-agent</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Wasmtime" Version="22.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="../../../web/bloodkit.wasm" Condition="Exists('../../../web/bloodkit.wasm')" LogicalName="BloodKit.bloodkit.wasm" />
+    <EmbeddedResource Include="../../../dist/bloodkit.wasm" Condition="!Exists('../../../web/bloodkit.wasm') AND Exists('../../../dist/bloodkit.wasm')" LogicalName="BloodKit.bloodkit.wasm" />
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

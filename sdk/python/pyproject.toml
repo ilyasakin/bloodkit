@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.21.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bloodkit-wasm"
+version = "1.2.0"
+description = "Sandboxed virtual Bash interpreter and in-memory VFS written in pure Blood, running over zero-import WebAssembly via Wasmtime."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "İlyas Akın", email = "ashnwor@gmail.com" },
+]
+keywords = ["bloodkit", "bash", "sandbox", "wasm", "webassembly", "vfs", "ai-agent"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Interpreters",
+]
+dependencies = [
+  "wasmtime>=22.0.0",
+]
+
+[project.urls]
+Homepage = "https://ilyasakin.dev/bloodkit/"
+Repository = "https://github.com/ilyasakin/bloodkit"
+Issues = "https://github.com/ilyasakin/bloodkit/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bloodkit_wasm"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"../../web/bloodkit.wasm" = "bloodkit_wasm/bloodkit.wasm"

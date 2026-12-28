@@ -22,6 +22,17 @@ Purpose-built for AI coding-agent sandboxes, deterministic script execution, and
 
 ---
 
+## Install
+
+| Ecosystem | Command | Package |
+|---|---|---|
+| **JavaScript / TypeScript (npm)** | `npm i bloodkit-wasm` | [`bloodkit-wasm`](sdk/js/) (zero-import Wasm bundled) |
+| **Python (PyPI)** | `pip install bloodkit-wasm` | [`bloodkit-wasm`](sdk/python/) (`wasmtime` + zero-import Wasm) |
+| **.NET / C# (NuGet)** | `dotnet add package BloodKit` | [`BloodKit`](sdk/dotnet/) (`net6.0` + `Wasmtime` embedded Wasm) |
+| **Native CLI (Homebrew)** | `brew install ilyasakin/tap/bloodkit` | Native `bloodkit` CLI binary |
+
+---
+
 ## Performance At a Glance
 
 Every number below is **100% measured on real hardware** (Apple M3 Pro, 11 cores, 36 GiB RAM, macOS 27.2.1 arm64, Node v24.24.0, Docker 29.10.1) against every major real-world Bash sandbox, virtual shell, OS shell, and Docker container runtime — with exit code `0` and output verification asserted on every single command. Full machine-readable output lives in [`bench/results.json`](bench/results.json).
@@ -325,12 +336,16 @@ Every build prints a raw / `gzip -9` / `brotli` size telemetry table and asserts
 
 ## Embeddable SDKs, Node N-API & C ABI
 
-### JavaScript / TypeScript SDK (`sdk/js/`) & In-Process Node N-API (`sdk/native/`)
+### JavaScript / TypeScript SDK (`bloodkit-wasm`, `sdk/js/`) & In-Process Node N-API (`sdk/native/`)
+
+```sh
+npm i bloodkit-wasm
+```
 
 Zero-dependency ESM package with full `.d.ts` types, supporting **zero-import Wasm** with automatic Zero-JSON Binary + `u32` handle + Batch (`execBatchSync`/`execBatch`) ABI (Browser & Node), **In-Process Node N-API** (`dist/bloodkit_napi.node`, microsecond latency), and **Native CLI `--session-ndjson`** (Node):
 
 ```js
-import { createSession, runOnce } from './sdk/js/lib/index.js';
+import { createSession, runOnce } from 'bloodkit-wasm';
 
 // One-shot sandboxed run
 const res = await runOnce({
@@ -358,6 +373,37 @@ Run the SDK and N-API test suites:
 ```sh
 cd sdk/js && npm run build && npm test
 node --test sdk/native/test.mjs
+```
+
+### Python SDK (`bloodkit-wasm`, `sdk/python/`)
+
+```sh
+pip install bloodkit-wasm
+```
+
+```python
+from bloodkit_wasm import Session, run
+
+res = run("echo 'hello from bloodkit'")
+with Session() as s:
+    s.write_file("data.json", b'{"nums":[10,20,30]}\n')
+    out = s.exec("jq '.nums[]' data.json | awk '{s+=$1} END {print s}'")
+    print(out.stdout.strip())  # 60
+```
+
+### .NET / C# SDK (`BloodKit`, `sdk/dotnet/`)
+
+```sh
+dotnet add package BloodKit
+```
+
+```csharp
+using BloodKit;
+
+using var session = new BloodKitSession();
+session.WriteFile("data.json", "{\"nums\":[10,20,30]}\n");
+var res = session.Exec("jq '.nums[]' data.json | awk '{s+=$1} END {print s}'");
+Console.WriteLine(res.Stdout.Trim()); // 60
 ```
 
 ### Native C ABI (`dist/libbloodkit.{dylib,so}` + `dist/bloodkit.h`)

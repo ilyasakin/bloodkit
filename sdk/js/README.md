@@ -1,4 +1,4 @@
-# `@bloodkit/sdk`
+# `bloodkit-wasm`
 
 Zero-dependency TypeScript/ESM SDK for **bloodkit** — a pure-Blood (`caps: []`) sandboxed Bash interpreter and in-memory VFS that runs identically in:
 
@@ -11,7 +11,7 @@ Zero-dependency TypeScript/ESM SDK for **bloodkit** — a pure-Blood (`caps: []`
 ### One-Shot Execution
 
 ```ts
-import { runOnce } from '@bloodkit/sdk';
+import { runOnce } from 'bloodkit-wasm';
 
 const res = await runOnce({
   script: 'grep -n foo data.txt | sed "s/foo/bar/" > out.txt && cat out.txt',
@@ -27,7 +27,7 @@ console.log(res.exit_code, res.stdout, res.changes);
 Persistent sessions preserve the in-memory VFS, `cwd`, shell/exported variables, functions, arrays, and shell options across `exec()` calls while reporting a **per-call ChangeSet diff** on each turn and a **cumulative diff** via `snapshot()`.
 
 ```ts
-import { createSession } from '@bloodkit/sdk';
+import { createSession } from 'bloodkit-wasm';
 
 // Use backend: 'wasm' (default, zero host imports) or backend: 'native' (CLI --session-ndjson)
 const session = await createSession(
@@ -68,7 +68,7 @@ try {
 ### Browser Usage (Zero-Import Wasm)
 
 ```ts
-import { BloodkitWasm } from '@bloodkit/sdk/wasm';
+import { BloodkitWasm } from 'bloodkit-wasm/wasm';
 
 const wasm = await BloodkitWasm.load('/bloodkit.wasm');
 console.log('Zero imports verified:', wasm.meta.zeroImports);

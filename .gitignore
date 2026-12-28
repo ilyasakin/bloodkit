@@ -1,5 +1,16 @@
 .blood/
 dist/
-web/*.wasm
+*.wasm
+*.cwasm
+*.nupkg
+*.snupkg
+*.whl
+*.tgz
+bin/
+obj/
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
 bench/.deps/
 .DS_Store

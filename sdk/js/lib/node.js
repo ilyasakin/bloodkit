@@ -12,9 +12,20 @@ export async function defaultBinaryPath() {
 export async function defaultWasmPath() {
     const pathMod = (await import('node:path'));
     const urlMod = (await import('node:url'));
+    const fsMod = (await import('node:fs'));
     const here = pathMod.dirname(urlMod.fileURLToPath(import.meta.url));
-    // sdk/js/lib/node.js -> ../../../dist/bloodkit.wasm
-    return pathMod.resolve(here, '..', '..', '..', 'dist', 'bloodkit.wasm');
+    const candidates = [
+        // Bundled npm package root (bloodkit-wasm/bloodkit.wasm)
+        pathMod.resolve(here, '..', 'bloodkit.wasm'),
+        // In-repo build outputs (sdk/js/lib/node.js -> ../../../dist|web/bloodkit.wasm)
+        pathMod.resolve(here, '..', '..', '..', 'dist', 'bloodkit.wasm'),
+        pathMod.resolve(here, '..', '..', '..', 'web', 'bloodkit.wasm'),
+    ];
+    for (const c of candidates) {
+        if (fsMod.existsSync(c))
+            return c;
+    }
+    return candidates[0];
 }
 /**
  * Executes a stateless one-shot RunRequest via the native `bloodkit --json-stdio` binary.
