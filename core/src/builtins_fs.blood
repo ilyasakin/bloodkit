@@ -259,7 +259,7 @@ priv fn fs_guard_err_or(mut vfs: Vfs, fallback: str) -> str {
 
 priv fn fs_remove_before_replace(mut vfs: Vfs, abs_path: str) -> bool {
     try {
-        vfs.remove(abs_path, false, true)?
+        vfs.remove(abs_path, RemoveOptions { force: true })?
         true
     } catch {
         VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
@@ -859,7 +859,7 @@ priv fn fs_find_eval(
                 return false
             }
             let ok = try {
-                st.vfs.remove(abs_path, true, false)?
+                st.vfs.remove(abs_path, RemoveOptions { recursive: true })?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
@@ -1759,7 +1759,7 @@ priv fn fs_rmdir(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 break
             }
             let _ = try {
-                st.vfs.remove(abs, true, false)?
+                st.vfs.remove(abs, RemoveOptions { recursive: true })?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                     err.push("rmdir: failed to remove '$cur_disp'\n")
@@ -3375,7 +3375,7 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
             }
             if made {
                 let _ = try {
-                    st.vfs.remove(src_abs, false, true)?
+                    st.vfs.remove(src_abs, RemoveOptions { force: true })?
                 } catch {
                     VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                         code = 1
@@ -3405,7 +3405,7 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 continue
             }
             let _ = try {
-                st.vfs.remove(src_abs, true, true)?
+                st.vfs.remove(src_abs, RemoveOptions { recursive: true, force: true })?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                     code = 1
@@ -3438,7 +3438,7 @@ priv fn fs_mv(mut st: ShellState, args: Vec<str>) -> CmdResult {
             }
             if wrote {
                 let _ = try {
-                    st.vfs.remove(src_abs, false, true)?
+                    st.vfs.remove(src_abs, RemoveOptions { force: true })?
                 } catch {
                     VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                         code = 1
@@ -3514,7 +3514,7 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
         }
         if st.vfs.is_symlink(abs) {
             let _ = try {
-                st.vfs.remove(abs, false, force)?
+                st.vfs.remove(abs, RemoveOptions { force })?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                     let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")
@@ -3538,7 +3538,7 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
                 continue
             }
             let _ = try {
-                st.vfs.remove(abs, true, force)?
+                st.vfs.remove(abs, RemoveOptions { recursive: true, force })?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                     let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")
@@ -3552,7 +3552,7 @@ priv fn fs_rm(mut st: ShellState, args: Vec<str>) -> CmdResult {
             }
         } else {
             let _ = try {
-                st.vfs.remove(abs, false, force)?
+                st.vfs.remove(abs, RemoveOptions { force })?
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                     let msg = fs_guard_err_or(mut st.vfs, "cannot remove '$p'")

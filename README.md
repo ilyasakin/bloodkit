@@ -304,7 +304,7 @@ Measures O(1) CoW VFS journal and directory-index scaling on a realistic 500-fil
 
 ## Quickstart & Build Modes
 
-Requires [Blood](https://blood-lang.org) (`v0.0.23+`), Clang 16+, Node 20+, and `wasm-ld` (or `rust-lld` via `scripts/wasm-ld`).
+Requires [Blood](https://blood-lang.org) (`v0.0.25+`), Clang 16+, Node 20+, and `wasm-ld` (or `rust-lld` via `scripts/wasm-ld`).
 
 ```sh
 # 1. Typecheck, test, and lint (0 warnings)

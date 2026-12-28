@@ -125,13 +125,14 @@ priv fn jval_contains(a: JVal, b: JVal) -> Result<bool, str> {
         (JVal.Str { text: sa }, JVal.Str { text: sb }) => .Ok(sa.contains(sb))
         (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
             for y in ys {
-                let found = false
-                for x in xs {
+                let found = for x in xs {
                     match jval_contains(x, y) {
-                        .Ok(true) => { found = true; break }
+                        .Ok(true) => break true
                         .Ok(false) => {}
                         .Err(_) => {}
                     }
+                } else {
+                    false
                 }
                 if !found { return .Ok(false) }
             }
@@ -1287,7 +1288,7 @@ priv fn jq_eval_add(a: JVal, b: JVal) -> Result<JVal, str> {
         }
         (JVal.Obj { entries: ea }, JVal.Obj { entries: eb }) => {
             let out = ea.clone()
-            for (k, v) in eb { jval_obj_set(mut out, k.clone(), v.clone()) }
+            for (k, v) in eb { jval_obj_set(mut out, k, v) }
             .Ok(JVal.Obj { entries: out })
         }
         (x, y) => .Err("jq: error: ${jval_type_name(x)} and ${jval_type_name(y)} cannot be added")
@@ -1300,9 +1301,10 @@ priv fn jq_eval_sub(a: JVal, b: JVal) -> Result<JVal, str> {
         (JVal.Arr { items: xs }, JVal.Arr { items: ys }) => {
             let out: Vec<JVal> = []
             for x in xs {
-                let rm = false
-                for y in ys {
-                    if jval_eq(x, y) { rm = true; break }
+                let rm = for y in ys {
+                    if jval_eq(x, y) { break true }
+                } else {
+                    false
                 }
                 if !rm { out.push(x.clone()) }
             }
@@ -1328,11 +1330,11 @@ priv fn jq_eval_mul(a: JVal, b: JVal) -> Result<JVal, str> {
                 if jval_obj_get(out, k) is .Some(va) {
                     if va is JVal.Obj { .. } && vb is JVal.Obj { .. } {
                         let merged = match jq_eval_mul(va, vb) { .Ok(m) => m, .Err(e) => return .Err(e) }
-                        jval_obj_set(mut out, k.clone(), merged)
+                        jval_obj_set(mut out, k, merged)
                         continue
                     }
                 }
-                jval_obj_set(mut out, k.clone(), vb.clone())
+                jval_obj_set(mut out, k, vb)
             }
             .Ok(JVal.Obj { entries: out })
         }
@@ -1990,7 +1992,7 @@ priv fn jq_eval_update(op: str, path: JqExpr, rhs: JqExpr, input: JVal, env: Map
         return jq_apply_update_op(op, input, rhs, input, env)
     }
     let steps = jq_extract_path_steps(path, input, env)?
-    match jq_update_at_steps(input.clone(), steps, 0, op, rhs, input, env)? {
+    match jq_update_at_steps(input, steps, 0, op, rhs, input, env)? {
         .Some(v) => .Ok([v])
         .None => .Ok([])
     }
@@ -2545,7 +2547,7 @@ priv fn jq_eval_call(name: str, args: Vec<JqExpr>, input: JVal, env: Map<str, JV
     }
     if name == "del" {
         if args.is_empty() { return .Err("jq: del requires 1 argument") }
-        let updated = jq_eval_del_expr(input.clone(), args[0], input, env)?
+        let updated = jq_eval_del_expr(input, args[0], input, env)?
         return .Ok([updated])
     }
     if name == "with_entries" {

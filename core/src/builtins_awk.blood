@@ -1344,8 +1344,12 @@ priv fn AwkRuntime.set_field(mut rt: AwkRuntime, idx: i64, val: AwkVal) -> () {
         return
     }
     let u = (idx - 1).to_u64()
-    while rt.fields.len() <= u {
-        rt.fields.push("")
+    let need = u + 1
+    if rt.fields.len() < need {
+        rt.fields.reserve(need - rt.fields.len())
+        while rt.fields.len() < need {
+            rt.fields.push("")
+        }
     }
     rt.fields[u] = s
     let ofs = rt.get_str_var("OFS")
@@ -1385,8 +1389,11 @@ priv fn AwkRuntime.assign_target(mut rt: AwkRuntime, target: AwkExpr, val: AwkVa
                 while rt.fields.len() > new_len {
                     rt.fields = rt.fields.slice(0, rt.fields.len() - 1)
                 }
-                while rt.fields.len() < new_len {
-                    rt.fields.push("")
+                if rt.fields.len() < new_len {
+                    rt.fields.reserve(new_len - rt.fields.len())
+                    while rt.fields.len() < new_len {
+                        rt.fields.push("")
+                    }
                 }
                 let ofs = rt.get_str_var("OFS")
                 rt.record = std.text.join(rt.fields, ofs)
@@ -1438,12 +1445,12 @@ priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal
             .Ok(AwkVal.Num { val: if awk_is_truthy(v) { 0.0 } else { 1.0 } })
         }
         AwkExpr.PreInc { target, delta } => {
-            let cur = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let cur = match rt.eval_expr(target) { .Ok(x) => x, .Err(m) => return .Err(m) }
             let next = AwkVal.Num { val: awk_to_num(cur) + delta }
-            match rt.assign_target(target, next.clone()) { .Ok(_) => .Ok(next), .Err(m) => .Err(m) }
+            match rt.assign_target(target, next) { .Ok(_) => .Ok(next), .Err(m) => .Err(m) }
         }
         AwkExpr.PostInc { target, delta } => {
-            let cur = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+            let cur = match rt.eval_expr(target) { .Ok(x) => x, .Err(m) => return .Err(m) }
             let old_num = awk_to_num(cur)
             let next = AwkVal.Num { val: old_num + delta }
             match rt.assign_target(target, next) { .Ok(_) => .Ok(AwkVal.Num { val: old_num }), .Err(m) => .Err(m) }
@@ -1487,7 +1494,7 @@ priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal
             let new_val = if op == "=" {
                 rv
             } else {
-                let lv = match rt.eval_expr(target.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) }
+                let lv = match rt.eval_expr(target) { .Ok(x) => x, .Err(m) => return .Err(m) }
                 let a = awk_to_num(lv)
                 let b = awk_to_num(rv)
                 let r = if op == "+=" { a + b }
@@ -1498,7 +1505,7 @@ priv fn AwkRuntime.eval_expr(mut rt: AwkRuntime, expr: AwkExpr) -> Result<AwkVal
                     else { std.f64.pow(a, b) }
                 AwkVal.Num { val: r }
             }
-            match rt.assign_target(target, new_val.clone()) { .Ok(_) => .Ok(new_val), .Err(m) => .Err(m) }
+            match rt.assign_target(target, new_val) { .Ok(_) => .Ok(new_val), .Err(m) => .Err(m) }
         }
         AwkExpr.Binary { op, lhs, rhs } => {
             if op == "||" {
@@ -1667,7 +1674,7 @@ priv fn AwkRuntime.eval_call(mut rt: AwkRuntime, name: str, args: Vec<AwkExpr>) 
         } else {
             AwkExpr.Field { index: AwkExpr.Num { val: 0.0 } }
         }
-        let orig = awk_to_str(match rt.eval_expr(target_expr.clone()) { .Ok(x) => x, .Err(m) => return .Err(m) })
+        let orig = awk_to_str(match rt.eval_expr(target_expr) { .Ok(x) => x, .Err(m) => return .Err(m) })
         let re = match regex_compile(pat, true, false) {
             .Ok(r) => r
             .Err(m) => return .Err("awk: $m")
@@ -2283,12 +2290,13 @@ priv fn builtin_awk(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult
     }
 
     // Determine whether we have any non-BEGIN/non-END rules
-    let has_main_rules = false
-    for r in prog.rules {
+    let has_main_rules = for r in prog.rules {
         match r.kind {
             AwkRuleKind.Begin | AwkRuleKind.End => {}
-            _ => { has_main_rules = true; break }
+            _ => break true
         }
+    } else {
+        false
     }
 
     if !rt.exited && (has_main_rules || !files.is_empty()) {

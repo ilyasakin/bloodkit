@@ -288,7 +288,7 @@ if [ "$BUILD_WASM" -eq 1 ]; then
       --target wasm32-unknown-unknown --emit cdylib \
       -o dist/bloodkit.wasm
   else
-    # Note: Blood v0.0.23 does not support --pgo on wasm32-unknown-unknown
+    # Note: Blood v0.0.25 does not support --pgo on wasm32-unknown-unknown
     BLOOD_WASM_LD="$ROOT/scripts/wasm-ld" blood build bloodkit.wasm \
       --target wasm32-unknown-unknown --emit cdylib --release --opt "$OPT_LEVEL" --lto full \
       -o dist/bloodkit.wasm

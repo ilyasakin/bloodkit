@@ -369,7 +369,7 @@ test "vfs limits: max_file_size, max_vfs_bytes, max_file_count" {
     assert v.take_guard_error() is .Some(VfsGuardError.LimitExceeded { .. })
 
     // Removing f2 frees 10 bytes and 1 file slot
-    v.remove("/work/f2.txt", false, false)?
+    v.remove("/work/f2.txt", RemoveOptions {})?
     assert v.total_bytes == 8
     v.write_file("/work/f3.txt", "1234567890")?
     assert v.total_bytes == 18
@@ -425,7 +425,7 @@ test "vfs read-only guard: read_only_paths and read_only_prefixes" {
     assert ro_sym
 
     let ro_rm = try {
-        v.remove_checked("/work/etc", true, false)?
+        v.remove_checked("/work/etc", RemoveOptions { recursive: true })?
         false
     } catch {
         VfsGuardError.ReadOnly { .. } => true
@@ -484,7 +484,7 @@ test "vfs turbo journal: read-only O(1) fast path on 500 seeded files and zero-c
     }
     assert ro_failed
     let rm_failed = try {
-        v.remove("/work/no_such_file.txt", false, false)?
+        v.remove("/work/no_such_file.txt", RemoveOptions {})?
         false
     } catch {
         VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => true
@@ -521,7 +521,7 @@ test "vfs turbo journal: matches diff_changes on create, modify, delete, no-op, 
     v.write_file("/work/created.txt", "hello\n")?
     // Create then delete -> must produce NO change entry
     v.write_file("/work/ephemeral.txt", "temp\n")?
-    v.remove("/work/ephemeral.txt", false, false)?
+    v.remove("/work/ephemeral.txt", RemoveOptions {})?
     // Modify multiple times -> single change with final content
     v.write_file("/work/modify.txt", "v2\n")?
     v.append_file("/work/modify.txt", "v3\n")?
@@ -529,17 +529,17 @@ test "vfs turbo journal: matches diff_changes on create, modify, delete, no-op, 
     v.write_file("/work/revert.txt", "changed\n")?
     v.write_file("/work/revert.txt", "original\n")?
     // Delete existing file
-    v.remove("/work/delete.txt", false, false)?
+    v.remove("/work/delete.txt", RemoveOptions {})?
     // Write through symlink -> records resolved target.txt
     v.write_file("/work/sym", "via_sym\n")?
     // Remove symlink -> must NOT delete keep.txt
-    v.remove("/work/sym_del", false, false)?
+    v.remove("/work/sym_del", RemoveOptions {})?
     // Append binary bytes
     let extra: Vec<u8> = [0xDE, 0xAD]
     v.append_file_bytes("/work/bin.dat", extra)?
     // Recursive delete of seeded directory + create+delete inside subdir
     v.write_file("/work/olddir/ephem_in_dir.txt", "gone\n")?
-    v.remove("/work/olddir", true, false)?
+    v.remove("/work/olddir", RemoveOptions { recursive: true })?
 
     assert v.has_journal_changes()
     let j_changes = v.finish_journal_changes()
@@ -561,7 +561,7 @@ test "vfs turbo journal: matches diff_changes on create, modify, delete, no-op, 
     let bin_new: Vec<u8> = [0x00, 0xFE, 0xED]
     v.write_file_bytes("/work/new_bin.dat", bin_new)?
     v.write_file("/tmp/outside.txt", "tmp_val\n")?
-    v.remove("/work/created.txt", false, false)?
+    v.remove("/work/created.txt", RemoveOptions {})?
     let b_changes = v.finish_journal_binary_changes()
     assert b_changes.len() == 3
     assert b_changes[0].path == "/tmp/outside.txt"
@@ -652,8 +652,8 @@ test "vfs turbo dir_children: root, nested dirs, trailing slashes, hidden, symli
     assert not_found_dang
 
     // Remove file, symlink, and recreate at same path
-    v.remove("/work/top.txt", false, false)?
-    v.remove("/work/dangling", false, false)?
+    v.remove("/work/top.txt", RemoveOptions {})?
+    v.remove("/work/dangling", RemoveOptions {})?
     let after_rm = v.list_dir("/work", false)?
     assert after_rm.len() == 3
     assert after_rm[0] == "a" && after_rm[1] == "dirlink" && after_rm[2] == "filelink"
@@ -666,7 +666,7 @@ test "vfs turbo dir_children: root, nested dirs, trailing slashes, hidden, symli
     v.seed_file("tree/gone/f.txt", "del\n")
     v.set_read_only(["/work/tree/keep/ro.txt"], [])
     let ro_hit = try {
-        v.remove_checked("/work/tree", true, false)?
+        v.remove_checked("/work/tree", RemoveOptions { recursive: true })?
         false
     } catch {
         VfsGuardError.ReadOnly { .. } => true
@@ -680,7 +680,7 @@ test "vfs turbo dir_children: root, nested dirs, trailing slashes, hidden, symli
     assert keep_kids.len() == 1 && keep_kids[0] == "ro.txt"
 
     // Full rm -r cleanly removes subtree from parent index
-    v.remove("/work/a", true, false)?
+    v.remove("/work/a", RemoveOptions { recursive: true })?
     let final_work = v.list_dir("/work", false)?
     assert !final_work.contains("a")
     assert v.file_count() == 2

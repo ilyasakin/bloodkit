@@ -7,7 +7,7 @@ cd "$ROOT"
 export PATH="$HOME/.blood/bin:$PATH"
 
 WASM_OUT="$ROOT/web/bloodkit.wasm"
-BLOOD_VERSION="${BLOOD_VERSION:-v0.0.23}"
+BLOOD_VERSION="${BLOOD_VERSION:-v0.0.25}"
 BLOOD_RELEASE_BASE="https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}"
 
 verify_wasm() {
@@ -79,7 +79,7 @@ if [ -z "${BLOOD_FORCE_BUILD:-}" ] && [ -s "$WASM_OUT" ]; then
   exit 0
 fi
 
-# Fallback build path: ensure blood is available (installing v0.0.23 on Linux x86_64) and build release Wasm
+# Fallback build path: ensure blood is available (installing v0.0.25 on Linux x86_64) and build release Wasm
 if ! command -v blood >/dev/null 2>&1; then
   os_name="$(uname -s)"
   arch_name="$(uname -m)"

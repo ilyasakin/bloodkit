@@ -23,6 +23,12 @@ pub struct Vfs {
     last_guard_error: Option<VfsGuardError> = .None
 }
 
+@derive(Copy)
+pub struct RemoveOptions {
+    pub recursive: bool = false
+    pub force: bool = false
+}
+
 pub enum VfsError {
     NotFound { path: str }
     IsDir { path: str }
@@ -957,7 +963,7 @@ pub fn Vfs.mkdir(mut v: Vfs, abs_path: str, parents: bool) -> () fails { VfsErro
     v.index_add_child(real_path)
 }
 
-pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: bool) -> () fails { VfsError, VfsGuardError } {
+pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () fails { VfsError, VfsGuardError } {
     let real_path = v.resolve_parent_symlinks(abs_path)?
     if v.omitted_paths.contains(real_path) {
         v.record_refused(real_path)
@@ -989,7 +995,7 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
         return
     }
     if v.dirs.contains(real_path) {
-        if !recursive {
+        if !opts.recursive {
             fail VfsError.IsDir { path: abs_path.clone() }
         }
         if v.is_read_only(real_path) {
@@ -1066,15 +1072,15 @@ pub fn Vfs.remove_checked(mut v: Vfs, abs_path: str, recursive: bool, force: boo
         }
         return
     }
-    if force {
+    if opts.force {
         return
     }
     fail VfsError.NotFound { path: abs_path.clone() }
 }
 
-pub fn Vfs.remove(mut v: Vfs, abs_path: str, recursive: bool, force: bool) -> () fails { VfsError } {
+pub fn Vfs.remove(mut v: Vfs, abs_path: str, opts: RemoveOptions) -> () fails { VfsError } {
     try {
-        v.remove_checked(abs_path, recursive, force)?
+        v.remove_checked(abs_path, opts)?
     } catch {
         VfsGuardError.ReadOnly { path } => {
             v.last_guard_error = .Some(VfsGuardError.ReadOnly { path })

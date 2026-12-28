@@ -287,7 +287,7 @@ priv fn v1_ln_create_one(
                 return false
             }
             let rm_ok = try {
-                st.vfs.remove_checked(real_link, false, false)?
+                st.vfs.remove_checked(real_link, RemoveOptions {})?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
@@ -364,7 +364,7 @@ priv fn v1_ln_create_one(
         }
         if st.vfs.symlinks.contains(real_link) {
             let rm_ok = try {
-                st.vfs.remove_checked(real_link, false, false)?
+                st.vfs.remove_checked(real_link, RemoveOptions {})?
                 true
             } catch {
                 VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => false
@@ -1207,7 +1207,7 @@ priv fn v1_patch(mut st: ShellState, args: Vec<str>, stdin: str) -> CmdResult {
         if (is_delete || opts.remove_empty) && new_content.is_empty() {
             if existed {
                 let _ = try {
-                    st.vfs.remove_checked(target_abs, false, false)?
+                    st.vfs.remove_checked(target_abs, RemoveOptions {})?
                 } catch {
                     VfsError.NotFound { .. } | VfsError.IsDir { .. } | VfsError.NotDir { .. } | VfsError.AlreadyExists { .. } | VfsError.NotEmpty { .. } => {
                         err.push("patch: cannot remove '$target_disp'\n")
