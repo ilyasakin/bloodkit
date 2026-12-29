@@ -25,6 +25,8 @@
 
 # bloodkit
 
+[![BloodPkg](https://bloodpkg.org/badge/ilyasakin/bloodkit.svg)](https://bloodpkg.org/pkg/ilyasakin/bloodkit/)
+
 A sandboxed virtual Bash interpreter and in-memory virtual filesystem written in **pure Blood (`caps: []`)**, compiling from a single codebase to **native binaries, an in-process Node N-API addon, a zero-import WebAssembly module (browser, Node, & Wasmtime AOT), and a C ABI shared library**.
 
 Purpose-built for AI coding-agent sandboxes, deterministic script execution, and interactive browser terminals — with **compile-time proven zero host syscalls** and **microsecond execution latency**.
