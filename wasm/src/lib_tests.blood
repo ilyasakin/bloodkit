@@ -1,0 +1,76 @@
+namespace bloodkit.wasm
+
+test "session32 handle lifecycle, stale rejection, and slot reuse generation bump" {
+    let pw = bloodkit_prewarm_mem(65536u32)
+    assert pw == 65536u32
+
+    let cfg = std.bytes.of_str("{\"cwd\":\"/work\"}")
+    let h1 = bloodkit_session_create32(cfg.view_of())
+    assert h1 != 0u32
+
+    let req = std.bytes.of_str("{\"script\":\"export K=v1 && echo $$K\"}")
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let n1 = bloodkit_session_exec32(h1, req.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n1 > 0i32
+    let resp1 = std.text.from_utf8_slice(out.view_of()[0u64..n1.to_u64()])?
+    assert resp1.contains("\"stdout\":\"v1\\n\"")
+
+    let d1 = bloodkit_session_destroy32(h1)
+    assert d1 == 1i32
+
+    // Stale handle must be rejected on double-destroy and exec
+    assert bloodkit_session_destroy32(h1) == 0i32
+    let n_stale = bloodkit_session_exec32(h1, req.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n_stale > 0i32
+    let resp_stale = std.text.from_utf8_slice(out.view_of()[0u64..n_stale.to_u64()])?
+    assert resp_stale.contains("invalid session handle")
+
+    // Reusing the freed slot must produce a distinct u32 handle (bumped generation)
+    let h2 = bloodkit_session_create32(cfg.view_of())
+    assert h2 != 0u32
+    assert h2 != h1
+
+    // Old stale handle must still be rejected even while slot is live for h2
+    let n_stale2 = bloodkit_session_exec32(h1, req.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n_stale2 > 0i32
+    let resp_stale2 = std.text.from_utf8_slice(out.view_of()[0u64..n_stale2.to_u64()])?
+    assert resp_stale2.contains("invalid session handle")
+
+    // New handle works cleanly
+    let n2 = bloodkit_session_exec32(h2, req.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n2 > 0i32
+    let resp2 = std.text.from_utf8_slice(out.view_of()[0u64..n2.to_u64()])?
+    assert resp2.contains("\"stdout\":\"v1\\n\"")
+
+    assert bloodkit_session_destroy32(h2) == 1i32
+}
+
+test "session32 multiple concurrent handles isolated" {
+    let cfg = std.bytes.of_str("{\"cwd\":\"/work\"}")
+    let h1 = bloodkit_session_create32(cfg.view_of())
+    let h2 = bloodkit_session_create32(cfg.view_of())
+    assert h1 != 0u32
+    assert h2 != 0u32
+    assert h1 != h2
+
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let r1 = std.bytes.of_str("{\"script\":\"export TAG=alpha && echo $$TAG\"}")
+    let r2 = std.bytes.of_str("{\"script\":\"export TAG=beta && echo $$TAG\"}")
+    let r_read = std.bytes.of_str("{\"script\":\"echo $$TAG\"}")
+
+    assert bloodkit_session_exec32(h1, r1.view_of(), mut out.items.slice_mut(0u64, 4096u64)) > 0i32
+    assert bloodkit_session_exec32(h2, r2.view_of(), mut out.items.slice_mut(0u64, 4096u64)) > 0i32
+
+    let n1 = bloodkit_session_exec32(h1, r_read.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n1 > 0i32
+    let s1 = std.text.from_utf8_slice(out.view_of()[0u64..n1.to_u64()])?
+    assert s1.contains("\"stdout\":\"alpha\\n\"")
+
+    let n2 = bloodkit_session_exec32(h2, r_read.view_of(), mut out.items.slice_mut(0u64, 4096u64))
+    assert n2 > 0i32
+    let s2 = std.text.from_utf8_slice(out.view_of()[0u64..n2.to_u64()])?
+    assert s2.contains("\"stdout\":\"beta\\n\"")
+
+    assert bloodkit_session_destroy32(h1) == 1i32
+    assert bloodkit_session_destroy32(h2) == 1i32
+}
