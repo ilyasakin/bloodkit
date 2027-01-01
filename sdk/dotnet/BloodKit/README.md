@@ -1,6 +1,6 @@
 # BloodKit (.NET SDK)
 
-Pure-Blood (`caps: []`) sandboxed virtual Bash interpreter and in-memory VFS embedded as a **zero-import WebAssembly** module via `Wasmtime`.
+Pure-Blood (`caps: []`, zero `unsafe`) sandboxed virtual Bash interpreter and in-memory VFS embedded as a zero-import WebAssembly module via `Wasmtime`.
 
 ## Install
 

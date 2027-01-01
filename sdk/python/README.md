@@ -1,14 +1,16 @@
-# `bloodkit-wasm` (Python SDK)
+# `bloodkit-bash` (Python SDK)
 
-Pure-Blood (`caps: []`) sandboxed virtual Bash interpreter and in-memory VFS bundled as a **zero-import WebAssembly** module via `wasmtime`.
+Pure-Blood (`caps: []`, zero `unsafe`) sandboxed virtual Bash interpreter and in-memory VFS bundled as a zero-import WebAssembly module via `wasmtime`.
 
 ## Install
 
 ```sh
-pip install bloodkit-wasm
+pip install bloodkit-bash
 ```
 
 ## Quick Start
+
+Import from `bloodkit_wasm`:
 
 ```python
 from bloodkit_wasm import Session, run

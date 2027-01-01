@@ -1,10 +1,10 @@
 # `bloodkit-wasm`
 
-Zero-dependency TypeScript/ESM SDK for **bloodkit** — a pure-Blood (`caps: []`) sandboxed Bash interpreter and in-memory VFS that runs identically in:
+Zero-dependency TypeScript/ESM SDK for `bloodkit` — a pure-Blood (`caps: []`, zero `unsafe`) sandboxed Bash interpreter and in-memory VFS that runs identically across:
 
-- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`) — uses cached linear-memory `Uint8Array`/`DataView` views, ASCII fast-path UTF-8 marshaling, persistent reusable Wasm scratch buffers, and auto-detects the zero-BigInt `u32` Binary ABI (`bloodkit_session_exec_raw32`) and single-crossing Batch ABI (`execBatchSync` / `execBatch`), with automatic fallback on older `.wasm` builds
-- **Node.js via In-Process Native N-API Addon** (`backend: 'napi'`, `dist/bloodkit_napi.node`) — zero subprocesses, zero pipe syscalls, zero JSON on `exec()`
-- **Node.js via Native CLI NDJSON sessions** (`backend: 'native'`, `dist/bloodkit --session-ndjson`)
+- **Browsers & Node.js via zero-import WebAssembly** (`dist/bloodkit.wasm`, `WebAssembly.Module.imports(mod).length === 0`) — uses cached linear-memory `Uint8Array`/`DataView` views, ASCII fast-path UTF-8 marshaling, reusable scratch buffers, and auto-detects the `u32` binary ABI (`bloodkit_session_exec_raw32`) and single-crossing batch ABI (`execBatchSync` / `execBatch`), with fallback on older `.wasm` builds
+- **Node.js via in-process native N-API addon** (`backend: 'napi'`, `dist/bloodkit_napi.node`) — no subprocesses, pipe syscalls, or JSON overhead on `exec()`
+- **Node.js via native CLI NDJSON sessions** (`backend: 'native'`, `dist/bloodkit --session-ndjson`)
 
 ## Quick Start
 
@@ -24,7 +24,7 @@ console.log(res.exit_code, res.stdout, res.changes);
 
 ### Persistent Multi-Turn Sessions (Wasm or Native)
 
-Persistent sessions preserve the in-memory VFS, `cwd`, shell/exported variables, functions, arrays, and shell options across `exec()` calls while reporting a **per-call ChangeSet diff** on each turn and a **cumulative diff** via `snapshot()`.
+Persistent sessions preserve the in-memory VFS, `cwd`, shell/exported variables, functions, arrays, and shell options across `exec()` calls while reporting a per-call ChangeSet diff on each turn and a cumulative diff via `snapshot()`.
 
 ```ts
 import { createSession } from 'bloodkit-wasm';

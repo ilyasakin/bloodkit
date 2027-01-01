@@ -1,7 +1,7 @@
 {
   "name": "bloodkit-wasm",
   "version": "1.2.0",
-  "description": "Zero-dependency TypeScript/ESM SDK for bloodkit — pure-Blood sandboxed Bash interpreter over zero-import WebAssembly and Native NDJSON sessions.",
+  "description": "Zero-dependency TypeScript/ESM SDK for bloodkit — pure-Blood sandboxed Bash interpreter over zero-import WebAssembly, Node N-API, and Native NDJSON sessions.",
   "author": "İlyas Akın <ashnwor@gmail.com>",
   "homepage": "https://ilyasakin.dev/bloodkit/",
   "repository": {

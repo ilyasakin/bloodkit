@@ -29,9 +29,9 @@ node bench/wasmtime-aot/probe.mjs
 
 `bench/run.mjs` automatically invokes `runWasmtimeAotProbe()` whenever `wasmtime` is detected on `PATH`, and cleanly skips it if absent.
 
-## 3. How In-Process Wasmtime Embedders Achieve Near-Native Throughput
+## 3. In-Process Wasmtime Embedding
 
-The CLI probe spawns a fresh `wasmtime` OS process per invocation (`~20 ms` including process startup). In production server/agent sandboxes that embed Wasmtime in-process:
+The CLI probe spawns a fresh `wasmtime` OS process per invocation (`~6.6 ms` on macOS arm64 including process startup). In server or agent sandboxes that embed Wasmtime in-process:
 
 1. Precompile `dist/bloodkit.wasm` once at build/deploy time into `dist/bloodkit.cwasm` (`wasmtime compile -O opt-level=2`).
 2. Load the module once at daemon startup via `Module::deserialize_file(&engine, "dist/bloodkit.cwasm")` (zero JIT compile time, zero V8 Liftoff tier-up delay).
